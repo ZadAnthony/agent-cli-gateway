@@ -1,6 +1,6 @@
 {
   "name": "agent-cli-gateway",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Experimental local stdio MCP gateway so agents can call installed claude/codex/grok/agy CLIs (model, effort, multi-turn, Grok media).",
   "type": "module",
   "license": "MIT",

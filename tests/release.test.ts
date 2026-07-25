@@ -121,6 +121,15 @@ describe("release package metadata", () => {
 
     const clientIntegration = await readFile("docs/CLIENT-INTEGRATION.md", "utf8");
     const normalizedClientIntegration = clientIntegration.replace(/\s+/gu, " ");
+    const readme = await readFile("README.md", "utf8");
+    const troubleshooting = await readFile("docs/TROUBLESHOOTING.md", "utf8");
+    for (const publicInstallDoc of [readme, clientIntegration, troubleshooting]) {
+      expect(publicInstallDoc.includes(
+        "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz"
+      )).toBe(true);
+      expect(publicInstallDoc.includes("npx -y agent-cli-gateway")).toBe(false);
+      expect(publicInstallDoc.includes("npm install -g agent-cli-gateway")).toBe(false);
+    }
     expect(normalizedClientIntegration.includes("exact normalized Experimental opt-in id `grok.x_search`")).toBe(true);
     expect(normalizedClientIntegration.includes("The facade name `grok_x_search` is not a valid opt-in id")).toBe(true);
     expect(normalizedClientIntegration.includes("grok_generate_image")).toBe(true);

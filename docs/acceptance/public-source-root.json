@@ -32,7 +32,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "6ace7909f09e25b4836412cb09f80d1f6768c45ca55abb0a6ef4e4d92424ed20"
+      "sha256": "dd61471eff78d4ca43adaf4e722fe9a5f0a2ba31a26a727ec32a75612baf0475"
     },
     {
       "path": "CODE_OF_CONDUCT.md",
@@ -48,7 +48,7 @@
     },
     {
       "path": "README.md",
-      "sha256": "8007b11f68af2d7caf638f47f03a9159919166619068a4aca5799065d6b5a27a"
+      "sha256": "d80174bafba910c729c32656bb780238e497432253af9e4749256dc167c379db"
     },
     {
       "path": "SECURITY.md",
@@ -64,7 +64,7 @@
     },
     {
       "path": "docs/CLIENT-INTEGRATION.md",
-      "sha256": "3af7cdc10fd942fe0e5c371557f6c37886d10065cc591a4dee5608b4deaedcd1"
+      "sha256": "27ffc773a2d88be58dc630119a41c0ee4519395f287890dbc7201a7109f49b5e"
     },
     {
       "path": "docs/COMPATIBILITY.md",
@@ -76,7 +76,7 @@
     },
     {
       "path": "docs/TROUBLESHOOTING.md",
-      "sha256": "f9dd42647c9451f27a585501e76a4d9649fa6f57f18492a2d7f9d2e4a67b7ede"
+      "sha256": "a2a06852fa7c20b7afdc378c52d7040094612227e69e3b5d83b6d7f6da88be1d"
     },
     {
       "path": "docs/V0.2-ROADMAP.md",
@@ -84,11 +84,11 @@
     },
     {
       "path": "package-lock.json",
-      "sha256": "11bc48c54837977edfd8b5c32fb6a03181b232bb08590cff997ffa3e64c9eb5e"
+      "sha256": "bc2953d731f94cddd051e6459d522abd24506f7f8f8e3b82f1ec267659f11acc"
     },
     {
       "path": "package.json",
-      "sha256": "ff7e9e54c08856ab2cb3d6de28a7a2772405feaeb3af42b54ca6ad93f6de6e5f"
+      "sha256": "13054a1994e44484e6314b00ae5cac5164c0364b55b0a210d09986234facdbe4"
     },
     {
       "path": "scripts/export-public-source.mjs",
@@ -936,7 +936,7 @@
     },
     {
       "path": "tests/release.test.ts",
-      "sha256": "5fc80473690246ee404c3cff4704571319f6344ecc94e474c5105c3c0bf92867"
+      "sha256": "74dd0474b748ea953d5ab1e7395badf2d09348781410398c8c3fd8add8d6db0f"
     },
     {
       "path": "tests/route-binding.test.ts",

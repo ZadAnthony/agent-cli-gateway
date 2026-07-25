@@ -5,13 +5,13 @@
 Run the check from the same environment that starts your MCP client:
 
 ```bash
-npx -y agent-cli-gateway doctor
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz' doctor
 ```
 
 For machine-readable output:
 
 ```bash
-npx -y agent-cli-gateway doctor --json
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz' doctor --json
 ```
 
 Each provider is reported independently. One missing or logged-out CLI should
@@ -22,8 +22,9 @@ separate checks.
 ## The Gateway command is not found
 
 - Install Node.js 22.13.0 or newer.
-- Prefer the fixed `npx -y agent-cli-gateway` MCP configuration from README.
-- For a global installation, run `npm install -g agent-cli-gateway`.
+- Prefer the pinned GitHub Release asset `npx` MCP configuration from README.
+- For a global installation, run
+  `npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz'`.
 - If installed globally, confirm the npm global bin directory is on the MCP
   client's `PATH`.
 
@@ -62,7 +63,8 @@ usable.
 
 ## The MCP client cannot connect
 
-- Configure the client to launch only `npx -y agent-cli-gateway`.
+- Configure the client to launch only `npx -y` with the pinned GitHub package
+  argument from README.
 - Do not wrap the command in a script that prints banners or diagnostics to
   stdout; stdio MCP reserves stdout for protocol messages.
 - Increase the client's startup timeout if provider discovery is slow.

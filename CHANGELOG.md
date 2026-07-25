@@ -2,6 +2,13 @@
 
 All notable user-visible changes are recorded here.
 
+## 0.1.1 - 2026-07-25
+
+- Made GitHub Releases the documented distribution channel.
+- Added a prebuilt npm-compatible tarball release asset so installation does
+  not require the npm registry or a local TypeScript build.
+- Replaced npm-registry install examples with the pinned GitHub release asset.
+
 ## 0.1.0 - 2026-07-25
 
 - Added a local stdio MCP Gateway for installed Claude Code, Codex, Grok, and

@@ -36,19 +36,20 @@ Add this fixed server definition to your MCP client:
   "mcpServers": {
     "agent-cli-gateway": {
       "command": "npx",
-      "args": ["-y", "agent-cli-gateway"]
+      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz"]
     }
   }
 }
 ```
 
-If you prefer a version-pinned installation, replace the final argument with
-`agent-cli-gateway@0.1.0`.
+GitHub is the distribution channel for this release. The tag in this
+configuration pins the exact version; change it only when you intentionally
+upgrade.
 
 Then check readiness:
 
 ```bash
-npx -y agent-cli-gateway doctor
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz' doctor
 ```
 
 `doctor` reports each provider independently and gives an install, login, or
@@ -218,7 +219,7 @@ enough to stop using the Gateway.
 For a global installation:
 
 ```bash
-npm install -g agent-cli-gateway@latest
+npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz'
 npm uninstall -g agent-cli-gateway
 ```
 
@@ -230,7 +231,7 @@ CLI sessions, or provider-service data.
 Start with:
 
 ```bash
-npx -y agent-cli-gateway doctor
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz' doctor
 ```
 
 Common cases:
