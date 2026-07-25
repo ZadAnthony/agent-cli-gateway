@@ -12,7 +12,7 @@ provider does not prevent the others from working. The Gateway does not require
 its own API keys, provider mapping, model configuration, or routing file for the
 normal path.
 
-> Status: experimental `0.1.0`. The first supported release target is macOS.
+> Status: experimental `0.1.2`. The first supported release target is macOS.
 > Current live provider evidence is from macOS arm64. Linux is CI-only, and
 > Windows is not supported.
 
@@ -36,7 +36,7 @@ Add this fixed server definition to your MCP client:
   "mcpServers": {
     "agent-cli-gateway": {
       "command": "npx",
-      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz"]
+      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz"]
     }
   }
 }
@@ -49,7 +49,7 @@ upgrade.
 Then check readiness:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz' doctor
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz' doctor
 ```
 
 `doctor` reports each provider independently and gives an install, login, or
@@ -219,7 +219,7 @@ enough to stop using the Gateway.
 For a global installation:
 
 ```bash
-npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz'
+npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz'
 npm uninstall -g agent-cli-gateway
 ```
 
@@ -231,7 +231,7 @@ CLI sessions, or provider-service data.
 Start with:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz' doctor
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz' doctor
 ```
 
 Common cases:

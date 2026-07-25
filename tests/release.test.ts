@@ -68,6 +68,7 @@ describe("release package metadata", () => {
   it("is configured as a public MIT npm package with a bin", async () => {
     const pkg = JSON.parse(await readFile("package.json", "utf8")) as {
       private?: boolean;
+      version?: string;
       license?: string;
       bin?: Record<string, string>;
       engines?: Record<string, string>;
@@ -81,6 +82,7 @@ describe("release package metadata", () => {
     };
 
     expect(pkg.private).not.toBe(true);
+    expect(pkg.version).toMatch(/^\d+\.\d+\.\d+$/u);
     expect(pkg.license).toBe("MIT");
     expect(pkg.bin?.["agent-cli-gateway"]).toBe("dist/cli.js");
     expect(pkg.engines?.node).toBe(">=22.13.0");
@@ -115,18 +117,20 @@ describe("release package metadata", () => {
     expect(pkg.publishConfig?.access).toBe("public");
 
     const lockfile = JSON.parse(await readFile("package-lock.json", "utf8")) as {
-      packages?: Record<string, { engines?: Record<string, string> }>;
+      version?: string;
+      packages?: Record<string, { version?: string; engines?: Record<string, string> }>;
     };
+    expect(lockfile.version).toBe(pkg.version);
+    expect(lockfile.packages?.[""]?.version).toBe(pkg.version);
     expect(lockfile.packages?.[""]?.engines?.node).toBe(">=22.13.0");
 
     const clientIntegration = await readFile("docs/CLIENT-INTEGRATION.md", "utf8");
     const normalizedClientIntegration = clientIntegration.replace(/\s+/gu, " ");
     const readme = await readFile("README.md", "utf8");
     const troubleshooting = await readFile("docs/TROUBLESHOOTING.md", "utf8");
+    const releaseAssetUrl = `https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v${pkg.version}/agent-cli-gateway-${pkg.version}.tgz`;
     for (const publicInstallDoc of [readme, clientIntegration, troubleshooting]) {
-      expect(publicInstallDoc.includes(
-        "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz"
-      )).toBe(true);
+      expect(publicInstallDoc.includes(releaseAssetUrl)).toBe(true);
       expect(publicInstallDoc.includes("npx -y agent-cli-gateway")).toBe(false);
       expect(publicInstallDoc.includes("npm install -g agent-cli-gateway")).toBe(false);
     }

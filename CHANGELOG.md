@@ -2,6 +2,17 @@
 
 All notable user-visible changes are recorded here.
 
+## 0.1.2 - 2026-07-25
+
+- Hardened purge-root identity checks against same-path directory replacement
+  and ensured initialization failures clear sensitive purge-key material.
+- Made macOS process-group cleanup tolerate the owned leader exit race without
+  suppressing genuine authorization errors.
+- Stabilized SQLite busy-timeout verification across shared CI runners while
+  preserving an explicit runtime bound.
+- Updated the pinned GitHub Actions runtime and grouped routine Dependabot
+  updates while keeping security updates enabled.
+
 ## 0.1.1 - 2026-07-25
 
 - Made GitHub Releases the documented distribution channel.

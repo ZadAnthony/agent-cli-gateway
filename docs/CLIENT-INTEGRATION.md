@@ -32,7 +32,7 @@ for the selected operation.
   "mcpServers": {
     "agent-cli-gateway": {
       "command": "npx",
-      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz"]
+      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz"]
     }
   }
 }
@@ -57,7 +57,7 @@ Codex uses `~/.codex/config.toml`. Minimal entry with npx:
 ```toml
 [mcp_servers.agent_cli_gateway]
 command = "npx"
-args = ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz"]
+args = ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz"]
 startup_timeout_sec = 30
 tool_timeout_sec = 180
 ```
@@ -66,7 +66,7 @@ Or install the pinned GitHub release globally and use the binary
 (`command = "agent-cli-gateway"`, no args):
 
 ```bash
-npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz'
+npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz'
 ```
 
 Optional: narrow `enabled_tools` if the client should not see every tool. When the
@@ -80,7 +80,7 @@ from a prior `agent_run` (Claude, Codex, Grok, Agy).
 Register once for the current project (npx, no global install):
 
 ```bash
-claude mcp add --transport stdio agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz'
+claude mcp add --transport stdio agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz'
 ```
 
 Or with a global bin:
@@ -92,7 +92,7 @@ claude mcp add --transport stdio agent-cli-gateway -- agent-cli-gateway
 Register for all projects:
 
 ```bash
-claude mcp add --transport stdio --scope user agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz'
+claude mcp add --transport stdio --scope user agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz'
 ```
 
 Check connection:
@@ -115,7 +115,7 @@ For immediate use, use this **manual development configuration** if your Claude 
   "mcpServers": {
     "agent-cli-gateway": {
       "command": "npx",
-      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.1/agent-cli-gateway-0.1.1.tgz"]
+      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz"]
     }
   }
 }
