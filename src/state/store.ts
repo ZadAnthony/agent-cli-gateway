@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import {
-  chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
-  realpathSync, unlinkSync, writeSync
+  chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
+  readFileSync, realpathSync, unlinkSync, writeSync
 } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -417,6 +417,33 @@ function canonicalRootSet(roots: readonly GatewayOwnedRoot[], create: boolean): 
   return Object.freeze(normalized.sort((left, right) =>
     left.kind.localeCompare(right.kind) || left.path.localeCompare(right.path)
   ));
+}
+
+function pinPurgeRoots(roots: readonly GatewayOwnedRoot[]): ReadonlyMap<string, number> {
+  const descriptors = new Map<string, number>();
+  try {
+    for (const root of roots) {
+      const descriptor = openSync(
+        root.path,
+        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
+      );
+      try {
+        if (!fstatSync(descriptor).isDirectory()) {
+          throw new StateStoreError("purge_invalid", "invalid authoritative inspection roots");
+        }
+        descriptors.set(root.path, descriptor);
+      } catch (error) {
+        closeSync(descriptor);
+        throw error;
+      }
+    }
+    return descriptors;
+  } catch (error) {
+    for (const descriptor of descriptors.values()) {
+      try { closeSync(descriptor); } catch { /* retain the original validation error */ }
+    }
+    throw new StateStoreError("purge_invalid", "invalid authoritative inspection roots", { cause: error });
+  }
 }
 
 function loadOrCreatePurgeKey(path: string): Buffer {
@@ -1193,7 +1220,7 @@ function publicTransactionFacade(transaction: StateTransactionImpl): StateTransa
 export class StateStore implements DurableRoutePlanRepository {
   readonly storageKind = "durable" as const;
   readonly leases: LeaseRepository;
-  private readonly purgeRootIdentities: ReadonlyMap<string, { dev: number; ino: number }>;
+  private readonly purgeRootDescriptors: ReadonlyMap<string, number>;
   private inTransaction = false;
   private closed = false;
 
@@ -1206,10 +1233,7 @@ export class StateStore implements DurableRoutePlanRepository {
     private readonly purgeRoots: readonly GatewayOwnedRoot[]
   ) {
     this.leases = new LeaseRepository(this);
-    this.purgeRootIdentities = new Map(purgeRoots.map(root => {
-      const metadata = lstatSync(root.path);
-      return [root.path, { dev: metadata.dev, ino: metadata.ino }];
-    }));
+    this.purgeRootDescriptors = pinPurgeRoots(purgeRoots);
   }
 
   static open(options: StateStoreOpenOptions): StateStore {
@@ -1474,9 +1498,10 @@ export class StateStore implements DurableRoutePlanRepository {
       actual = canonicalRootSet(roots, false);
       const current = canonicalRootSet(this.purgeRoots, false);
       for (const root of current) {
-        const expected = this.purgeRootIdentities.get(root.path);
-        const metadata = lstatSync(root.path);
-        if (!expected || expected.dev !== metadata.dev || expected.ino !== metadata.ino) {
+        const descriptor = this.purgeRootDescriptors.get(root.path);
+        const pinned = descriptor === undefined ? undefined : fstatSync(descriptor);
+        const currentMetadata = lstatSync(root.path);
+        if (!pinned || pinned.dev !== currentMetadata.dev || pinned.ino !== currentMetadata.ino) {
           throw new StateStoreError("purge_invalid", "invalid authoritative inspection roots");
         }
       }
@@ -1764,9 +1789,22 @@ export class StateStore implements DurableRoutePlanRepository {
   close(): void {
     if (this.closed) return;
     if (this.inTransaction) throw new StateStoreError("nested_transaction", "cannot close during transaction");
-    this.database.close();
+    let closeError: unknown;
+    try {
+      this.database.close();
+    } catch (error) {
+      closeError = error;
+    }
+    for (const descriptor of this.purgeRootDescriptors.values()) {
+      try {
+        closeSync(descriptor);
+      } catch (error) {
+        closeError ??= error;
+      }
+    }
     this.purgeKey.fill(0);
     this.closed = true;
+    if (closeError) throw closeError;
   }
 
   private trustedNowMs(): number {

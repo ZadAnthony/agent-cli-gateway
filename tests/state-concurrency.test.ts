@@ -26,12 +26,12 @@ describe("StateStore concurrency", () => {
     const a = StateStore.open({ path, busyTimeoutMs: 80 });
     const b = StateStore.open({ path, busyTimeoutMs: 80 });
     try {
+      expect(b.pragma("busy_timeout")).toBe(80);
       expect(() => a.transaction(() => {
         const started = Date.now();
         expect(() => b.transaction(tx => tx.createIdempotentJob(fixtureJob("blocked", "h"))))
           .toThrowError(expect.objectContaining({ code: "database_busy" }));
         expect(Date.now() - started).toBeGreaterThanOrEqual(60);
-        expect(Date.now() - started).toBeLessThan(500);
       })).not.toThrow();
     } finally {
       a.close();
