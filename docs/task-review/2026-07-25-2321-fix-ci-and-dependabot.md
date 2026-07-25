@@ -3,8 +3,9 @@
 ## 元数据
 
 - 任务摘要：修复 main CI 并降低 Dependabot 噪声
-- 产出文件（3 个）：
+- 产出文件（4 个）：
   - `.github/dependabot.yml`
+  - `.github/workflows/ci.yml`
   - `src/state/store.ts`
   - `tests/state-concurrency.test.ts`
 - 变更规模：新增 86 行，删除 14 行
@@ -17,13 +18,13 @@
 | 系统组 | Pass | 0 | 0 | 0 |
 | 可观测组 | N/A | 0 | 0 | 0 |
 | 文档组 | N/A | 0 | 0 | 0 |
-| Codex 二审 | 缺席 | 0 | 0 | 0 |
+| Codex 二审 | With fixes | 0 | 2 | 1 |
 
 ## 综合 verdict
 
-**Pass**
+**With fixes → Resolved**
 
-没有触发一票否决。改动不涉及 AI context、prompt、Hook、召回或编排表面。
+没有触发一票否决。独立二审延迟返回后发现两个 important 和一个 minor，均已进入修复闭环。
 
 ## 详细问题清单
 
@@ -33,11 +34,12 @@
 
 ### Important
 
-无。
+1. `tests/state-concurrency.test.ts` 移除 500ms 脆弱阈值后，不再验证运行时上界。
+2. `StateStore.open()` 在加载 purge key 后固定目录失败时，没有立即清零密钥缓冲区。
 
 ### Minor
 
-无。
+1. 目录验证与打开固定句柄之间仍存在一个初始化 TOCTOU 小窗口。
 
 ## 各 reviewer 完整报告
 
@@ -48,6 +50,7 @@
 - 描述符在初始化失败和 `StateStore.close()` 两条路径中都被释放，未发现资源生命周期缺口。
 - `tests/state-concurrency.test.ts` 直接验证 `busy_timeout=80`，并保留至少 60ms 的锁等待行为验证，移除了共享 CI runner 上不可靠的 500ms 墙钟上限。
 - `.github/dependabot.yml` 对 npm 和 GitHub Actions 使用对称策略：常规更新只接收 minor/patch 并分组，安全更新单独分组。
+- `.github/workflows/ci.yml` 继续使用完整 commit SHA 固定 Actions，并将 Node 20 运行时的 v4 Actions 人工升级到官方 v7。
 - 新增性能成本仅为每个受信目录一个持久只读描述符，以及校验时每个目录一次 `fstat`。
 
 ### 系统组
@@ -66,7 +69,19 @@ N/A - no doc-affecting scope。Dependabot 配置和内部实现没有改变用�
 
 ### Codex 二审
 
-缺席：独立二审进程在限时和一次重试后没有返回报告。按 task-review 规则不阻塞。
+- Verdict：With fixes。
+- 建议用有充分 CI 余量的运行时上界保留行为保证。
+- 建议在 `StateStore.open()` 初始化失败时清零已经加载的 purge key，并保留原始异常。
+- 建议在目录句柄打开后立即比较 `fstat(fd)` 与当前路径 `lstat`，闭合固定基线前的替换窗口。
+
+## 修复处理
+
+- 用户要求：全部修复。
+- Implementer：
+  - 增加 2 秒运行时上界；它远大于 80ms 配置和已观察到的 616ms runner 抖动，但仍能捕获默认 5 秒等待或额外重试。
+  - 将 purge key 提升到初始化错误路径可见的作用域，错误时立即清零；数据库关闭错误不覆盖原始初始化错误。
+  - 固定目录句柄后立即比较句柄和当前路径的设备/inode，并复核二者仍为真实目录。
+- Mini re-review：Pass。四个问题均 resolved，未发现新 critical 或 important。
 
 ## 验证证据
 
@@ -75,10 +90,11 @@ N/A - no doc-affecting scope。Dependabot 配置和内部实现没有改变用�
 - `npm audit`：0 vulnerabilities。
 - `npm run pack:dry-run`：通过，150 个发布文件；本报告不在发布清单中。
 - Dependabot YAML 结构解析：通过。
+- 第一版远端 CI：macOS、Ubuntu、Gitleaks 三项均通过；同时发现并随后处理 Actions Node 20 deprecation 警告。
 - `git diff --check`：通过。
 - 本机未安装 Gitleaks；完整 Git 历史扫描留给 GitHub CI 的固定版本 Gitleaks job。
 
 ## 终态
 
 - 最终判定：Resolved
-- 备注：本地门和两组 reviewer 均通过；最终远端结论以推送后的 macOS、Ubuntu 与 Gitleaks jobs 为准。
+- 备注：最终远端结论以修复提交后的 macOS、Ubuntu 与 Gitleaks jobs 为准。

@@ -31,7 +31,9 @@ describe("StateStore concurrency", () => {
         const started = Date.now();
         expect(() => b.transaction(tx => tx.createIdempotentJob(fixtureJob("blocked", "h"))))
           .toThrowError(expect.objectContaining({ code: "database_busy" }));
-        expect(Date.now() - started).toBeGreaterThanOrEqual(60);
+        const elapsedMs = Date.now() - started;
+        expect(elapsedMs).toBeGreaterThanOrEqual(60);
+        expect(elapsedMs).toBeLessThan(2_000);
       })).not.toThrow();
     } finally {
       a.close();

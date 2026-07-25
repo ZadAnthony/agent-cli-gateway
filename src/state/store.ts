@@ -428,7 +428,10 @@ function pinPurgeRoots(roots: readonly GatewayOwnedRoot[]): ReadonlyMap<string, 
         constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
       );
       try {
-        if (!fstatSync(descriptor).isDirectory()) {
+        const pinned = fstatSync(descriptor);
+        const current = lstatSync(root.path);
+        if (!pinned.isDirectory() || current.isSymbolicLink() || !current.isDirectory() ||
+            pinned.dev !== current.dev || pinned.ino !== current.ino) {
           throw new StateStoreError("purge_invalid", "invalid authoritative inspection roots");
         }
         descriptors.set(root.path, descriptor);
@@ -1246,6 +1249,7 @@ export class StateStore implements DurableRoutePlanRepository {
     mkdirSync(parent, { recursive: true, mode: 0o700 });
     chmodSync(parent, 0o700);
     const database = new DatabaseSync(databasePath);
+    let purgeKey: Buffer | undefined;
     try {
       const clock = options.clock ?? (() => new Date());
       const now = clock();
@@ -1255,7 +1259,7 @@ export class StateStore implements DurableRoutePlanRepository {
         { kind: "backup", path: backupDirectory },
         ...(options.gatewayOwnedRoots ?? [])
       ], true);
-      const purgeKey = loadOrCreatePurgeKey(resolve(options.purgeInspectionKeyPath ?? join(parent, "purge-inspection.key")));
+      purgeKey = loadOrCreatePurgeKey(resolve(options.purgeInspectionKeyPath ?? join(parent, "purge-inspection.key")));
       const purgeKeyId = `sha256:${createHash("sha256").update(purgeKey).digest("hex")}`;
       chmodSync(databasePath, 0o600);
       database.exec(`
@@ -1274,7 +1278,8 @@ export class StateStore implements DurableRoutePlanRepository {
       pruneBackups(backupDirectory, now);
       return new StateStore(database, clock, databasePath, purgeKey, purgeKeyId, purgeRoots);
     } catch (error) {
-      database.close();
+      purgeKey?.fill(0);
+      try { database.close(); } catch { /* retain the original initialization error */ }
       throw error;
     }
   }
