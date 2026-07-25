@@ -1,0 +1,8 @@
+{
+  "loggedIn": true,
+  "email": "private_auth_canary@example.invalid",
+  "apiKeySource": "private_auth_source_canary",
+  "organization": {
+    "name": "private_org_canary"
+  }
+}

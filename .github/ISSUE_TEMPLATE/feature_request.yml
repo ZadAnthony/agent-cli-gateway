@@ -1,0 +1,26 @@
+name: Feature request
+description: Propose a focused improvement to the public product.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: User problem
+      description: What cannot a user do today, and who is affected?
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired outcome
+      description: Describe the behavior rather than a preferred implementation.
+    validations:
+      required: true
+  - type: textarea
+    id: boundary
+    attributes:
+      label: Scope and safety considerations
+      description: Note provider, platform, data, permission, or compatibility effects.
+    validations:
+      required: true

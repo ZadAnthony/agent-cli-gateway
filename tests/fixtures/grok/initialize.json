@@ -1,0 +1,32 @@
+{
+  "protocolVersion": 1,
+  "agentInfo": {
+    "name": "grok",
+    "version": "0.2.93",
+    "build": "f00f96316d4b"
+  },
+  "authMethods": [
+    {
+      "id": "grok-account",
+      "name": "Grok account"
+    }
+  ],
+  "agentCapabilities": {
+    "loadSession": true,
+    "promptCapabilities": {
+      "image": true,
+      "embeddedContext": true
+    },
+    "mcpCapabilities": {
+      "http": false,
+      "sse": false
+    }
+  },
+  "models": {
+    "currentModelId": "grok-4.5",
+    "availableModelIds": [
+      "grok-4.5",
+      "grok-composer-2.5-fast"
+    ]
+  }
+}

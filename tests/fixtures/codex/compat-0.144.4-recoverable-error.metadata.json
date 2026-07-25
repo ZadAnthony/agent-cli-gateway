@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "evidenceLevel": "fixture",
+  "provider": "codex",
+  "operation": "codex.request",
+  "cliVersion": "0.144.4",
+  "protocolSource": "openai-codex-rust-v0.144.4",
+  "metadata": {
+    "schemaVersion": 1,
+    "eventSequence": [
+      "thread.started",
+      "turn.started",
+      "item.completed:error",
+      "item.completed:error",
+      "item.completed:agent_message",
+      "turn.completed"
+    ],
+    "frameTypeCounts": {
+      "thread.started": 1,
+      "turn.started": 1,
+      "item.completed": 3,
+      "turn.completed": 1
+    },
+    "itemTypeCounts": {
+      "error": 2,
+      "agent_message": 1
+    },
+    "answerBytes": 14,
+    "recoverableDiagnosticCount": 2,
+    "terminal": "turn.completed"
+  }
+}

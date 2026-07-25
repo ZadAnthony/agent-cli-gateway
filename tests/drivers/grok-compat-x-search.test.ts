@@ -1,0 +1,413 @@
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import {
+  GROK_COMPAT_X_SEARCH_BINARY_SHA256,
+  GROK_COMPAT_X_SEARCH_VERSION,
+  assertGrokCompatXSearchHasSources,
+  assertGrokCompatXSearchResultWithinTrace,
+  assertGrokCompatXSearchRuntime,
+  bindGrokCompatXSearch,
+  parseGrokCompatXSearchOutput,
+  verifyGrokCompatXSearchTrace
+} from "../../src/providers/drivers/grok/compatXSearch.js";
+
+const sessionId = "019f8d52-7964-79f3-9902-d837ce69a738";
+const roots: string[] = [];
+
+async function traceRoot(frames: unknown[]): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), "gateway-grok-x-trace-"));
+  roots.push(root);
+  const session = join(root, encodeURIComponent(process.cwd()), sessionId);
+  await mkdir(session, { recursive: true });
+  await writeFile(
+    join(session, "chat_history.jsonl"),
+    `${frames.map(frame => JSON.stringify(frame)).join("\n")}\n`,
+    "utf8"
+  );
+  return root;
+}
+
+function backendCall(
+  query = "bitcoin",
+  limit: string | number = "3",
+  mode: "Latest" | undefined = "Latest"
+): unknown {
+  return {
+    type: "backend_tool_call",
+    kind: {
+      tool_type: "x_search",
+      name: "x_keyword_search",
+      input: JSON.stringify({ query, limit, ...(mode ? { mode } : {}) })
+    }
+  };
+}
+
+function output(url = "https://x.com/xai/status/123"): string {
+  return [
+    JSON.stringify({ type: "thought", data: "private reasoning stays private" }),
+    JSON.stringify({ type: "text", data: "{\"query\":" }),
+    JSON.stringify({
+      type: "end",
+      sessionId,
+      structuredOutput: {
+        query: "bitcoin",
+        results: [{
+          author: "@xai",
+          text: "A current X result",
+          url,
+          timestamp: "2026-07-23T04:00:00Z"
+        }]
+      }
+    })
+  ].join("\n");
+}
+
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })));
+});
+
+describe("compatibility Grok native X search", () => {
+  function snapshot(version: string, sha256: string) {
+    return {
+      providers: {
+        grok: { binaryIdentity: { version, sha256 } }
+      }
+    } as Parameters<typeof assertGrokCompatXSearchRuntime>[0];
+  }
+
+  it("treats runtime identity drift as observable degradation in compatibility mode", () => {
+    const check = assertGrokCompatXSearchRuntime(
+      snapshot("grok 0.2.111 (future)", "a".repeat(64)),
+      "compatibility"
+    );
+
+    expect(check.warnings).toEqual([
+      expect.objectContaining({
+        code: "grok_x_search_runtime_identity_drift",
+        details: {
+          mode: "compatibility",
+          expectedVersion: GROK_COMPAT_X_SEARCH_VERSION,
+          expectedSha256: GROK_COMPAT_X_SEARCH_BINARY_SHA256,
+          actualVersion: "grok 0.2.111 (future)",
+          actualSha256: "a".repeat(64)
+        }
+      })
+    ]);
+  });
+
+  it("keeps exact runtime identity binding fail-closed in strict mode", () => {
+    expect(() => assertGrokCompatXSearchRuntime(
+      snapshot("grok 0.2.111 (future)", "b".repeat(64)),
+      "strict"
+    )).toThrow(
+      `expected version=${GROK_COMPAT_X_SEARCH_VERSION} sha256=${GROK_COMPAT_X_SEARCH_BINARY_SHA256}`
+    );
+  });
+
+  it("requires a discovered runtime identity in every mode", () => {
+    expect(() => assertGrokCompatXSearchRuntime(undefined, "compatibility"))
+      .toThrow("requires a discovered CLI runtime identity");
+  });
+
+  it("bounds untrusted discovery identity text before public diagnostics", () => {
+    const check = assertGrokCompatXSearchRuntime(
+      snapshot(`grok future\n${"x".repeat(300)}`, "not-a-sha"),
+      "compatibility"
+    );
+
+    expect(check.warnings[0]).toMatchObject({
+      details: {
+        actualVersion: "[invalid runtime version]",
+        actualSha256: "[invalid runtime sha256]"
+      }
+    });
+    expect(check.warnings[0]?.message).not.toContain("x".repeat(100));
+    expect(check.warnings[0]?.message).not.toContain("\n");
+  });
+
+  it("accepts only a query-bound native x_search trace and X status sources", async () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+    const root = await traceRoot([{ type: "user", content: "fixture" }, backendCall()]);
+    const parsed = parseGrokCompatXSearchOutput(output(), binding);
+
+    expect(verifyGrokCompatXSearchTrace(binding, process.cwd(), parsed.terminalSessionId, root))
+      .toMatchObject({ toolType: "x_search", query: "bitcoin", limit: 3, mode: "Latest" });
+    expect(parsed.result).toMatchObject({
+      query: "bitcoin",
+      canSearchX: true,
+      results: [{ url: "https://x.com/xai/status/123" }]
+    });
+  });
+
+  it("treats the requested limit as an upper bound for one native call", async () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 20 }, sessionId);
+    const root = await traceRoot([backendCall("bitcoin", "10")]);
+
+    expect(verifyGrokCompatXSearchTrace(binding, process.cwd(), sessionId, root))
+      .toMatchObject({ toolType: "x_search", query: "bitcoin", limit: 10, mode: "Latest" });
+  });
+
+  it("accepts the current Grok bounded same-parameter native fan-out", async () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 20 }, sessionId);
+    const root = await traceRoot([
+      backendCall("bitcoin", "2", undefined),
+      backendCall("bitcoin", "2", undefined),
+      backendCall("bitcoin", "2", undefined)
+    ]);
+
+    expect(verifyGrokCompatXSearchTrace(binding, process.cwd(), sessionId, root))
+      .toMatchObject({
+        toolType: "x_search",
+        query: "bitcoin",
+        limit: 2,
+        mode: "Latest",
+        nativeCallCount: 3
+      });
+  });
+
+  it("rejects model output beyond the verified native-call capacity", async () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 20 }, sessionId);
+    const root = await traceRoot([backendCall("bitcoin", "1")]);
+    const trace = verifyGrokCompatXSearchTrace(binding, process.cwd(), sessionId, root);
+    const parsed = parseGrokCompatXSearchOutput(JSON.stringify({
+      query: "bitcoin",
+      results: [
+        { text: "first", url: "https://x.com/xai/status/123" },
+        { text: "second", url: "https://x.com/xai/status/124" }
+      ]
+    }), binding);
+
+    expect(() => assertGrokCompatXSearchResultWithinTrace(parsed.result, binding, trace))
+      .toThrowError(expect.objectContaining({
+        code: "protocol_incompatible",
+        details: { reason: "result_count_exceeds_verified_native_capacity" }
+      }));
+  });
+
+  it("rejects a fan-out when any native call changes parameters", async () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 20 }, sessionId);
+    const root = await traceRoot([
+      backendCall("bitcoin", "2", undefined),
+      backendCall("bitcoin", "3", undefined)
+    ]);
+
+    let failure: unknown;
+    try {
+      verifyGrokCompatXSearchTrace(binding, process.cwd(), sessionId, root);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toMatchObject({
+      code: "capability_unavailable",
+      details: { reason: "native_fanout_parameter_mismatch" }
+    });
+  });
+
+  it("rejects native fan-out above the bounded current-runtime allowance", async () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 20 }, sessionId);
+    const root = await traceRoot([
+      backendCall("bitcoin", "2", undefined),
+      backendCall("bitcoin", "2", undefined),
+      backendCall("bitcoin", "2", undefined),
+      backendCall("bitcoin", "2", undefined)
+    ]);
+
+    expect(() => verifyGrokCompatXSearchTrace(binding, process.cwd(), sessionId, root))
+      .toThrow("bounded provider-native backend fan-out");
+  });
+
+  it("rejects a native limit above the requested upper bound with a stable reason", async () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+    const root = await traceRoot([backendCall("bitcoin", "4")]);
+
+    let failure: unknown;
+    try {
+      verifyGrokCompatXSearchTrace(binding, process.cwd(), sessionId, root);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toMatchObject({
+      code: "capability_unavailable",
+      details: { reason: "native_limit_out_of_bounds" }
+    });
+  });
+
+  it("accepts the direct JSON implied by current Grok --json-schema", () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+    const parsed = parseGrokCompatXSearchOutput(JSON.stringify({
+      query: "bitcoin",
+      results: [{
+        author: "@xai",
+        text: "A current X result",
+        url: "https://x.com/xai/status/123",
+        timestamp: "2026-07-24T04:00:00Z"
+      }]
+    }), binding);
+
+    expect(parsed).toMatchObject({
+      terminalSessionId: sessionId,
+      result: {
+        query: "bitcoin",
+        results: [{ url: "https://x.com/xai/status/123" }]
+      }
+    });
+  });
+
+  it("accepts the documented current Grok JSON envelope without pinning benign metadata", () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+    const parsed = parseGrokCompatXSearchOutput(JSON.stringify({
+      text: JSON.stringify({
+        query: "bitcoin",
+        results: [{ text: "market", url: "https://x.com/a/status/123" }]
+      }),
+      stopReason: "end_turn",
+      sessionId,
+      requestId: "request-current-json",
+      usage: { inputTokens: 10, outputTokens: 20 },
+      futureBenignMetadata: { ignored: true }
+    }), binding);
+
+    expect(parsed.terminalSessionId).toBe(sessionId);
+    expect(parsed.result.results).toEqual([
+      { text: "market", url: "https://x.com/a/status/123" }
+    ]);
+  });
+
+  it("rejects a current Grok JSON envelope whose session is not the bound session", () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+
+    expect(() => parseGrokCompatXSearchOutput(JSON.stringify({
+      text: JSON.stringify({
+        query: "bitcoin",
+        results: [{ text: "market", url: "https://x.com/a/status/123" }]
+      }),
+      stopReason: "end_turn",
+      sessionId: "11111111-1111-4111-8111-111111111111",
+      requestId: "request-current-json"
+    }), binding)).toThrow("terminal session id");
+  });
+
+  it("rejects a current Grok JSON envelope whose text is not the closed business JSON", () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+
+    expect(() => parseGrokCompatXSearchOutput(JSON.stringify({
+      text: "not-json",
+      stopReason: "end_turn",
+      sessionId,
+      requestId: "request-current-json"
+    }), binding)).toThrow("envelope text");
+  });
+
+  it.each([
+    { label: "missing", envelope: {} },
+    { label: "non-terminal", envelope: { stopReason: "error" } }
+  ])("rejects a current Grok JSON envelope with $label stopReason", ({ envelope }) => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+
+    expect(() => parseGrokCompatXSearchOutput(JSON.stringify({
+      text: JSON.stringify({
+        query: "bitcoin",
+        results: [{ text: "market", url: "https://x.com/a/status/123" }]
+      }),
+      sessionId,
+      ...envelope
+    }), binding)).toThrow("complete with end_turn");
+  });
+
+  it("defers no-source failure until after native trace verification", async () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+    const parsed = parseGrokCompatXSearchOutput(
+      JSON.stringify({ query: "bitcoin", results: [] }),
+      binding
+    );
+    const root = await traceRoot([{ type: "assistant", content: "unsupported evidence" }]);
+
+    expect(() => verifyGrokCompatXSearchTrace(binding, process.cwd(), parsed.terminalSessionId, root))
+      .toThrow("bounded provider-native backend fan-out");
+    expect(() => assertGrokCompatXSearchHasSources(parsed.result))
+      .toThrow("returned no X sources");
+  });
+
+  it("deduplicates X host aliases and query variants by status id", () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+
+    expect(() => parseGrokCompatXSearchOutput(JSON.stringify({
+      query: "bitcoin",
+      results: [
+        {
+          text: "first rendering",
+          url: "https://x.com/xai/status/123?s=20"
+        },
+        {
+          text: "same post through an alias",
+          url: "https://www.twitter.com/xai/status/123?ref=duplicate"
+        }
+      ]
+    }), binding)).toThrow("not a unique X status URL");
+  });
+
+  it("rejects a bounded fan-out containing a non-X backend tool call", async () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+    const root = await traceRoot([
+      backendCall(),
+      { type: "backend_tool_call", kind: { tool_type: "web_search", name: "web_search", input: "{}" } }
+    ]);
+
+    expect(() => verifyGrokCompatXSearchTrace(binding, process.cwd(), sessionId, root))
+      .toThrow("solely native X search");
+  });
+
+  it("reports a stable reason when no native backend call was observed", async () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+    const root = await traceRoot([{ type: "assistant", content: "unsupported evidence" }]);
+
+    let failure: unknown;
+    try {
+      verifyGrokCompatXSearchTrace(binding, process.cwd(), sessionId, root);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toMatchObject({
+      code: "capability_unavailable",
+      details: { reason: "native_call_count_mismatch" }
+    });
+  });
+
+  it("rejects native calls that change the bound query", async () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+    const root = await traceRoot([backendCall("ethereum")]);
+
+    expect(() => verifyGrokCompatXSearchTrace(binding, process.cwd(), sessionId, root))
+      .toThrow("did not preserve the bound query");
+  });
+
+  it("rejects a trace reached through an ancestor symlink", async () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+    const root = await mkdtemp(join(tmpdir(), "gateway-grok-x-root-"));
+    const outside = await mkdtemp(join(tmpdir(), "gateway-grok-x-outside-"));
+    roots.push(root, outside);
+    const encodedCwd = encodeURIComponent(process.cwd());
+    const outsideSession = join(outside, encodedCwd, sessionId);
+    await mkdir(outsideSession, { recursive: true });
+    await writeFile(
+      join(outsideSession, "chat_history.jsonl"),
+      `${JSON.stringify(backendCall())}\n`,
+      "utf8"
+    );
+    await symlink(join(outside, encodedCwd), join(root, encodedCwd));
+
+    expect(() => verifyGrokCompatXSearchTrace(binding, process.cwd(), sessionId, root))
+      .toThrow("trace path contains a symbolic link");
+  });
+
+  it("rejects structured sources outside X status URLs", () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+
+    expect(() => parseGrokCompatXSearchOutput(output("https://example.com/story"), binding))
+      .toThrow("not a unique X status URL");
+  });
+});

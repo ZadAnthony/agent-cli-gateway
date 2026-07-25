@@ -1,0 +1,9 @@
+.worktrees/
+.superpowers/
+node_modules/
+dist/
+coverage/
+*.tgz
+.DS_Store
+# Machine table overwritten by npm run dogfood (narrative stays in DOGFOOD-RESULTS-0.1.md)
+docs/DOGFOOD-RESULTS-0.1-run.md

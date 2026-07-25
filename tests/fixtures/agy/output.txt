@@ -1,0 +1,2 @@
+Antigravity fixture response.
+Only normalized public text crosses the driver boundary.

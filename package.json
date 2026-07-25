@@ -1,0 +1,87 @@
+{
+  "name": "agent-cli-gateway",
+  "version": "0.1.0",
+  "description": "Experimental local stdio MCP gateway so agents can call installed claude/codex/grok/agy CLIs (model, effort, multi-turn, Grok media).",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ZadAnthony/agent-cli-gateway.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ZadAnthony/agent-cli-gateway/issues"
+  },
+  "homepage": "https://github.com/ZadAnthony/agent-cli-gateway#readme",
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "mcp",
+    "claude",
+    "codex",
+    "grok",
+    "antigravity",
+    "agent",
+    "cli",
+    "gateway"
+  ],
+  "bin": {
+    "agent-cli-gateway": "dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "SUPPORT.md",
+    "CHANGELOG.md",
+    "CODE_OF_CONDUCT.md",
+    "docs/ARCHITECTURE.md",
+    "docs/CLIENT-INTEGRATION.md",
+    "docs/CONFIGURATION.md",
+    "docs/TROUBLESHOOTING.md",
+    "docs/COMPATIBILITY.md",
+    "docs/V0.2-ROADMAP.md"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.json && rm -rf dist/verification",
+    "test": "vitest run --maxWorkers=1 --minWorkers=1",
+    "dev": "tsx src/cli.ts",
+    "verify": "npm test && npm run build && npm audit",
+    "verify:product": "npm run verify",
+    "prepack": "npm run build",
+    "pack:dry-run": "npm pack --dry-run",
+    "smoke:mcp": "AGENT_CLI_GATEWAY_MCP_SMOKE=1 vitest run tests/e2e/mcp-smoke.test.ts --testTimeout 600000",
+    "scan:secrets:git": "gitleaks git --redact --no-banner --config .gitleaks.toml .",
+    "scan:secrets:dir": "gitleaks dir --redact --no-banner --config .gitleaks.toml .",
+    "source:export": "node scripts/export-public-source.mjs",
+    "source:manifest": "node scripts/generate-public-root-manifest.mjs",
+    "source:verify": "node scripts/verify-public-source.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "ajv": "^8.20.0",
+    "zod": "^3.23.8"
+  },
+  "overrides": {
+    "@hono/node-server": "^2.0.11",
+    "fast-uri": "^3.1.4",
+    "postcss": "^8.5.18"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0",
+    "vitest": "^3.2.7"
+  }
+}

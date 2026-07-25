@@ -1,0 +1,5 @@
+{"kind":"initialize","result":{"userAgent":"codex_app_server/0.142.5","codexHome":"/fixture/codex-home","platformFamily":"unix","platformOs":"macos"}}
+{"kind":"notification","method":"thread/started","params":{"thread":{"id":"thread-fixture","sessionId":"session-fixture","preview":"fixture prompt","modelProvider":"openai","createdAt":1783879200,"updatedAt":1783879200,"status":{"type":"active","activeFlags":[]},"ephemeral":true,"source":"appServer","cliVersion":"0.142.5","cwd":"/fixture/workspace","turns":[]}}}
+{"kind":"notification","method":"turn/started","params":{"threadId":"thread-fixture","turn":{"id":"turn-fixture","items":[],"status":"inProgress"}}}
+{"kind":"notification","method":"item/agentMessage/delta","params":{"threadId":"thread-fixture","turnId":"turn-fixture","itemId":"message-fixture","delta":"fixture response"}}
+{"kind":"notification","method":"turn/completed","params":{"threadId":"thread-fixture","turn":{"id":"turn-fixture","items":[],"status":"completed"}}}

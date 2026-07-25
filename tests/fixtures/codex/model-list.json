@@ -1,0 +1,29 @@
+{
+  "data": [
+    {
+      "id": "gpt-5.4",
+      "model": "gpt-5.4",
+      "displayName": "GPT-5.4",
+      "description": "Fixture model",
+      "isDefault": true,
+      "hidden": false,
+      "defaultReasoningEffort": "medium",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "medium", "description": "Medium" }
+      ]
+    },
+    {
+      "id": "gpt-5.3-codex",
+      "model": "gpt-5.3-codex",
+      "displayName": "GPT-5.3 Codex",
+      "description": "Fixture Codex model",
+      "isDefault": false,
+      "hidden": false,
+      "defaultReasoningEffort": "high",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "high", "description": "High" }
+      ]
+    }
+  ],
+  "nextCursor": null
+}
