@@ -238,14 +238,20 @@ export async function runProcess(command: PreparedCommand, options: RunProcessOp
     const signalGroup = (signal: "SIGINT" | "SIGTERM" | "SIGKILL"): void => {
       if (child.pid === undefined) return;
       options.onProcessGroupSignal?.(signal);
+      let delivered = false;
       try {
         if (process.platform === "win32") child.kill(signal);
         else process.kill(-child.pid, signal);
-        if (signal === "SIGTERM") termination.termSent = true;
-        if (signal === "SIGKILL") termination.killSent = true;
+        delivered = true;
       } catch (error) {
-        if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error;
+        if (!(error instanceof Error) || !("code" in error)) throw error;
+        if (error.code === "ESRCH") return;
+        if (error.code !== "EPERM") throw error;
+        if (leaderClose || child.exitCode !== null || child.signalCode !== null) return;
+        delivered = child.kill(signal);
       }
+      if (delivered && signal === "SIGTERM") termination.termSent = true;
+      if (delivered && signal === "SIGKILL") termination.killSent = true;
     };
 
     const authorizeControlStage = async (stage: ProcessControlStage): Promise<void> => {

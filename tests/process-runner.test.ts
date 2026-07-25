@@ -544,6 +544,36 @@ describe("runProcess", () => {
     }
   });
 
+  it.runIf(process.platform !== "win32")("falls back to the owned leader when a group signal returns EPERM", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "agent-cli-gateway-eperm-"));
+    const ready = join(cwd, "ready");
+    const realKill = process.kill.bind(process);
+    const killSpy = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (pid < 0 && signal === "SIGTERM") {
+        const error = new Error("synthetic group signal denial") as NodeJS.ErrnoException;
+        error.code = "EPERM";
+        throw error;
+      }
+      return realKill(pid, signal);
+    });
+    try {
+      const running = runProcess(
+        nodeCommand([
+          "-e",
+          `require('fs').writeFileSync(${JSON.stringify(ready)}, 'ready'); process.on('SIGINT', () => {}); process.on('SIGTERM', () => process.exit(0)); setTimeout(() => {}, 10_000)`
+        ], cwd, { timeoutMs: 250 })
+      );
+
+      expect(await waitForFile(ready)).toBe("ready");
+      const result = await running;
+      expect(result.timedOut).toBe(true);
+      expect(result.termination).toMatchObject({ termSent: true, closeConfirmed: true });
+    } finally {
+      killSpy.mockRestore();
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("can be aborted by an AbortSignal", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "agent-cli-gateway-"));
     const ready = join(cwd, "ready");
