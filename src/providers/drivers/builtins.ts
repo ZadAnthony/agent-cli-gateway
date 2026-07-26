@@ -96,7 +96,9 @@ import {
   assertGrokCompatXSearchRuntime,
   bindGrokCompatXSearch,
   buildGrokCompatXSearchPrompt,
-  parseGrokCompatXSearchOutput,
+  ensureGrokCompatXSearchExecutionCwd,
+  normalizeGrokCompatXSearchTerminal,
+  parseGrokCompatXSearchTerminal,
   verifyGrokCompatXSearchTrace,
   type GrokCompatXSearchBinding
 } from "./grok/compatXSearch.js";
@@ -196,6 +198,10 @@ export interface BuiltInExecutionDriverTestRuntime {
   codexControlExecutor?: CodexControlExecutor;
   /** Test-only trace root. Product execution always uses the provider-owned default. */
   grokXSearchTraceRoot?: string;
+  /** Test-only exact-search cwd. Product execution uses a Gateway-owned isolated context. */
+  grokXSearchExecutionCwd?: string;
+  /** Test-only wall-clock seam for exact-search timeout accounting. */
+  now?: () => number;
 }
 
 function bound(spec: OperationSpec): BoundSpec {
@@ -640,7 +646,9 @@ export function createBuiltInExecutionDriversForTest(
       currentDiscovery: options.currentDiscovery,
       processExecutor: runtime.processExecutor,
       codexControlExecutor: runtime.codexControlExecutor,
-      grokXSearchTraceRoot: runtime.grokXSearchTraceRoot
+      grokXSearchTraceRoot: runtime.grokXSearchTraceRoot,
+      grokXSearchExecutionCwd: runtime.grokXSearchExecutionCwd ?? process.cwd(),
+      now: runtime.now
     });
   }
   return assembleBuiltInExecutionDrivers(options, runtime);
@@ -666,6 +674,8 @@ export interface CompatibilityDriverOptions {
     terminationConfirmed?: boolean;
   }>;
   grokXSearchTraceRoot?: string;
+  grokXSearchExecutionCwd?: string;
+  now?: () => number;
 }
 
 interface BoundExecution {
@@ -1549,6 +1559,11 @@ function createSimpleDriver(
       const grokXSearch = xSearch
         ? bindGrokCompatXSearch(data.arguments, randomUUID())
         : undefined;
+      const grokXSearchExecutionCwd = grokXSearch
+        ? options.grokXSearchExecutionCwd === undefined
+          ? ensureGrokCompatXSearchExecutionCwd(options.config.stateBaseDir, spec.executionCwd)
+          : realpathSync.native(options.grokXSearchExecutionCwd)
+        : undefined;
       const agentPrompt = grokMedia
         ? buildGrokMediaAgentPrompt(spec.operationId, data.arguments)
         : codexMedia
@@ -1592,7 +1607,7 @@ function createSimpleDriver(
               codexImageGeneration: codexMedia,
               logFile: agyLogFile ?? null
             }),
-        cwd: spec.executionCwd,
+        cwd: grokXSearchExecutionCwd ?? spec.executionCwd,
         timeoutMs: media ? Math.max(timeoutMs, 300_000) : timeoutMs,
         maxOutputBytes,
         stdin: "ignore",
@@ -1624,24 +1639,6 @@ function createSimpleDriver(
       const runtimeIdentity = command.grokXSearchWarnings?.find(
         warning => warning.code === "grok_x_search_runtime_identity_drift"
       )?.details;
-      let completed;
-      try {
-        completed = await run(command, signal);
-      } catch (error) {
-        readAndClearAgyCaptureLog(command.agyLogFile);
-        if (runtimeIdentity) {
-          throw new DriverRuntimeError(
-            "provider_failure",
-            "Grok X-search process could not be started safely",
-            Object.freeze({
-              stage: "provider_process",
-              reason: "spawn_failure",
-              identity: runtimeIdentity
-            })
-          );
-        }
-        throw error;
-      }
       // Leader process has closed (simple runner). Preserve typed post-run
       // failures without claiming full provider-tree closure.
       const failClosed = (
@@ -1697,56 +1694,129 @@ function createSimpleDriver(
           })
         ));
       };
-      if (completed.terminationConfirmed !== true) {
-        throw new DriverRuntimeError(
-          "provider_failure",
-          `${provider} process close was not confirmed`,
-          Object.freeze({
-            stage: "provider_process",
-            reason: "process_close_unconfirmed",
-            ...(runtimeIdentity ? { identity: runtimeIdentity } : {})
-          })
-        );
-      }
-      if (signal.aborted || completed.cancelled) {
-        readAndClearAgyCaptureLog(command.agyLogFile);
-        failClosed("cancelled: provider execution was cancelled", "provider_process");
-      }
-      if (completed.timedOut) {
-        readAndClearAgyCaptureLog(command.agyLogFile);
-        failClosed("timeout: provider execution timed out", "provider_process");
-      }
-      if (completed.outputOverflow) {
-        readAndClearAgyCaptureLog(command.agyLogFile);
-        failClosed("output_overflow: provider output exceeded the configured cap", "provider_process");
-      }
-      const operationId = command.operationId;
-      if (command.grokXSearch) {
-        if (completed.exitCode !== 0) {
-          const detail = (completed.stderr || completed.stdout || "").trim().slice(0, 2_000);
-          failClosed(
-            `provider_failure: grok exited with code ${completed.exitCode ?? "unknown"}` +
-            (detail ? `: ${detail}` : ""),
-            "provider_process"
+      type SimpleCompletedProcess = Awaited<ReturnType<typeof run>>;
+      const runAttempt = async (
+        attemptCommand: typeof command
+      ): Promise<SimpleCompletedProcess> => {
+        let attemptCompleted: SimpleCompletedProcess;
+        try {
+          attemptCompleted = await run(attemptCommand, signal);
+        } catch (error) {
+          readAndClearAgyCaptureLog(attemptCommand.agyLogFile);
+          if (runtimeIdentity) {
+            throw new DriverRuntimeError(
+              "provider_failure",
+              "Grok X-search process could not be started safely",
+              Object.freeze({
+                stage: "provider_process",
+                reason: "spawn_failure",
+                identity: runtimeIdentity
+              })
+            );
+          }
+          throw error;
+        }
+        if (attemptCompleted.terminationConfirmed !== true) {
+          throw new DriverRuntimeError(
+            "provider_failure",
+            `${provider} process close was not confirmed`,
+            Object.freeze({
+              stage: "provider_process",
+              reason: "process_close_unconfirmed",
+              ...(runtimeIdentity ? { identity: runtimeIdentity } : {})
+            })
           );
         }
-        let normalized;
-        try {
-          const parsed = parseGrokCompatXSearchOutput(completed.stdout, command.grokXSearch);
+        if (signal.aborted || attemptCompleted.cancelled) {
+          readAndClearAgyCaptureLog(attemptCommand.agyLogFile);
+          failClosed("cancelled: provider execution was cancelled", "provider_process");
+        }
+        if (attemptCompleted.timedOut) {
+          readAndClearAgyCaptureLog(attemptCommand.agyLogFile);
+          failClosed("timeout: provider execution timed out", "provider_process");
+        }
+        if (attemptCompleted.outputOverflow) {
+          readAndClearAgyCaptureLog(attemptCommand.agyLogFile);
+          failClosed("output_overflow: provider output exceeded the configured cap", "provider_process");
+        }
+        return attemptCompleted;
+      };
+      const now = options.now ?? Date.now;
+      const executionStartedAtMs = now();
+      const completed = await runAttempt(command);
+      const operationId = command.operationId;
+      if (command.grokXSearch) {
+        let activeCommand = command;
+        let activeCompleted = completed;
+        let retriedMissingNativeCall = false;
+        const assertSuccessfulExit = (attemptCompleted: SimpleCompletedProcess): void => {
+          if (attemptCompleted.exitCode === 0) return;
+          const detail = (attemptCompleted.stderr || attemptCompleted.stdout || "").trim().slice(0, 2_000);
+          failClosed(
+            `provider_failure: grok exited with code ${attemptCompleted.exitCode ?? "unknown"}` +
+            (detail ? `: ${detail}` : ""),
+            "provider_process",
+            "nonzero_exit"
+          );
+        };
+        const normalizeAttempt = (
+          attemptCommand: typeof command,
+          attemptCompleted: SimpleCompletedProcess
+        ) => {
+          const binding = attemptCommand.grokXSearch!;
           const trace = verifyGrokCompatXSearchTrace(
-            command.grokXSearch,
-            command.cwd,
-            parsed.terminalSessionId,
+            binding,
+            attemptCommand.cwd,
+            binding.sessionId,
             options.grokXSearchTraceRoot
           );
-          assertGrokCompatXSearchResultWithinTrace(parsed.result, command.grokXSearch, trace);
+          const terminal = parseGrokCompatXSearchTerminal(attemptCompleted.stdout, binding);
+          const parsed = normalizeGrokCompatXSearchTerminal(terminal, binding);
+          assertGrokCompatXSearchResultWithinTrace(parsed.result, binding, trace);
           assertGrokCompatXSearchHasSources(parsed.result);
-          normalized = parsed.result;
+          return parsed.result;
+        };
+        let normalized;
+        assertSuccessfulExit(activeCompleted);
+        try {
+          normalized = normalizeAttempt(activeCommand, activeCompleted);
         } catch (error) {
-          failClosed(
-            error instanceof Error ? error : new Error("protocol_incompatible: invalid Grok X-search evidence"),
-            "output_parse"
+          const retryable = error instanceof DriverRuntimeError &&
+            error.details?.reason === "native_call_count_mismatch";
+          const remainingMs = command.timeoutMs - (now() - executionStartedAtMs);
+          if (!retryable || remainingMs <= 0) {
+            failClosed(
+              error instanceof Error ? error : new Error("protocol_incompatible: invalid Grok X-search evidence"),
+              "output_parse"
+            );
+          }
+          const retryBinding = bindGrokCompatXSearch(
+            {
+              query: command.grokXSearch.query,
+              limit: command.grokXSearch.limit
+            },
+            randomUUID()
           );
+          activeCommand = {
+            ...command,
+            argv: argvForGrokCompatXSearch(retryBinding),
+            timeoutMs: remainingMs,
+            startedAtMs: now(),
+            grokXSearch: retryBinding
+          };
+          retriedMissingNativeCall = true;
+          activeCompleted = await runAttempt(activeCommand);
+          assertSuccessfulExit(activeCompleted);
+          try {
+            normalized = normalizeAttempt(activeCommand, activeCompleted);
+          } catch (retryError) {
+            failClosed(
+              retryError instanceof Error
+                ? retryError
+                : new Error("protocol_incompatible: invalid Grok X-search evidence"),
+              "output_parse"
+            );
+          }
         }
         const text = JSON.stringify(normalized);
         const publicResult: ProviderPublicResult = Object.freeze({
@@ -1755,9 +1825,15 @@ function createSimpleDriver(
           operationId,
           text,
           structured: normalized,
-          nativeSessionId: command.grokXSearch.sessionId,
+          nativeSessionId: activeCommand.grokXSearch!.sessionId,
           warnings: Object.freeze([
             ...(command.grokXSearchWarnings ?? []),
+            ...(retriedMissingNativeCall
+              ? [{
+                  code: "grok_x_search_native_retry",
+                  message: "Retried once within the original request timeout after the first trace contained no native X-search call."
+                }]
+              : []),
             {
               code: "grok_x_search_experimental",
               message: "Experimental native X search verified against a bounded same-parameter query-bound backend fan-out; the CLI trace does not expose per-result tool provenance."
@@ -1773,10 +1849,10 @@ function createSimpleDriver(
             operationId,
             text,
             structured: normalized,
-            nativeSessionId: command.grokXSearch.sessionId
+            nativeSessionId: activeCommand.grokXSearch!.sessionId
           }),
           events: Object.freeze([]),
-          nativeSessionId: command.grokXSearch.sessionId
+          nativeSessionId: activeCommand.grokXSearch!.sessionId
         });
         results.set(raw, publicResult);
         return raw;

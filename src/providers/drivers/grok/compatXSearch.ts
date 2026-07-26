@@ -1,8 +1,10 @@
 import {
+  chmodSync,
   closeSync,
   constants,
   fstatSync,
   lstatSync,
+  mkdirSync,
   openSync,
   readFileSync,
   realpathSync
@@ -49,6 +51,11 @@ export interface GrokCompatXSearchRuntimeCheck {
   readonly warnings: readonly ProviderWarning[];
 }
 
+export interface GrokCompatXSearchTerminal {
+  readonly source: Record<string, unknown>;
+  readonly terminalSessionId: string;
+}
+
 function fail(
   code: "capability_unavailable" | "protocol_incompatible",
   message: string,
@@ -77,6 +84,14 @@ function exactFields(value: Record<string, unknown>, allowed: ReadonlySet<string
 function requiredText(value: unknown, field: string, maxLength: number): string {
   if (typeof value !== "string" || value.trim().length === 0 || value.length > maxLength ||
       /[\u0000-\u001f\u007f]/u.test(value)) {
+    return fail("protocol_incompatible", `${field} is invalid`);
+  }
+  return value;
+}
+
+function requiredPostText(value: unknown, field: string, maxLength: number): string {
+  if (typeof value !== "string" || value.trim().length === 0 || value.length > maxLength ||
+      /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value)) {
     return fail("protocol_incompatible", `${field} is invalid`);
   }
   return value;
@@ -141,6 +156,74 @@ export function assertGrokCompatXSearchRuntime(
       details: details.identity
     })])
   });
+}
+
+function pathWithin(path: string, root: string): boolean {
+  const offset = relative(root, path);
+  return offset === "" || (offset !== ".." && !offset.startsWith(`..${sep}`) && !offset.startsWith(sep));
+}
+
+export function ensureGrokCompatXSearchExecutionCwd(
+  stateBaseDir: string,
+  callerExecutionCwd: string
+): string {
+  const base = resolve(stateBaseDir);
+  const directory = resolve(base, "grok-x-search-context");
+  const offset = relative(base, directory);
+  if (offset !== "grok-x-search-context") {
+    fail(
+      "protocol_incompatible",
+      "Grok X-search isolated context escaped the Gateway state root",
+      "isolation_context_invalid"
+    );
+  }
+  try {
+    const canonicalCallerExecutionCwd = realpathSync(callerExecutionCwd);
+    mkdirSync(base, { recursive: true, mode: 0o700 });
+    const canonicalBase = realpathSync(base);
+    const canonicalCandidate = resolve(canonicalBase, "grok-x-search-context");
+    if (pathWithin(canonicalCandidate, canonicalCallerExecutionCwd)) {
+      fail(
+        "capability_unavailable",
+        "Grok X-search isolated context overlaps the caller workspace",
+        "isolation_context_invalid"
+      );
+    }
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const stat = lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      fail(
+        "protocol_incompatible",
+        "Grok X-search isolated context is not a regular directory",
+        "isolation_context_invalid"
+      );
+    }
+    chmodSync(directory, 0o700);
+    const canonicalDirectory = realpathSync(directory);
+    const canonicalOffset = relative(canonicalBase, canonicalDirectory);
+    if (canonicalOffset !== "grok-x-search-context") {
+      fail(
+        "protocol_incompatible",
+        "Grok X-search isolated context escaped the canonical Gateway state root",
+        "isolation_context_invalid"
+      );
+    }
+    if (pathWithin(canonicalDirectory, canonicalCallerExecutionCwd)) {
+      fail(
+        "capability_unavailable",
+        "Grok X-search isolated context overlaps the canonical caller workspace",
+        "isolation_context_invalid"
+      );
+    }
+    return canonicalDirectory;
+  } catch (error) {
+    if (error instanceof DriverRuntimeError) throw error;
+    throw new DriverRuntimeError(
+      "capability_unavailable",
+      "Grok X-search isolated context could not be prepared",
+      Object.freeze({ reason: "isolation_context_unavailable" })
+    );
+  }
 }
 
 export function bindGrokCompatXSearch(
@@ -295,11 +378,18 @@ export function verifyGrokCompatXSearchTrace(
       "native_tool_mismatch"
     );
   }
-  if (backendCalls.length < 1 || backendCalls.length > MAX_NATIVE_X_SEARCH_FANOUT) {
+  if (backendCalls.length < 1) {
     fail(
       "capability_unavailable",
       `a bounded provider-native backend fan-out of 1..${MAX_NATIVE_X_SEARCH_FANOUT} calls was not observed`,
       "native_call_count_mismatch"
+    );
+  }
+  if (backendCalls.length > MAX_NATIVE_X_SEARCH_FANOUT) {
+    fail(
+      "capability_unavailable",
+      `provider-native backend fan-out exceeded ${MAX_NATIVE_X_SEARCH_FANOUT} calls`,
+      "native_call_count_exceeded"
     );
   }
   let acceptedLimit: number | undefined;
@@ -369,10 +459,10 @@ export function verifyGrokCompatXSearchTrace(
   });
 }
 
-export function parseGrokCompatXSearchOutput(
+export function parseGrokCompatXSearchTerminal(
   stdout: string,
   binding: GrokCompatXSearchBinding
-): { readonly result: GrokXSearchResult; readonly terminalSessionId: string } {
+): GrokCompatXSearchTerminal {
   const trimmed = stdout.trim();
   let direct: Record<string, unknown> | undefined;
   try {
@@ -384,7 +474,7 @@ export function parseGrokCompatXSearchOutput(
       Object.hasOwn(direct, "query") &&
       Object.hasOwn(direct, "results")) {
     return Object.freeze({
-      result: normalizeGrokCompatXSearchResult(direct, binding),
+      source: direct,
       // The command binds a fresh Gateway-issued session id and the
       // persisted trace verifier independently proves that same path.
       terminalSessionId: binding.sessionId
@@ -393,8 +483,8 @@ export function parseGrokCompatXSearchOutput(
   if (direct && !Object.hasOwn(direct, "type") &&
       Object.hasOwn(direct, "text") &&
       Object.hasOwn(direct, "sessionId")) {
-    if (!Object.hasOwn(direct, "stopReason") || direct.stopReason !== "end_turn") {
-      fail("protocol_incompatible", "Grok JSON envelope did not complete with end_turn");
+    if (direct.stopReason !== "EndTurn" && direct.stopReason !== "end_turn") {
+      fail("protocol_incompatible", "Grok JSON envelope did not complete with a supported end-turn reason");
     }
     const terminalSessionId = requiredText(direct.sessionId, "Grok terminal session id", 128);
     if (terminalSessionId !== binding.sessionId) {
@@ -412,7 +502,7 @@ export function parseGrokCompatXSearchOutput(
       return fail("protocol_incompatible", "Grok JSON envelope text is not valid business JSON");
     }
     return Object.freeze({
-      result: normalizeGrokCompatXSearchResult(source, binding),
+      source,
       terminalSessionId
     });
   }
@@ -438,9 +528,29 @@ export function parseGrokCompatXSearchOutput(
   const terminalSessionId = requiredText(terminal.sessionId, "Grok terminal session id", 128);
   const source = plain(terminal.structuredOutput, "Grok X-search structured output");
   return Object.freeze({
-    result: normalizeGrokCompatXSearchResult(source, binding),
+    source,
     terminalSessionId
   });
+}
+
+export function normalizeGrokCompatXSearchTerminal(
+  terminal: GrokCompatXSearchTerminal,
+  binding: GrokCompatXSearchBinding
+): { readonly result: GrokXSearchResult; readonly terminalSessionId: string } {
+  return Object.freeze({
+    result: normalizeGrokCompatXSearchResult(terminal.source, binding),
+    terminalSessionId: terminal.terminalSessionId
+  });
+}
+
+export function parseGrokCompatXSearchOutput(
+  stdout: string,
+  binding: GrokCompatXSearchBinding
+): { readonly result: GrokXSearchResult; readonly terminalSessionId: string } {
+  return normalizeGrokCompatXSearchTerminal(
+    parseGrokCompatXSearchTerminal(stdout, binding),
+    binding
+  );
 }
 
 function normalizeGrokCompatXSearchResult(
@@ -458,7 +568,7 @@ function normalizeGrokCompatXSearchResult(
   const results = source.results.map((item, index) => {
     const result = plain(item, `Grok X-search result ${index}`);
     exactFields(result, RESULT_FIELDS, `Grok X-search result ${index}`);
-    const text = requiredText(result.text, `Grok X-search result ${index} text`, 256 * 1024);
+    const text = requiredPostText(result.text, `Grok X-search result ${index} text`, 256 * 1024);
     const url = requiredText(result.url, `Grok X-search result ${index} URL`, 16_384);
     let parsed: URL;
     try {

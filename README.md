@@ -157,7 +157,19 @@ does not treat it as a workspace or external business write. It does not mean
 provider-local zero persistence. Grok CLI creates a local session trace, whose
 location, contents, and lifecycle are controlled by that CLI; the Gateway reads
 the trace only to verify native X-search evidence. Uninstalling the Gateway does
-not delete provider-owned local data.
+not delete provider-owned local data. Exact X search runs the provider process
+from a private Gateway-owned context directory rather than the canonical caller
+workspace; the caller cwd remains part of the request identity, but it is not
+the provider process cwd. The Gateway fails closed if the isolated directory is
+equal to or nested within the caller workspace. This cwd separation is not an
+OS sandbox and does not prove that global or provider-defined ancestor context
+is absent. Exact-operation tool allow/deny rules plus persisted-trace
+verification remain the fail-closed evidence boundary. If the first persisted
+trace contains zero native X-search calls and the original timeout still has
+positive time remaining, the Gateway may retry once with a fresh provider
+session. A successful retry includes the public
+`grok_x_search_native_retry` warning. Other trace, protocol, source, or process
+failures are not retried.
 
 ### Grok and Codex media
 

@@ -175,6 +175,21 @@ X status URLs. In compact contract terms: the trace must prove the bound
 query/limit, `1..3 same-parameter` native calls, effective Latest behavior, and
 fail-closed handling of any mismatch.
 
+The canonical `--cwd` remains part of the caller request identity, but it is
+not the Grok provider process cwd for this workspace-independent operation.
+The provider runs from a private Gateway-owned context directory, and the
+Gateway fails closed if that directory is equal to or nested within the
+canonical caller workspace. This cwd separation is not an OS sandbox and does
+not prove that global or provider-defined ancestor context is absent.
+Exact-operation tool allow/deny rules and persisted-trace verification remain
+the evidence boundary.
+
+Only a first trace containing zero native X-search calls is retryable. The one
+retry uses a fresh provider session and only the positive time remaining from
+the original request timeout. A successful retry includes the public
+`grok_x_search_native_retry` warning. Excessive fan-out and all other trace,
+protocol, source, and process failures fail closed without retry.
+
 The operation's `read_only` classification is business-facing. It does not
 promise provider-local zero persistence. Grok CLI creates a local session trace
 that the Gateway reads for native-call verification; the CLI controls that

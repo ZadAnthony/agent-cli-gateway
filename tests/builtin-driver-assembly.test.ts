@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -445,6 +445,88 @@ describe("built-in execution driver assembly", () => {
     expect(processExecutor).not.toHaveBeenCalled();
   });
 
+  it("runs product Grok X search from the Gateway-owned isolated context", async () => {
+    const stateRoot = await mkdtemp(join(tmpdir(), "gateway-grok-state-"));
+    const callerWorkspace = await mkdtemp(join(tmpdir(), "gateway-grok-workspace-"));
+    try {
+      const drivers = createBuiltInExecutionDrivers({
+        config: normalizeGatewayConfig({
+          version: 1,
+          executionMode: "compatibility",
+          stateBaseDir: stateRoot
+        }),
+        currentDiscovery: () => ({
+          providers: {
+            grok: {
+              binaryIdentity: {
+                version: GROK_COMPAT_X_SEARCH_VERSION,
+                sha256: GROK_COMPAT_X_SEARCH_BINARY_SHA256
+              }
+            }
+          }
+        } as DiscoverySnapshot)
+      });
+      const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
+      const invocation = await grok.prepare(
+        boundOperation(
+          grok,
+          "grok.x_search",
+          { query: "from:xai Grok", limit: 5 },
+          { executionCwd: callerWorkspace }
+        ),
+        context("grok")
+      );
+
+      expect(invocation.command.cwd).toBe(
+        await realpath(join(stateRoot, "grok-x-search-context"))
+      );
+      expect(invocation.command.cwd).not.toBe(callerWorkspace);
+    } finally {
+      await rm(stateRoot, { recursive: true, force: true });
+      await rm(callerWorkspace, { recursive: true, force: true });
+    }
+  });
+
+  it("fails product Grok X search closed when a relative state root is nested in the caller workspace", async () => {
+    const callerWorkspace = await mkdtemp(join(process.cwd(), "gateway-grok-workspace-"));
+    const relativeStateRoot = join(relative(process.cwd(), callerWorkspace), "state");
+    try {
+      const drivers = createBuiltInExecutionDrivers({
+        config: normalizeGatewayConfig({
+          version: 1,
+          executionMode: "compatibility",
+          stateBaseDir: relativeStateRoot
+        }),
+        currentDiscovery: () => ({
+          providers: {
+            grok: {
+              binaryIdentity: {
+                version: GROK_COMPAT_X_SEARCH_VERSION,
+                sha256: GROK_COMPAT_X_SEARCH_BINARY_SHA256
+              }
+            }
+          }
+        } as DiscoverySnapshot)
+      });
+      const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
+
+      await expect(grok.prepare(
+        boundOperation(
+          grok,
+          "grok.x_search",
+          { query: "from:xai Grok", limit: 5 },
+          { executionCwd: callerWorkspace }
+        ),
+        context("grok")
+      )).rejects.toMatchObject({
+        code: "capability_unavailable",
+        details: { reason: "isolation_context_invalid" }
+      });
+    } finally {
+      await rm(callerWorkspace, { recursive: true, force: true });
+    }
+  });
+
   it("allows a drifted Grok runtime to reach per-request X-search verification in compatibility mode", async () => {
     const processExecutor = vi.fn();
     const drivers = createBuiltInExecutionDriversForTest({
@@ -533,10 +615,354 @@ describe("built-in execution driver assembly", () => {
           }
         }
       });
+      expect(processExecutor).toHaveBeenCalledTimes(1);
     } finally {
       await rm(traceRoot, { recursive: true, force: true });
     }
   });
+
+  it("does not let multiline business output mask a missing native X-search call", async () => {
+    const traceRoot = await mkdtemp(join(tmpdir(), "gateway-grok-assembly-trace-"));
+    const processExecutor = vi.fn(async (command: { argv: string[]; cwd: string }) => {
+      const sessionIndex = command.argv.indexOf("--session-id");
+      const sessionId = command.argv[sessionIndex + 1];
+      await writeGrokXSearchTrace(traceRoot, { command }, [{
+        type: "assistant",
+        content: "structured output without a native call"
+      }]);
+      return {
+        exitCode: 0,
+        signal: null,
+        stderr: "",
+        stdout: JSON.stringify({
+          text: JSON.stringify({
+            query: "from:xai Grok",
+            results: [{
+              text: "first line\nsecond line",
+              url: "https://x.com/xai/status/123"
+            }]
+          }),
+          stopReason: "EndTurn",
+          sessionId
+        }),
+        timedOut: false,
+        cancelled: false,
+        outputOverflow: false,
+        terminationConfirmed: true
+      };
+    });
+    const drivers = createBuiltInExecutionDriversForTest({
+      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      currentDiscovery: () => ({
+        providers: {
+          grok: {
+            binaryIdentity: {
+              version: "grok 0.2.111 (future)",
+              sha256: "c".repeat(64)
+            }
+          }
+        }
+      } as DiscoverySnapshot)
+    }, { processExecutor, grokXSearchTraceRoot: traceRoot });
+    const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
+    const invocation = await grok.prepare(
+      boundOperation(
+        grok,
+        "grok.x_search",
+        { query: "from:xai Grok", limit: 5 },
+        { executionCwd: traceRoot }
+      ),
+      context("grok")
+    );
+
+    try {
+      await expect(grok.execute(
+        invocation,
+        { emit() {} },
+        new AbortController().signal
+      )).rejects.toMatchObject({
+        code: "capability_unavailable",
+        details: {
+          stage: "output_parse",
+          reason: "native_call_count_mismatch"
+        }
+      });
+      expect(processExecutor).toHaveBeenCalledTimes(2);
+    } finally {
+      await rm(traceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("does not parse malformed business JSON before proving the native X-search call", async () => {
+    const traceRoot = await mkdtemp(join(tmpdir(), "gateway-grok-assembly-trace-"));
+    const processExecutor = vi.fn(async (command: { argv: string[]; cwd: string }) => {
+      const sessionIndex = command.argv.indexOf("--session-id");
+      const sessionId = command.argv[sessionIndex + 1];
+      await writeGrokXSearchTrace(traceRoot, { command }, [{
+        type: "assistant",
+        content: "malformed business output without a native call"
+      }]);
+      return {
+        exitCode: 0,
+        signal: null,
+        stderr: "",
+        stdout: JSON.stringify({
+          text: "not-json",
+          stopReason: "EndTurn",
+          sessionId
+        }),
+        timedOut: false,
+        cancelled: false,
+        outputOverflow: false,
+        terminationConfirmed: true
+      };
+    });
+    const drivers = createBuiltInExecutionDriversForTest({
+      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      currentDiscovery: () => ({
+        providers: {
+          grok: {
+            binaryIdentity: {
+              version: "grok 0.2.111 (future)",
+              sha256: "c".repeat(64)
+            }
+          }
+        }
+      } as DiscoverySnapshot)
+    }, { processExecutor, grokXSearchTraceRoot: traceRoot });
+    const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
+    const invocation = await grok.prepare(
+      boundOperation(
+        grok,
+        "grok.x_search",
+        { query: "from:xai Grok", limit: 5 },
+        { executionCwd: traceRoot }
+      ),
+      context("grok")
+    );
+
+    try {
+      await expect(grok.execute(
+        invocation,
+        { emit() {} },
+        new AbortController().signal
+      )).rejects.toMatchObject({
+        code: "capability_unavailable",
+        details: {
+          stage: "output_parse",
+          reason: "native_call_count_mismatch"
+        }
+      });
+      expect(processExecutor).toHaveBeenCalledTimes(2);
+    } finally {
+      await rm(traceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("does not retry native X-search fan-out above the allowed maximum", async () => {
+    const traceRoot = await mkdtemp(join(tmpdir(), "gateway-grok-assembly-trace-"));
+    let attempt = 0;
+    const processExecutor = vi.fn(async (command: {
+      argv: string[];
+      cwd: string;
+    }) => {
+      attempt += 1;
+      const sessionIndex = command.argv.indexOf("--session-id");
+      const sessionId = command.argv[sessionIndex + 1];
+      const nativeCall = {
+        type: "backend_tool_call",
+        kind: {
+          tool_type: "x_search",
+          name: "x_keyword_search",
+          input: JSON.stringify({
+            query: "from:xai Grok",
+            limit: 5,
+            mode: "Latest"
+          })
+        }
+      };
+      await writeGrokXSearchTrace(
+        traceRoot,
+        { command },
+        attempt === 1
+          ? [nativeCall, nativeCall, nativeCall, nativeCall]
+          : [nativeCall]
+      );
+      return {
+        exitCode: 0,
+        signal: null,
+        stderr: "",
+        stdout: JSON.stringify({
+          text: JSON.stringify({
+            query: "from:xai Grok",
+            results: [{
+              text: "a valid result if a forbidden retry were attempted",
+              url: "https://x.com/xai/status/123"
+            }]
+          }),
+          stopReason: "EndTurn",
+          sessionId
+        }),
+        timedOut: false,
+        cancelled: false,
+        outputOverflow: false,
+        terminationConfirmed: true
+      };
+    });
+    const drivers = createBuiltInExecutionDriversForTest({
+      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      currentDiscovery: () => ({
+        providers: {
+          grok: {
+            binaryIdentity: {
+              version: "grok 0.2.111 (future)",
+              sha256: "c".repeat(64)
+            }
+          }
+        }
+      } as DiscoverySnapshot)
+    }, { processExecutor, grokXSearchTraceRoot: traceRoot });
+    const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
+    const invocation = await grok.prepare(
+      boundOperation(
+        grok,
+        "grok.x_search",
+        { query: "from:xai Grok", limit: 5 },
+        { executionCwd: traceRoot }
+      ),
+      context("grok")
+    );
+
+    try {
+      await expect(grok.execute(
+        invocation,
+        { emit() {} },
+        new AbortController().signal
+      )).rejects.toMatchObject({
+        code: "capability_unavailable",
+        details: {
+          stage: "output_parse",
+          reason: "native_call_count_exceeded"
+        }
+      });
+      expect(processExecutor).toHaveBeenCalledTimes(1);
+    } finally {
+      await rm(traceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.each([1, 999])(
+    "retries one missing native X-search call with %ims remaining in the original timeout",
+    async remainingMs => {
+      const traceRoot = await mkdtemp(join(tmpdir(), "gateway-grok-assembly-trace-"));
+      let attempt = 0;
+      let clockReads = 0;
+      const now = () => {
+        clockReads += 1;
+        return clockReads === 1 ? 10_000 : 11_000 - remainingMs;
+      };
+      const processExecutor = vi.fn(async (command: {
+        argv: string[];
+        cwd: string;
+        timeoutMs: number;
+      }) => {
+        attempt += 1;
+        const sessionIndex = command.argv.indexOf("--session-id");
+        const sessionId = command.argv[sessionIndex + 1];
+        await writeGrokXSearchTrace(
+          traceRoot,
+          { command },
+          attempt === 1
+            ? [{ type: "assistant", content: "first attempt omitted the native call" }]
+            : [{
+                type: "backend_tool_call",
+                kind: {
+                  tool_type: "x_search",
+                  name: "x_keyword_search",
+                  input: JSON.stringify({
+                    query: "from:xai Grok",
+                    limit: 5,
+                    mode: "Latest"
+                  })
+                }
+              }]
+        );
+        return {
+          exitCode: 0,
+          signal: null,
+          stderr: "",
+          stdout: JSON.stringify({
+            text: JSON.stringify({
+              query: "from:xai Grok",
+              results: [{
+                text: "first line\nsecond line",
+                url: "https://x.com/xai/status/123"
+              }]
+            }),
+            stopReason: "EndTurn",
+            sessionId
+          }),
+          timedOut: false,
+          cancelled: false,
+          outputOverflow: false,
+          terminationConfirmed: true
+        };
+      });
+      const drivers = createBuiltInExecutionDriversForTest({
+        config: normalizeGatewayConfig({
+          version: 1,
+          executionMode: "compatibility",
+          timeouts: { requestMs: 1_000 }
+        }),
+        currentDiscovery: () => ({
+          providers: {
+            grok: {
+              binaryIdentity: {
+                version: "grok 0.2.111 (future)",
+                sha256: "c".repeat(64)
+              }
+            }
+          }
+        } as DiscoverySnapshot)
+      }, { processExecutor, grokXSearchTraceRoot: traceRoot, now });
+      const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
+      const invocation = await grok.prepare(
+        boundOperation(
+          grok,
+          "grok.x_search",
+          { query: "from:xai Grok", limit: 5 },
+          { executionCwd: traceRoot }
+        ),
+        context("grok")
+      );
+      const firstSessionIndex = invocation.command.argv.indexOf("--session-id");
+      const firstSessionId = invocation.command.argv[firstSessionIndex + 1];
+
+      try {
+        const raw = await grok.execute(
+          invocation,
+          { emit() {} },
+          new AbortController().signal
+        );
+        const normalized = await grok.normalize(raw, "grok.x_search");
+
+        expect(processExecutor).toHaveBeenCalledTimes(2);
+        expect(processExecutor.mock.calls[1]![0].timeoutMs)
+          .toBe(remainingMs);
+        expect(raw.nativeSessionId).not.toBe(firstSessionId);
+        expect(normalized).toMatchObject({
+          structured: {
+            results: [{ text: "first line\nsecond line" }]
+          },
+          warnings: expect.arrayContaining([
+            expect.objectContaining({ code: "grok_x_search_native_retry" })
+          ])
+        });
+      } finally {
+        await rm(traceRoot, { recursive: true, force: true });
+      }
+    }
+  );
 
   it("rejects X-search output above the verified native-call capacity", async () => {
     const traceRoot = await mkdtemp(join(tmpdir(), "gateway-grok-assembly-trace-"));
@@ -600,6 +1026,7 @@ describe("built-in execution driver assembly", () => {
           reason: "result_count_exceeds_verified_native_capacity"
         }
       });
+      expect(processExecutor).toHaveBeenCalledTimes(1);
     } finally {
       await rm(traceRoot, { recursive: true, force: true });
     }

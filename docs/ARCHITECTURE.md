@@ -78,9 +78,17 @@ Experimental. Exact normalized `grok.x_search` opt-in is
 required for registration. The compatibility driver then pins the accepted
 Grok CLI identity as a warning baseline, emits a closed schema and isolated
 session, and verifies the persisted provider trace before normalization.
-Strict mode retains exact identity binding. Only one exact native
-`x_search` backend call may appear; any mismatched query/limit/mode, other tool
-call, missing trace, or non-X status source fails closed. The operation remains
+Strict mode retains exact identity binding. The canonical caller cwd remains
+part of the request identity, while the provider process runs from a private
+Gateway-owned context directory. The operation fails closed if that directory
+is equal to or nested within the canonical caller workspace. This separation
+is not an OS sandbox and cannot exclude global or provider-defined ancestor
+context. A bounded fan-out of one to three same-parameter native `x_search`
+backend calls may appear; any excessive fan-out, mismatched query/limit/mode,
+other tool call, missing trace, or non-X status source fails closed. Only a
+trace with zero native calls may trigger one fresh-session retry, and only
+while the original timeout has positive time remaining. A successful retry
+adds `grok_x_search_native_retry` to the public warnings. The operation remains
 Experimental rather than Stable.
 
 Tool registration is driven by normalized operation descriptors. A provider

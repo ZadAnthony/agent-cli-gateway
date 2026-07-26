@@ -1,6 +1,6 @@
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -11,6 +11,7 @@ import {
   assertGrokCompatXSearchResultWithinTrace,
   assertGrokCompatXSearchRuntime,
   bindGrokCompatXSearch,
+  ensureGrokCompatXSearchExecutionCwd,
   parseGrokCompatXSearchOutput,
   verifyGrokCompatXSearchTrace
 } from "../../src/providers/drivers/grok/compatXSearch.js";
@@ -78,6 +79,40 @@ describe("compatibility Grok native X search", () => {
       }
     } as Parameters<typeof assertGrokCompatXSearchRuntime>[0];
   }
+
+  it("prepares a private Gateway-owned context outside the caller workspace", async () => {
+    const stateRoot = await mkdtemp(join(tmpdir(), "gateway-grok-x-state-"));
+    const callerWorkspace = await mkdtemp(join(tmpdir(), "gateway-grok-x-workspace-"));
+    roots.push(stateRoot, callerWorkspace);
+
+    const executionCwd = ensureGrokCompatXSearchExecutionCwd(stateRoot, callerWorkspace);
+
+    expect(executionCwd).toBe(await realpath(join(stateRoot, "grok-x-search-context")));
+    expect((await stat(executionCwd)).mode & 0o777).toBe(0o700);
+    expect(executionCwd).not.toBe(callerWorkspace);
+  });
+
+  it("rejects a relative state root nested within the canonical caller workspace", async () => {
+    const callerWorkspace = await mkdtemp(join(process.cwd(), "gateway-grok-x-workspace-"));
+    roots.push(callerWorkspace);
+    const relativeStateRoot = join(relative(process.cwd(), callerWorkspace), "state");
+
+    expect(() => ensureGrokCompatXSearchExecutionCwd(relativeStateRoot, callerWorkspace))
+      .toThrowError(expect.objectContaining({
+        code: "capability_unavailable",
+        details: { reason: "isolation_context_invalid" }
+      }));
+  });
+
+  it("rejects a symlinked isolated context", async () => {
+    const stateRoot = await mkdtemp(join(tmpdir(), "gateway-grok-x-state-"));
+    const outside = await mkdtemp(join(tmpdir(), "gateway-grok-x-outside-"));
+    roots.push(stateRoot, outside);
+    await symlink(outside, join(stateRoot, "grok-x-search-context"));
+
+    expect(() => ensureGrokCompatXSearchExecutionCwd(stateRoot, process.cwd()))
+      .toThrow("isolated context is not a regular directory");
+  });
 
   it("treats runtime identity drift as observable degradation in compatibility mode", () => {
     const check = assertGrokCompatXSearchRuntime(
@@ -217,7 +252,10 @@ describe("compatibility Grok native X search", () => {
     ]);
 
     expect(() => verifyGrokCompatXSearchTrace(binding, process.cwd(), sessionId, root))
-      .toThrow("bounded provider-native backend fan-out");
+      .toThrowError(expect.objectContaining({
+        code: "capability_unavailable",
+        details: { reason: "native_call_count_exceeded" }
+      }));
   });
 
   it("rejects a native limit above the requested upper bound with a stable reason", async () => {
@@ -264,7 +302,7 @@ describe("compatibility Grok native X search", () => {
         query: "bitcoin",
         results: [{ text: "market", url: "https://x.com/a/status/123" }]
       }),
-      stopReason: "end_turn",
+      stopReason: "EndTurn",
       sessionId,
       requestId: "request-current-json",
       usage: { inputTokens: 10, outputTokens: 20 },
@@ -277,6 +315,53 @@ describe("compatibility Grok native X search", () => {
     ]);
   });
 
+  it("accepts the legacy Grok end_turn stop reason", () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+    const parsed = parseGrokCompatXSearchOutput(JSON.stringify({
+      text: JSON.stringify({
+        query: "bitcoin",
+        results: [{ text: "market", url: "https://x.com/a/status/123" }]
+      }),
+      stopReason: "end_turn",
+      sessionId
+    }), binding);
+
+    expect(parsed.terminalSessionId).toBe(sessionId);
+  });
+
+  it("accepts normal line breaks in X post text while retaining the closed result contract", () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+    const parsed = parseGrokCompatXSearchOutput(JSON.stringify({
+      text: JSON.stringify({
+        query: "bitcoin",
+        results: [{
+          text: "first line\nsecond line",
+          url: "https://x.com/a/status/123"
+        }]
+      }),
+      stopReason: "EndTurn",
+      sessionId
+    }), binding);
+
+    expect(parsed.result.results[0]?.text).toBe("first line\nsecond line");
+  });
+
+  it("still rejects NUL bytes in X post text", () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+
+    expect(() => parseGrokCompatXSearchOutput(JSON.stringify({
+      text: JSON.stringify({
+        query: "bitcoin",
+        results: [{
+          text: "unsafe\u0000text",
+          url: "https://x.com/a/status/123"
+        }]
+      }),
+      stopReason: "EndTurn",
+      sessionId
+    }), binding)).toThrow("result 0 text is invalid");
+  });
+
   it("rejects a current Grok JSON envelope whose session is not the bound session", () => {
     const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
 
@@ -285,7 +370,7 @@ describe("compatibility Grok native X search", () => {
         query: "bitcoin",
         results: [{ text: "market", url: "https://x.com/a/status/123" }]
       }),
-      stopReason: "end_turn",
+      stopReason: "EndTurn",
       sessionId: "11111111-1111-4111-8111-111111111111",
       requestId: "request-current-json"
     }), binding)).toThrow("terminal session id");
@@ -296,7 +381,7 @@ describe("compatibility Grok native X search", () => {
 
     expect(() => parseGrokCompatXSearchOutput(JSON.stringify({
       text: "not-json",
-      stopReason: "end_turn",
+      stopReason: "EndTurn",
       sessionId,
       requestId: "request-current-json"
     }), binding)).toThrow("envelope text");
@@ -315,7 +400,7 @@ describe("compatibility Grok native X search", () => {
       }),
       sessionId,
       ...envelope
-    }), binding)).toThrow("complete with end_turn");
+    }), binding)).toThrow("supported end-turn reason");
   });
 
   it("defers no-source failure until after native trace verification", async () => {
@@ -327,7 +412,10 @@ describe("compatibility Grok native X search", () => {
     const root = await traceRoot([{ type: "assistant", content: "unsupported evidence" }]);
 
     expect(() => verifyGrokCompatXSearchTrace(binding, process.cwd(), parsed.terminalSessionId, root))
-      .toThrow("bounded provider-native backend fan-out");
+      .toThrowError(expect.objectContaining({
+        code: "capability_unavailable",
+        details: { reason: "native_call_count_mismatch" }
+      }));
     expect(() => assertGrokCompatXSearchHasSources(parsed.result))
       .toThrow("returned no X sources");
   });

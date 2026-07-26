@@ -60,7 +60,18 @@ with degraded warnings.
   registers it. Compatibility mode permits CLI version/hash drift only as a
   structured warning; strict mode still requires the accepted identity. In
   either mode, the persisted trace must prove a bounded one-to-three-call
-  same-parameter native X backend fan-out.
+  same-parameter native X backend fan-out. The provider process runs from a
+  private Gateway-owned context directory instead of the canonical caller
+  workspace. The canonical caller cwd remains part of request identity but is
+  not the provider process cwd, and the operation fails closed if the isolated
+  directory is equal to or nested within that workspace. This cwd separation
+  is not an OS sandbox: global or provider-defined ancestor context may remain.
+  Exact-operation allow/deny rules and persisted-trace verification remain the
+  fail-closed evidence boundary. A trace containing zero native X-search calls
+  permits one fresh-session retry only while the original timeout has positive
+  time remaining. A successful retry adds the public
+  `grok_x_search_native_retry` warning; no other contract or provenance failure
+  is retryable.
 - `grok.x_search` is classified as `read_only`. Public/internal pre-job denials
   are retained only as bounded daily aggregates and surfaced by `doctor`;
   prompt, query, cwd, request id, response, and credentials are never stored.
