@@ -378,7 +378,6 @@ function enforceSpec(spec: OperationSpec, context: DriverExecutionContext): void
 
 function validateInitialize(value: unknown): void {
   const source = plain(value, "Codex initialize result");
-  exactFields(source, CODEX_APP_SERVER_INITIALIZE_OUTPUT_PROTOCOL_FIELDS, "Codex initialize result");
   stringField(source.codexHome, "Codex home", 16_384);
   stringField(source.platformFamily, "Codex platform family", 128);
   stringField(source.platformOs, "Codex platform OS", 128);

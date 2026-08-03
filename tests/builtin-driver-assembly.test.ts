@@ -253,6 +253,7 @@ describe("built-in execution driver assembly", () => {
           approvalsReviewer: "user",
           cwd: executionCwd,
           initialTurnsPage: { items: [], nextCursor: null },
+          itemsBackwardsCursor: null,
           instructionSources: {},
           model: reportedModel,
           modelProvider: "openai",
@@ -274,11 +275,13 @@ describe("built-in execution driver assembly", () => {
             ephemeral: false,
             extra: null,
             historyMode: "full",
+            canAcceptDirectInput: true,
             source: "appServer",
-            cliVersion: "0.144.4",
+            cliVersion: "0.146.0",
             cwd: executionCwd,
             turns: []
-          }
+          },
+          turnsBackwardsCursor: null
         };
       })
     };

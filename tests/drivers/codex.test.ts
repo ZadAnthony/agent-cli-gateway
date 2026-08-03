@@ -435,8 +435,8 @@ describe("Codex exec/review", () => {
     expect(JSON.stringify(output)).not.toContain("private");
   });
 
-  it("rejects drift fields on real exec ThreadItem variants instead of silently accepting them", () => {
-    expect(() => normalizeCodexExecOutput([
+  it("ignores additive fields on known exec items while projecting validated fields", () => {
+    const output = normalizeCodexExecOutput([
       JSON.stringify({ type: "thread.started", thread_id: "thread-1" }),
       JSON.stringify({ type: "turn.started" }),
       JSON.stringify({
@@ -450,7 +450,14 @@ describe("Codex exec/review", () => {
         type: "turn.completed",
         usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 0 }
       })
-    ].join("\n"), { operationId: "codex.request" })).toThrow("protocol_incompatible");
+    ].join("\n"), { operationId: "codex.request" });
+    expect(output).toMatchObject({
+      nativeSessionId: "thread-1",
+      events: expect.arrayContaining([
+        expect.objectContaining({ kind: "tool", payload: expect.objectContaining({ toolName: "command_execution" }) })
+      ])
+    });
+    expect(JSON.stringify(output)).not.toContain("future_private_field");
   });
 
   it("executes an owned invocation once without inventing a provider-reported model", async () => {
@@ -1114,7 +1121,7 @@ describe("Codex app-server subset", () => {
     }, expect.any(Object));
   });
 
-  it("projects account/model discovery and rejects unknown result fields", async () => {
+  it("projects account/model discovery and ignores additive result fields", async () => {
     const modelList = JSON.parse(await readFile(fixturePath("model-list.json"), "utf8")) as unknown;
     expect(normalizeCodexAppServerResult("account/read", {
       account: { type: "chatgpt", email: "private@example.test", planType: "plus" },
@@ -1131,8 +1138,14 @@ describe("Codex app-server subset", () => {
       ],
       nextCursor: null
     });
-    expect(() => normalizeCodexAppServerResult("model/list", { ...modelList as object, private: true }))
-      .toThrow("protocol_incompatible");
+    expect(normalizeCodexAppServerResult("model/list", { ...modelList as object, futureMetadata: true }))
+      .toEqual({
+        models: [
+          { provider: "codex", id: "gpt-5.4", displayName: "GPT-5.4", isDefault: true },
+          { provider: "codex", id: "gpt-5.3-codex", displayName: "GPT-5.3 Codex", isDefault: false }
+        ],
+        nextCursor: null
+      });
   });
 
   it("projects the generated ThreadForkResponse returned by app-server thread/fork", () => {
@@ -1374,7 +1387,7 @@ describe("Codex app-server subset", () => {
     expect(driverFailureProcessCloseConfirmed(failure)).toBe(false);
   });
 
-  it("fails closed on protocol drift and never falls back to codex exec", async () => {
+  it("ignores additive initialize fields and continues through the bound method", async () => {
     const calls: string[] = [];
     const client: HandshakeClient = {
       async initialize() {
@@ -1384,7 +1397,10 @@ describe("Codex app-server subset", () => {
         };
       },
       notify() {},
-      async request(method) { calls.push(method); return {}; },
+      async request(method) {
+        calls.push(method);
+        return JSON.parse(await readFile(fixturePath("model-list.json"), "utf8")) as unknown;
+      },
       onNotification() { return () => {}; },
       async close() {},
       async terminationConfirmed() { return true; }
@@ -1397,11 +1413,11 @@ describe("Codex app-server subset", () => {
     const prepared = await driver.prepare(operation("codex.app_server_driver", "codex.app_server"), {
       policy: normalizeExecutionPolicy({}, { provider: "codex" })
     });
-    const failure = await driver.execute(prepared, { emit() {} }, new AbortController().signal)
-      .then(() => undefined, error => error as unknown);
-    expect(failure).toMatchObject({ code: "protocol_incompatible" });
-    expect(driverFailureProcessCloseConfirmed(failure)).toBe(true);
-    expect(calls).toEqual([]);
+    const raw = await driver.execute(prepared, { emit() {} }, new AbortController().signal);
+    await expect(driver.normalize(raw, "codex.app_server_driver")).resolves.toMatchObject({
+      structured: { models: expect.any(Array) }
+    });
+    expect(calls).toEqual(["model/list"]);
   });
 
   it("preserves a sanitized protocol failure code from direct app-server execution", async () => {

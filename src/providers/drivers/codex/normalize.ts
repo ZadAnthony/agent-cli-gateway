@@ -95,30 +95,6 @@ export const CODEX_APP_SERVER_NOTIFICATION_PROTOCOL_FIELDS = Object.freeze({
   error: Object.freeze(["error", "error.message", "threadId", "turnId", "willRetry"] as const)
 });
 
-// Compatibility-only observation for Codex 0.144.x. Keep this separate from
-// the frozen exact app-server contract above so current CLI drift cannot
-// silently promote the accepted strict baseline.
-const CODEX_COMPAT_THREAD_RESULT_FIELDS = Object.freeze([
-  ...CODEX_APP_SERVER_OUTPUT_PROTOCOL_FIELDS["thread/resume"],
-  "activePermissionProfile",
-  "initialTurnsPage",
-  "multiAgentMode",
-  "runtimeWorkspaceRoots"
-] as const);
-const CODEX_COMPAT_THREAD_FIELDS = Object.freeze([
-  ...CODEX_APP_SERVER_OUTPUT_PROTOCOL_FIELDS.thread,
-  "extra",
-  "historyMode"
-] as const);
-
-function topLevelProtocolFields(fields: readonly string[]): string[] {
-  return fields.filter(field => !field.includes(".") && !field.includes("[]"));
-}
-
-function nestedProtocolFields(fields: readonly string[], prefix: string): string[] {
-  return fields.filter(field => field.startsWith(prefix)).map(field => field.slice(prefix.length));
-}
-
 const EXEC_OPERATIONS = new Set([
   "codex.request", "codex.stream", "codex.structured_request", "codex.exact_model",
   "codex.resume_session", "codex.continue_session", "codex.capture_session",
@@ -153,11 +129,6 @@ function own(source: PlainRecord, key: string): unknown {
   const descriptor = Object.getOwnPropertyDescriptor(source, key);
   if (!descriptor || !("value" in descriptor)) return fail("protocol_incompatible", "provider output contains a non-data field");
   return descriptor.value;
-}
-
-function exactFields(source: PlainRecord, allowed: readonly string[], field: string): void {
-  const unknown = Object.keys(source).filter(key => !allowed.includes(key));
-  if (unknown.length > 0) fail("protocol_incompatible", `${field} contains unsupported fields`);
 }
 
 function safeString(value: unknown, field: string, maximum = 4_096): string {
@@ -305,23 +276,19 @@ export function normalizeCodexExecOutput(input: string, options: CodexNormalizeO
     const frame = record(value, "Codex event");
     const type = safeString(own(frame, "type"), "Codex event type", 128);
     if (type === "thread.started") {
-      exactFields(frame, ["type", "thread_id"], "Codex thread.started event");
       nativeSessionId = identity(nativeSessionId, safeString(own(frame, "thread_id"), "thread identity", 512), "thread identity");
       events.push(event("status", at, { status: "thread_started" }));
       continue;
     }
     if (type === "turn.started") {
-      exactFields(frame, ["type"], "Codex turn.started event");
       events.push(event("status", at, { status: "turn_started" }));
       continue;
     }
     if (type === "item.started" || type === "item.updated" || type === "item.completed") {
-      exactFields(frame, ["type", "item"], `Codex ${type} event`);
       const item = record(own(frame, "item"), "Codex completed item");
       safeString(own(item, "id"), "Codex item identity", 512);
       const itemType = safeString(own(item, "type"), "Codex item type", 128);
       if (itemType === "agent_message") {
-        exactFields(item, ["id", "type", "text"], "Codex agent message");
         if (type === "item.completed") {
           const publicText = redactKnownSecrets(safeString(own(item, "text"), "agent message", 10 * 1024 * 1024), secrets);
           text.push(publicText);
@@ -329,16 +296,6 @@ export function normalizeCodexExecOutput(input: string, options: CodexNormalizeO
           events.push(event("message_delta", at, { text: publicText }));
         }
       } else if (["command_execution", "mcp_tool_call", "collab_tool_call", "web_search", "file_change"].includes(itemType)) {
-        const fields: Record<string, readonly string[]> = {
-          command_execution: ["id", "type", "command", "aggregated_output", "exit_code", "status"],
-          mcp_tool_call: ["id", "type", "server", "tool", "arguments", "result", "error", "status"],
-          collab_tool_call: [
-            "id", "type", "tool", "sender_thread_id", "receiver_thread_ids", "prompt", "agents_states", "status"
-          ],
-          web_search: ["id", "type", "query", "action"],
-          file_change: ["id", "type", "changes", "status"]
-        };
-        exactFields(item, fields[itemType]!, `Codex ${itemType} item`);
         const status = optionalString(item, "status", "tool status", 64) ?? "completed";
         events.push(event("tool", at, {
           toolName: itemType,
@@ -346,14 +303,8 @@ export function normalizeCodexExecOutput(input: string, options: CodexNormalizeO
           status
         }));
       } else if (itemType === "reasoning" || itemType === "todo_list") {
-        exactFields(
-          item,
-          itemType === "reasoning" ? ["id", "type", "text"] : ["id", "type", "items"],
-          `Codex ${itemType} item`
-        );
         events.push(event("status", at, { status: `${itemType}_${type.slice(5)}` }));
       } else if (itemType === "error") {
-        exactFields(item, ["id", "type", "message"], "Codex error item");
         return fail("provider_failure", "Codex execution item failed");
       } else {
         return fail("protocol_incompatible", "Codex item type is unsupported");
@@ -361,9 +312,7 @@ export function normalizeCodexExecOutput(input: string, options: CodexNormalizeO
       continue;
     }
     if (type === "turn.completed") {
-      exactFields(frame, ["type", "usage"], "Codex turn.completed event");
       const usage = record(own(frame, "usage"), "Codex turn usage");
-      exactFields(usage, ["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens"], "Codex turn usage");
       for (const field of ["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens"] as const) {
         const value = own(usage, field);
         if (!Number.isSafeInteger(value) || (value as number) < 0) return fail("protocol_incompatible", "Codex turn usage is invalid");
@@ -401,7 +350,6 @@ export function normalizeCodexReviewOutput(input: string, options: CodexNormaliz
 
 function model(value: unknown): Readonly<Record<string, unknown>> {
   const source = record(value, "Codex model");
-  exactFields(source, nestedProtocolFields(CODEX_APP_SERVER_OUTPUT_PROTOCOL_FIELDS["model/list"], "data[]."), "Codex model");
   for (const field of ["defaultReasoningEffort", "description", "displayName", "id", "model"] as const) {
     safeString(own(source, field), `model ${field}`, 1_024);
   }
@@ -424,25 +372,18 @@ export function normalizeCodexAppServerResult(method: string, value: unknown): R
   }
   const source = record(value, "Codex app-server result");
   if (method === "account/read") {
-    exactFields(source, topLevelProtocolFields(CODEX_APP_SERVER_OUTPUT_PROTOCOL_FIELDS["account/read"]), "account/read result");
     if (typeof own(source, "requiresOpenaiAuth") !== "boolean") return fail("protocol_incompatible", "account auth requirement is invalid");
     const account = own(source, "account");
     if (account === null) return Object.freeze({ authentication: "missing" });
     const accountRecord = record(account, "Codex account");
     const mode = safeString(own(accountRecord, "type"), "account mode", 128);
-    const accountFields = nestedProtocolFields(CODEX_APP_SERVER_OUTPUT_PROTOCOL_FIELDS["account/read"], "account.");
-    if (mode === "apiKey") exactFields(accountRecord, accountFields.filter(field => field === "type"), "Codex API-key account");
-    else if (mode === "chatgpt") {
-      exactFields(accountRecord, accountFields.filter(field => ["email", "planType", "type"].includes(field)), "Codex ChatGPT account");
+    if (mode === "chatgpt") {
       if (own(accountRecord, "email") !== null) safeString(own(accountRecord, "email"), "account email", 1_024);
       safeString(own(accountRecord, "planType"), "account plan", 128);
-    } else if (mode === "amazonBedrock") {
-      exactFields(accountRecord, accountFields.filter(field => ["credentialSource", "type"].includes(field)), "Codex Bedrock account");
-    } else return fail("protocol_incompatible", "account mode is unsupported");
+    } else if (mode !== "apiKey" && mode !== "amazonBedrock") return fail("protocol_incompatible", "account mode is unsupported");
     return Object.freeze({ authentication: "ready", accountMode: mode });
   }
   if (method === "model/list") {
-    exactFields(source, topLevelProtocolFields(CODEX_APP_SERVER_OUTPUT_PROTOCOL_FIELDS["model/list"]), "model/list result");
     const data = own(source, "data");
     const nextCursor = own(source, "nextCursor");
     if (!Array.isArray(data) || (nextCursor !== undefined && nextCursor !== null && typeof nextCursor !== "string")) {
@@ -455,9 +396,6 @@ export function normalizeCodexAppServerResult(method: string, value: unknown): R
     return Object.freeze({ models: Object.freeze(models), nextCursor: nextCursor ?? null });
   }
   if (["thread/start", "thread/resume", "thread/fork"].includes(method)) {
-    exactFields(source, CODEX_APP_SERVER_OUTPUT_PROTOCOL_FIELDS[
-      method as "thread/start" | "thread/resume" | "thread/fork"
-    ], `${method} result`);
     for (const field of ["approvalPolicy", "approvalsReviewer", "cwd", "model", "modelProvider", "sandbox", "thread"] as const) {
       if (own(source, field) === undefined) return fail("protocol_incompatible", `${method} result is missing ${field}`);
     }
@@ -469,7 +407,6 @@ export function normalizeCodexAppServerResult(method: string, value: unknown): R
     });
   }
   if (method === "turn/start") {
-    exactFields(source, CODEX_APP_SERVER_OUTPUT_PROTOCOL_FIELDS["turn/start"], "turn/start result");
     const turn = record(own(source, "turn"), "Codex turn");
     validateTurn(turn);
     return Object.freeze({
@@ -477,7 +414,6 @@ export function normalizeCodexAppServerResult(method: string, value: unknown): R
       status: optionalString(turn, "status", "turn status", 128) ?? "started"
     });
   }
-  exactFields(source, CODEX_APP_SERVER_OUTPUT_PROTOCOL_FIELDS["turn/interrupt"], "turn/interrupt result");
   return Object.freeze({ interrupted: true });
 }
 
@@ -485,7 +421,6 @@ export function normalizeCodexCompatibilityThreadResume(
   value: unknown
 ): Readonly<{ nativeSessionId: string; actualModel: string }> {
   const source = record(value, "compatibility thread/resume result");
-  exactFields(source, CODEX_COMPAT_THREAD_RESULT_FIELDS, "compatibility thread/resume result");
   for (const field of ["cwd", "model", "thread"] as const) {
     if (own(source, field) === undefined) {
       return fail("protocol_incompatible", `compatibility thread/resume result is missing ${field}`);
@@ -528,7 +463,6 @@ export function verifyCodexExecThreadIdentity(
 ): void {
   const source = record(value, "thread/resume result");
   const thread = record(own(source, "thread"), "Codex thread");
-  exactFields(source, CODEX_COMPAT_THREAD_RESULT_FIELDS, "compatibility thread/resume result");
   validateCompatibilityThread(thread);
   if (safeString(own(source, "cwd"), "thread/resume cwd", 16_384) !== expected.cwd ||
       safeString(own(thread, "cwd"), "thread cwd", 16_384) !== expected.cwd ||
@@ -538,7 +472,6 @@ export function verifyCodexExecThreadIdentity(
 }
 
 function validateCompatibilityThread(thread: PlainRecord): void {
-  exactFields(thread, CODEX_COMPAT_THREAD_FIELDS, "compatibility Codex thread");
   for (const field of ["cliVersion", "cwd", "id", "modelProvider", "sessionId"] as const) {
     safeString(own(thread, field), `thread ${field}`, 16_384);
   }
@@ -553,7 +486,6 @@ function validateCompatibilityThread(thread: PlainRecord): void {
 }
 
 function validateThread(thread: PlainRecord): void {
-  exactFields(thread, CODEX_APP_SERVER_OUTPUT_PROTOCOL_FIELDS.thread, "Codex thread");
   for (const field of ["cliVersion", "cwd", "id", "modelProvider", "sessionId"] as const) {
     safeString(own(thread, field), `thread ${field}`, 16_384);
   }
@@ -568,7 +500,6 @@ function validateThread(thread: PlainRecord): void {
 }
 
 function validateTurn(turn: PlainRecord): void {
-  exactFields(turn, CODEX_APP_SERVER_OUTPUT_PROTOCOL_FIELDS.turn, "Codex turn");
   safeString(own(turn, "id"), "turn identity", 512);
   if (!Array.isArray(own(turn, "items")) || !["completed", "interrupted", "failed", "inProgress"].includes(own(turn, "status") as string)) {
     return fail("protocol_incompatible", "turn generated fields are invalid");
@@ -588,13 +519,11 @@ export function normalizeCodexAppServerNotification(
   const timestamp = observedAt(at);
   const secrets = knownSecrets(secretsInput);
   if (method === "thread/started") {
-    exactFields(source, CODEX_APP_SERVER_NOTIFICATION_PROTOCOL_FIELDS["thread/started"], "thread/started notification");
     const thread = record(own(source, "thread"), "notification thread");
     validateThread(thread);
     return event("status", timestamp, { status: "thread_started", nativeSessionId: safeString(own(thread, "id"), "thread identity", 512) });
   }
   if (method === "turn/started" || method === "turn/completed") {
-    exactFields(source, CODEX_APP_SERVER_NOTIFICATION_PROTOCOL_FIELDS[method], `${method} notification`);
     safeString(own(source, "threadId"), "notification thread identity", 512);
     const turn = record(own(source, "turn"), "notification turn");
     validateTurn(turn);
@@ -604,18 +533,15 @@ export function normalizeCodexAppServerNotification(
     });
   }
   if (method === "item/agentMessage/delta") {
-    exactFields(source, CODEX_APP_SERVER_NOTIFICATION_PROTOCOL_FIELDS["item/agentMessage/delta"], "agent message delta notification");
     for (const field of ["itemId", "threadId", "turnId"] as const) safeString(own(source, field), `notification ${field}`, 512);
     return event("message_delta", timestamp, {
       text: redactKnownSecrets(safeString(own(source, "delta"), "message delta", 1024 * 1024), secrets)
     });
   }
-  exactFields(source, topLevelProtocolFields(CODEX_APP_SERVER_NOTIFICATION_PROTOCOL_FIELDS.error), "error notification");
   safeString(own(source, "threadId"), "error thread identity", 512);
   safeString(own(source, "turnId"), "error turn identity", 512);
   if (typeof own(source, "willRetry") !== "boolean") return fail("protocol_incompatible", "error retry flag is invalid");
   const errorValue = record(own(source, "error"), "Codex notification error");
-  exactFields(errorValue, nestedProtocolFields(CODEX_APP_SERVER_NOTIFICATION_PROTOCOL_FIELDS.error, "error."), "Codex notification error");
   safeString(own(errorValue, "message"), "Codex notification error message", 16_384);
   return event("error", timestamp, { code: "provider_failure", message: "Codex app-server reported an error" });
 }
