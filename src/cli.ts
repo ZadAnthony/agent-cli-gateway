@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -89,12 +89,22 @@ export async function startMcpRuntime(
   }
 }
 
+export async function readStandardInput(
+  input: AsyncIterable<unknown> = process.stdin
+): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of input) {
+    chunks.push(Buffer.from(chunk as string | Uint8Array));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 function defaultIo(): CliIo {
   return {
     stdout: text => process.stdout.write(text),
     stderr: text => process.stderr.write(text),
     env: process.env,
-    stdin: async () => readFileSync(0, "utf8")
+    stdin: () => readStandardInput()
   };
 }
 
@@ -381,7 +391,8 @@ function runFailure(
   message: string,
   code = "unsupported_field",
   provider?: ProviderId,
-  operation?: CliOperation
+  operation?: CliOperation,
+  retryable = false
 ): Record<string, unknown> {
   return {
     contractVersion: CONTRACT_VERSION,
@@ -392,10 +403,25 @@ function runFailure(
     code,
     phase: "cli",
     message,
-    retryable: false,
+    retryable,
     warnings: [],
     artifact: null
   };
+}
+
+class CliInputError extends Error {
+  constructor(cause: unknown) {
+    super(`stdin transport failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+    this.name = "CliInputError";
+  }
+}
+
+async function readRunPrompt(io: CliIo): Promise<string | undefined> {
+  try {
+    return (await io.stdin?.())?.trim();
+  } catch (error) {
+    throw new CliInputError(error);
+  }
 }
 
 function assertRunOptions(argv: string[]): void {
@@ -597,7 +623,7 @@ export async function main(
             (optionValue(argv, "--model") !== undefined || optionValue(argv, "--effort") !== undefined)) {
           throw optionError("media operations use the provider media skill and do not accept --model or --effort");
         }
-        const prompt = (await io.stdin?.())?.trim();
+        const prompt = await readRunPrompt(io);
         if (!prompt) throw optionError("run requires a non-empty prompt on stdin");
         const cwd = realpathSync(optionValue(argv, "--cwd") ?? process.cwd());
         const loaded = await deps.loadConfig({ path: optionValue(argv, "--config"), env: io.env });
@@ -623,11 +649,13 @@ export async function main(
         const operation = operationValue !== undefined && CLI_OPERATIONS.has(operationValue as CliOperation)
           ? operationValue as CliOperation
           : undefined;
+        const inputFailure = error instanceof CliInputError;
         io.stdout(`${JSON.stringify(runFailure(
           error instanceof Error ? error.message : String(error),
-          "unsupported_field",
+          inputFailure ? "provider_failure" : "unsupported_field",
           provider,
-          operation
+          operation,
+          inputFailure
         ))}\n`);
         return 2;
       }

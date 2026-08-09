@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
@@ -10,6 +11,7 @@ import {
   main,
   oneShotRequestInvocation,
   providerScopedConfig,
+  readStandardInput,
   startMcpRuntime,
   type CliDependencies
 } from "../src/cli.js";
@@ -19,6 +21,17 @@ import { createGatewayServer, type GatewayServer } from "../src/server.js";
 import { openFixtureStateStore } from "../src/state/testing.js";
 
 describe("cli", () => {
+  it("preserves UTF-8 characters split across delayed stdin chunks", async () => {
+    const input = new PassThrough();
+    const encoded = Buffer.from("处理输入\n", "utf8");
+    setTimeout(() => {
+      input.write(encoded.subarray(0, 1));
+      input.end(encoded.subarray(1));
+    }, 5);
+
+    await expect(readStandardInput(input)).resolves.toBe("处理输入\n");
+  });
+
   it("awaits discovery startup once before the CLI stdio transport connects", async () => {
     const events: string[] = [];
     const runtime = {
@@ -580,6 +593,36 @@ describe("cli", () => {
     expect(JSON.parse(stdout.join(""))).toMatchObject({
       contractVersion: "1.0", operation: "agent_run", provider: "codex", ok: false,
       code: "unsupported_field"
+    });
+  });
+
+  it("reports a residual stdin transport failure as retryable", async () => {
+    const stdout: string[] = [];
+    const runOneShot = vi.fn();
+    const code = await main(["run", "--provider", "codex"], {
+      stdout: text => stdout.push(text),
+      stderr: () => undefined,
+      env: {} as NodeJS.ProcessEnv,
+      stdin: async () => {
+        throw Object.assign(new Error("resource temporarily unavailable"), { code: "EAGAIN" });
+      }
+    }, {
+      loadConfig: async () => ({
+        path: "/tmp/config.json", loaded: false, valid: true, config: normalizeGatewayConfig({})
+      }),
+      startMcp: async () => undefined,
+      runOneShot
+    });
+
+    expect(code).toBe(2);
+    expect(runOneShot).not.toHaveBeenCalled();
+    expect(JSON.parse(stdout.join(""))).toMatchObject({
+      operation: "agent_run",
+      provider: "codex",
+      ok: false,
+      code: "provider_failure",
+      retryable: true,
+      message: expect.stringContaining("stdin transport failed")
     });
   });
 
