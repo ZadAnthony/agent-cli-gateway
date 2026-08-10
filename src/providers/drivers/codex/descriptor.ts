@@ -26,6 +26,126 @@ export const CODEX_PUBLIC_NOTIFICATIONS = Object.freeze([
   "error"
 ] as const);
 
+/**
+ * The app-server variants intentionally stay data-only.  A non-null feature
+ * records both its outbound spelling and the native proof it requires; `null`
+ * means the executor must reject it before creating a provider client.
+ */
+export interface CodexAppServerProtocolProfile {
+  readonly id: "codex-app-server-strict-0.142.5" | "codex-app-server-compatibility-0.146";
+  readonly mode: "strict" | "compatibility";
+  readonly version: {
+    readonly cli: { readonly match: "exact" | "prefix"; readonly value: string };
+    readonly initializeUserAgentPrefix: "codex_app_server/0.142.5" | "codex_app_server/0.146.";
+    readonly acceptedEvidenceRequired: boolean;
+  };
+  readonly rpc: {
+    readonly methods: typeof CODEX_APP_SERVER_METHODS;
+    readonly publicNotifications: typeof CODEX_PUBLIC_NOTIFICATIONS;
+  };
+  readonly core: {
+    readonly freshTextTurn: true;
+    readonly resumeContinue: true;
+    readonly ephemeralFresh: true;
+  };
+  readonly wire: {
+    readonly readOnly: {
+      readonly threadSandbox: "readOnly" | "read-only";
+      readonly turnPolicyType: "readOnly";
+      readonly includeNetworkAccess: boolean;
+    };
+    readonly structuredOutput: null | { readonly turnField: "outputSchema" };
+    readonly images: null | { readonly remoteInputType: "image"; readonly localInputType: "localImage" };
+    readonly workspaceWrite: null | {
+      readonly threadSandbox: "workspace-write";
+      readonly turnPolicyType: "workspaceWrite";
+      readonly networkField: "networkAccess";
+      readonly rootsField: "writableRoots";
+      readonly proof: { readonly method: "thread/settings/updated"; readonly payloadField: "threadSettings.sandboxPolicy" };
+    };
+    readonly webSearch: null | {
+      readonly configField: "web_search";
+      readonly configValue: "live";
+      readonly proof: { readonly method: "item/completed"; readonly itemType: "webSearch" };
+    };
+  };
+  readonly proof: {
+    readonly model: { readonly response: "thread/start|thread/resume|thread/fork"; readonly field: "model" };
+    readonly threadIdentity: { readonly response: "thread/start|thread/resume|thread/fork"; readonly field: "thread.id" };
+    readonly turnIdentity: { readonly response: "turn/start"; readonly field: "turn.id" };
+    readonly outputDelta: { readonly method: "item/agentMessage/delta"; readonly field: "delta" };
+    readonly terminal: { readonly method: "turn/completed"; readonly status: "completed" };
+    readonly error: { readonly method: "error" };
+  };
+  readonly additiveNotifications: "reject" | "ignore_method_only_warn_once";
+}
+
+export const STRICT_CODEX_APP_SERVER_01425: CodexAppServerProtocolProfile = deepFreeze({
+  id: "codex-app-server-strict-0.142.5",
+  mode: "strict",
+  version: {
+    cli: { match: "exact", value: CODEX_BASELINE_VERSION },
+    initializeUserAgentPrefix: "codex_app_server/0.142.5",
+    acceptedEvidenceRequired: true
+  },
+  rpc: { methods: CODEX_APP_SERVER_METHODS, publicNotifications: CODEX_PUBLIC_NOTIFICATIONS },
+  core: { freshTextTurn: true, resumeContinue: true, ephemeralFresh: true },
+  wire: {
+    readOnly: { threadSandbox: "readOnly", turnPolicyType: "readOnly", includeNetworkAccess: false },
+    structuredOutput: null,
+    images: null,
+    workspaceWrite: null,
+    webSearch: null
+  },
+  proof: {
+    model: { response: "thread/start|thread/resume|thread/fork", field: "model" },
+    threadIdentity: { response: "thread/start|thread/resume|thread/fork", field: "thread.id" },
+    turnIdentity: { response: "turn/start", field: "turn.id" },
+    outputDelta: { method: "item/agentMessage/delta", field: "delta" },
+    terminal: { method: "turn/completed", status: "completed" },
+    error: { method: "error" }
+  },
+  additiveNotifications: "reject"
+});
+
+export const COMPAT_CODEX_APP_SERVER_0146: CodexAppServerProtocolProfile = deepFreeze({
+  id: "codex-app-server-compatibility-0.146",
+  mode: "compatibility",
+  version: {
+    cli: { match: "prefix", value: "codex-cli 0.146." },
+    initializeUserAgentPrefix: "codex_app_server/0.146.",
+    acceptedEvidenceRequired: false
+  },
+  rpc: { methods: CODEX_APP_SERVER_METHODS, publicNotifications: CODEX_PUBLIC_NOTIFICATIONS },
+  core: { freshTextTurn: true, resumeContinue: true, ephemeralFresh: true },
+  wire: {
+    readOnly: { threadSandbox: "read-only", turnPolicyType: "readOnly", includeNetworkAccess: true },
+    structuredOutput: { turnField: "outputSchema" },
+    images: { remoteInputType: "image", localInputType: "localImage" },
+    workspaceWrite: {
+      threadSandbox: "workspace-write",
+      turnPolicyType: "workspaceWrite",
+      networkField: "networkAccess",
+      rootsField: "writableRoots",
+      proof: { method: "thread/settings/updated", payloadField: "threadSettings.sandboxPolicy" }
+    },
+    webSearch: {
+      configField: "web_search",
+      configValue: "live",
+      proof: { method: "item/completed", itemType: "webSearch" }
+    }
+  },
+  proof: {
+    model: { response: "thread/start|thread/resume|thread/fork", field: "model" },
+    threadIdentity: { response: "thread/start|thread/resume|thread/fork", field: "thread.id" },
+    turnIdentity: { response: "turn/start", field: "turn.id" },
+    outputDelta: { method: "item/agentMessage/delta", field: "delta" },
+    terminal: { method: "turn/completed", status: "completed" },
+    error: { method: "error" }
+  },
+  additiveNotifications: "ignore_method_only_warn_once"
+});
+
 const EXEC_REVIEW_NATIVE_SURFACE = Object.freeze({
   provider: "codex",
   version: CODEX_BASELINE_VERSION,
@@ -36,7 +156,7 @@ const EXEC_REVIEW_NATIVE_SURFACE = Object.freeze({
     "-i", "--search", "--ephemeral", "resume", "review", "--uncommitted", "--base",
     "--commit", "--title"
   ]),
-  controlMethods: Object.freeze(["account/read", "model/list", "thread/resume", "thread/fork"]),
+  controlMethods: Object.freeze(["account/read", "model/list"]),
   operations: Object.freeze([
     "codex.auth_status", "codex.model_catalog", "codex.request", "codex.stream",
     "codex.structured_request", "codex.exact_model", "codex.resume_session",
@@ -51,8 +171,7 @@ const APP_SERVER_NATIVE_SURFACE = Object.freeze({
   version: CODEX_BASELINE_VERSION,
   command: Object.freeze(["codex", "app-server"]),
   protocol: "codex-headerless-json-rpc-2.0-jsonl",
-  methods: CODEX_APP_SERVER_METHODS,
-  publicNotifications: CODEX_PUBLIC_NOTIFICATIONS,
+  strictProtocolProfile: STRICT_CODEX_APP_SERVER_01425,
   operation: "codex.app_server_driver"
 });
 

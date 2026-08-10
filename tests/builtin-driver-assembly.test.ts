@@ -29,12 +29,20 @@ import {
 } from "../src/providers/drivers/builtins.js";
 import { CLAUDE_BASELINE_VERSION } from "../src/providers/drivers/claude/descriptor.js";
 import { CODEX_BASELINE_VERSION } from "../src/providers/drivers/codex/descriptor.js";
+import type { CodexAppServerTurnExecutor } from "../src/providers/drivers/codex/appServer.js";
+import type { CodexControlExecutor } from "../src/providers/drivers/codex/exec.js";
 import { GROK_BASELINE_VERSION } from "../src/providers/drivers/grok/descriptor.js";
 import {
   GROK_COMPAT_X_SEARCH_BINARY_SHA256,
   GROK_COMPAT_X_SEARCH_VERSION
 } from "../src/providers/drivers/grok/compatXSearch.js";
-import type { DriverExecutionContext, DriverSupportedBuild, ProviderDriver } from "../src/providers/drivers/types.js";
+import {
+  driverFailureProcessCloseConfirmed,
+  throwDriverFailureWithConfirmedProcessClose,
+  type DriverExecutionContext,
+  type DriverSupportedBuild,
+  type ProviderDriver
+} from "../src/providers/drivers/types.js";
 import { applyHardFilters } from "../src/routing/filters.js";
 import type { RouterCandidateInput, RouterPlanInput } from "../src/routing/types.js";
 import {
@@ -184,6 +192,38 @@ function context(provider: ProviderId, continuation = false, overrides: Record<s
   return { policy: normalizeExecutionPolicy(input, { provider, continuation }) };
 }
 
+function fixtureCodexTurnExecutor(options: {
+  actualModel?: () => string;
+  nativeSessionId?: (input: Parameters<CodexAppServerTurnExecutor["execute"]>[0]) => string;
+  text?: string;
+  structured?: unknown;
+} = {}): CodexAppServerTurnExecutor {
+  return {
+    async execute(input) {
+      const fork = input.session.action === "fork";
+      const actualModel = options.actualModel?.() ?? input.requestedModel ?? "codex-fixture";
+      const nativeSessionId = options.nativeSessionId?.(input) ?? (
+        input.session.action === "fresh" ? "codex-thread-1" : fork ? "codex-forked-thread-1" : input.session.verifiedNativeThreadId!
+      );
+      if (input.modelPolicy === "exact" && actualModel !== input.requestedModel) {
+        throw new Error("model_binding_unverifiable: fixture executor rejected a different model");
+      }
+      if (input.session.action !== "fresh" && !fork && nativeSessionId !== input.session.verifiedNativeThreadId) {
+        throw new Error("session_continuation_unavailable: fixture executor rejected a different thread");
+      }
+      return {
+        ...(fork ? {} : { text: options.text ?? "ok" }),
+        ...(fork ? { structured: options.structured ?? { thread: { id: nativeSessionId }, model: actualModel } } :
+          options.structured === undefined ? {} : { structured: options.structured }),
+        actualModel,
+        ...(input.ephemeral ? {} : { nativeSessionId }),
+        events: [],
+        warnings: []
+      };
+    }
+  };
+}
+
 describe("built-in execution driver assembly", () => {
   it("ships every stable v1 execution driver without caller injection", () => {
     const drivers = createBuiltInExecutionDrivers({
@@ -221,74 +261,16 @@ describe("built-in execution driver assembly", () => {
     const executionCwd = "/tmp/gateway-compat-exact-model";
     const requestedModel = "gpt-5.6-sol";
     let reportedModel = requestedModel;
-    const processExecutor = vi.fn(async () => ({
-      exitCode: 0,
-      signal: null,
-      stderr: "",
-      timedOut: false,
-      cancelled: false,
-      outputOverflow: false,
-      terminationConfirmed: true,
-      stdout: [
-        JSON.stringify({ type: "thread.started", thread_id: "codex-thread-exact-1" }),
-        JSON.stringify({
-          type: "item.completed",
-          item: { id: "startup-error", type: "error", message: "recoverable startup diagnostic" }
-        }),
-        JSON.stringify({ type: "turn.started" }),
-        JSON.stringify({
-          type: "item.completed",
-          item: { id: "item-1", type: "agent_message", text: "verified response" }
-        }),
-        JSON.stringify({ type: "turn.completed" })
-      ].join("\n")
-    }));
-    const codexControlExecutor = {
-      call: vi.fn(async (method: string, params: Readonly<Record<string, unknown>>) => {
-        expect(method).toBe("thread/resume");
-        expect(params).toEqual({ threadId: "codex-thread-exact-1" });
-        return {
-          activePermissionProfile: null,
-          approvalPolicy: "never",
-          approvalsReviewer: "user",
-          cwd: executionCwd,
-          initialTurnsPage: { items: [], nextCursor: null },
-          itemsBackwardsCursor: null,
-          instructionSources: {},
-          model: reportedModel,
-          modelProvider: "openai",
-          multiAgentMode: "explicitRequestOnly",
-          reasoningEffort: "high",
-          runtimeWorkspaceRoots: [executionCwd],
-          // This is the separately launched control process sandbox, not the
-          // original exec sandbox (which is enforced in argv).
-          sandbox: { type: "dangerFullAccess" },
-          serviceTier: null,
-          thread: {
-            id: "codex-thread-exact-1",
-            sessionId: "fixture-session",
-            preview: "compatibility\nmultiline preview",
-            modelProvider: "openai",
-            createdAt: 1783879200,
-            updatedAt: 1783879200,
-            status: { type: "idle" },
-            ephemeral: false,
-            extra: null,
-            historyMode: "full",
-            canAcceptDirectInput: true,
-            source: "appServer",
-            cliVersion: "0.146.0",
-            cwd: executionCwd,
-            turns: []
-          },
-          turnsBackwardsCursor: null
-        };
-      })
-    };
+    const processExecutor = vi.fn(async () => { throw new Error("Codex app-server seam should own this request"); });
+    const codexAppServerTurnExecutor = fixtureCodexTurnExecutor({
+      actualModel: () => reportedModel,
+      nativeSessionId: () => "codex-thread-exact-1",
+      text: "verified response"
+    });
     const drivers = createBuiltInExecutionDriversForTest({
       config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
       currentDiscovery: () => undefined
-    }, { processExecutor, codexControlExecutor });
+    }, { processExecutor, codexAppServerTurnExecutor });
     const codex = drivers.find(driver => driver.descriptor.provider === "codex")!;
     expect(codex.descriptor.access.supports.ambientConfig).toEqual(["native"]);
     expect(codex.descriptor.model).toEqual({
@@ -303,24 +285,20 @@ describe("built-in execution driver assembly", () => {
       { executionCwd, modelPolicy: "exact", requestedModel, effort: "high" }
     );
     const invocation = await codex.prepare(exactOperation(), context("codex"));
-    expect(invocation.command.argv).toEqual(expect.arrayContaining([
-      "--model", requestedModel, "-c", "model_reasoning_effort=\"high\""
-    ]));
+    expect(invocation.command.argv).toEqual(["app-server"]);
     const raw = await codex.execute(invocation, { emit() {} }, new AbortController().signal);
     await expect(codex.normalize(raw, "codex.request")).resolves.toMatchObject({
       text: "verified response",
       actualModel: requestedModel,
       nativeSessionId: "codex-thread-exact-1",
-      warnings: expect.arrayContaining([
-        expect.objectContaining({ code: "codex_nonterminal_error_items" })
-      ])
+      warnings: expect.arrayContaining([expect.objectContaining({ code: "compatibility_execution" })])
     });
 
     reportedModel = "gpt-5.4";
     const mismatch = await codex.prepare(exactOperation(), context("codex"));
     await expect(codex.execute(mismatch, { emit() {} }, new AbortController().signal))
       .rejects.toThrow("model_binding_unverifiable");
-    expect(codexControlExecutor.call).toHaveBeenCalledTimes(2);
+    expect(processExecutor).not.toHaveBeenCalled();
   });
 
   it("verifies compatibility Claude exact models from provider-native stream output", async () => {
@@ -1298,7 +1276,12 @@ describe("built-in execution driver assembly", () => {
     const drivers = createBuiltInExecutionDriversForTest({
       config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
       currentDiscovery: () => undefined
-    }, { processExecutor });
+    }, {
+      processExecutor,
+      codexAppServerTurnExecutor: fixtureCodexTurnExecutor({
+        nativeSessionId: () => "different-thread"
+      })
+    });
     const codex = drivers.find(driver => driver.descriptor.provider === "codex")!;
     const operation = boundOperation(
       codex,
@@ -1314,10 +1297,42 @@ describe("built-in execution driver assembly", () => {
     );
     const invocation = await codex.prepare(operation, context("codex", true));
     await expect(codex.execute(invocation, { emit() {} }, new AbortController().signal))
-      .rejects.toThrow("session_identity_mismatch");
+      .rejects.toThrow("session_continuation_unavailable");
   });
 
-  it("preserves typed compatibility Codex parse diagnostics through the process-close wrapper", async () => {
+  it("does not claim a confirmed close when compatibility fork cleanup is unconfirmed", async () => {
+    const controlFailure = Object.assign(new Error("Codex app-server cleanup was not confirmed"), {
+      code: "provider_failure"
+    });
+    const codexAppServerTurnExecutor: CodexAppServerTurnExecutor = {
+      async execute() { throw controlFailure; }
+    };
+    const processExecutor = vi.fn(async () => { throw new Error("fork must not use the process runner"); });
+    const drivers = createBuiltInExecutionDriversForTest({
+      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      currentDiscovery: () => undefined
+    }, { processExecutor, codexAppServerTurnExecutor });
+    const codex = drivers.find(driver => driver.descriptor.provider === "codex")!;
+    const invocation = await codex.prepare(boundOperation(
+      codex,
+      "codex.fork_session",
+      {},
+      {
+        session: {
+          provider: "codex",
+          providerFingerprint: "fixture",
+          nativeConversationId: "source-thread"
+        }
+      }
+    ), context("codex", true));
+    const failure = await codex.execute(invocation, { emit() {} }, new AbortController().signal)
+      .then(() => undefined, error => error as unknown);
+    expect(failure).toBe(controlFailure);
+    expect(driverFailureProcessCloseConfirmed(failure)).toBe(false);
+    expect(processExecutor).not.toHaveBeenCalled();
+  });
+
+  it("preserves typed compatibility Codex lifecycle diagnostics through the confirmed-close wrapper", async () => {
     const processExecutor = vi.fn(async () => ({
       exitCode: 0,
       signal: null,
@@ -1334,15 +1349,24 @@ describe("built-in execution driver assembly", () => {
     const drivers = createBuiltInExecutionDriversForTest({
       config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
       currentDiscovery: () => undefined
-    }, { processExecutor });
+    }, {
+      processExecutor,
+      codexAppServerTurnExecutor: {
+        async execute() {
+          const failure = Object.assign(new Error("native turn schema drifted"), {
+            code: "protocol_incompatible",
+            details: { stage: "output_parse", reason: "unsupported_item_type" }
+          });
+          throwDriverFailureWithConfirmedProcessClose(failure);
+        }
+      }
+    });
     const codex = drivers.find(driver => driver.descriptor.provider === "codex")!;
     const invocation = await codex.prepare(
       boundOperation(codex, "codex.request", { prompt: "fixture" }, {}),
       context("codex", false, { ambientConfig: "isolated" })
     );
-    expect(invocation.command.argv).toEqual(expect.arrayContaining([
-      "--ignore-user-config", "--ignore-rules"
-    ]));
+    expect(invocation.command.argv).toEqual(["app-server"]);
     await expect(codex.execute(invocation, { emit() {} }, new AbortController().signal))
       .rejects.toMatchObject({
         code: "protocol_incompatible",
@@ -1532,37 +1556,43 @@ describe("built-in execution driver assembly", () => {
       }
       throw new Error(`unexpected executable ${command.executable}`);
     });
-    const codexControlExecutor = {
+    const codexControlExecutor: CodexControlExecutor = {
       call: vi.fn(async (method: string, _params: Readonly<Record<string, unknown>>) => {
-        if (method !== "thread/fork") throw new Error(`unexpected control method ${method}`);
-        return {
-          approvalPolicy: "never",
-          approvalsReviewer: "user",
-          cwd: process.cwd(),
-          model: "gpt-5.4",
-          modelProvider: "openai",
-          sandbox: { type: "readOnly", networkAccess: false },
-          thread: {
-            id: "codex-forked-thread-1",
-            sessionId: "fixture-session",
-            preview: "fixture",
-            modelProvider: "openai",
-            createdAt: 1783879200,
-            updatedAt: 1783879200,
-            status: { type: "idle" },
-            ephemeral: false,
-            source: "appServer",
-            cliVersion: "0.142.5",
-            cwd: process.cwd(),
-            turns: []
-          }
+        if (method === "account/read") return {
+          account: { type: "chatgpt", email: null, planType: "plus" }, requiresOpenaiAuth: true
         };
+        if (method === "model/list") return {
+          data: [{
+            id: "gpt-5.4", model: "gpt-5.4", displayName: "GPT-5.4", description: "fixture",
+            isDefault: true, hidden: false, defaultReasoningEffort: "medium",
+            supportedReasoningEfforts: [{ reasoningEffort: "medium", description: "fixture" }]
+          }], nextCursor: null
+        };
+        throw new Error(`unexpected control method ${method}`);
       })
+    };
+    const codexAppServerTurnExecutor: CodexAppServerTurnExecutor = {
+      async execute(input) {
+        const fork = input.session.action === "fork";
+        const structured = fork
+          ? { thread: { id: "codex-forked-thread-1" }, model: input.requestedModel ?? "gpt-5.4" }
+          : input.structuredSchema === undefined ? undefined : { answer: "fixture" };
+        return {
+          ...(fork ? {} : { text: structured === undefined ? "ok" : JSON.stringify(structured) }),
+          ...(structured === undefined ? {} : { structured }),
+          actualModel: input.requestedModel ?? "gpt-5.4",
+          nativeSessionId: input.session.action === "fresh"
+            ? "codex-thread-1"
+            : fork ? "codex-forked-thread-1" : input.session.verifiedNativeThreadId!,
+          events: [],
+          warnings: []
+        };
+      }
     };
     const fixtureDrivers = createBuiltInExecutionDriversForTest({
       config,
       currentDiscovery: () => snapshot
-    }, { processExecutor, codexControlExecutor });
+    }, { processExecutor, codexControlExecutor, codexAppServerTurnExecutor });
     snapshot = {
       revision: "built-in-product-callthrough-snapshot",
       observedAt: "2026-07-14T00:00:00.000Z",
@@ -1579,7 +1609,7 @@ describe("built-in execution driver assembly", () => {
     } as unknown as DiscoveryManager;
     const runtime = createGatewayServerForTest(
       { config, discovery },
-      { processExecutor, codexControlExecutor }
+      { processExecutor, codexControlExecutor, codexAppServerTurnExecutor }
     );
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "built-in-product-callthrough", version: "1" });
@@ -1881,7 +1911,7 @@ describe("built-in execution driver assembly", () => {
     const drivers = createBuiltInExecutionDriversForTest({
       config: normalizeGatewayConfig({ version: 1, executionMode: "strict" }),
       currentDiscovery: () => undefined
-    }, { processExecutor: run });
+    }, { processExecutor: run, codexAppServerTurnExecutor: fixtureCodexTurnExecutor() });
     const byProvider = Object.fromEntries(drivers.map(driver => [driver.descriptor.provider, driver])) as Record<ProviderId, ProviderDriver>;
 
     for (const provider of ["claude", "codex", "grok", "agy"] as const) {
@@ -1893,7 +1923,7 @@ describe("built-in execution driver assembly", () => {
       const raw = await driver.execute(prepared, { emit() {} }, new AbortController().signal);
       await expect(driver.normalize(raw, `${provider}.request`)).resolves.toMatchObject({ provider, text: expect.any(String) });
     }
-    expect(run).toHaveBeenCalledTimes(4);
+    expect(run).toHaveBeenCalledTimes(3);
 
     const claudeSession = {
       provider: "claude" as const,
@@ -1914,16 +1944,19 @@ describe("built-in execution driver assembly", () => {
       boundOperation(byProvider.codex, "codex.web_search", { prompt: "search" }),
       context("codex", false, { network: { agentToolEgress: "allow" } })
     );
-    expect(codexSearch.command.argv).toContain("--search");
+    expect(codexSearch.command.argv).toEqual(["app-server"]);
     const codexReview = await byProvider.codex.prepare(
       boundOperation(byProvider.codex, "codex.review", { prompt: "review" }),
       context("codex")
     );
     expect(codexReview.command.argv.slice(0, 3)).toEqual(["exec", "--json", "review"]);
     await expect(byProvider.codex.prepare(
-      boundOperation(byProvider.codex, "codex.structured_request", { prompt: "structured", outputSchema: "schema.json" }),
+      boundOperation(byProvider.codex, "codex.structured_request", {
+        prompt: "structured",
+        jsonSchema: JSON.stringify({ type: "object", additionalProperties: false, properties: { answer: { type: "string" } }, required: ["answer"] })
+      }),
       context("codex")
-    )).rejects.toThrow("capability_unavailable");
+    )).resolves.toMatchObject({ command: { argv: ["app-server"] } });
 
     const executionCwd = "/tmp/gateway-image-execution-cwd";
     expect(process.cwd()).not.toBe(executionCwd);
@@ -1931,9 +1964,7 @@ describe("built-in execution driver assembly", () => {
       boundOperation(byProvider.codex, "codex.image_input", { prompt: "inspect", images: ["images/a.png", "./images/b.png"] }, { executionCwd }),
       context("codex")
     );
-    expect(codexImages.command.argv).toEqual(expect.arrayContaining([
-      `${executionCwd}/images/a.png`, `${executionCwd}/images/b.png`
-    ]));
+    expect(codexImages.command.argv).toEqual(["app-server"]);
     for (const images of [[""], ["images/a.png", "./images/a.png"]]) {
       await expect(byProvider.codex.prepare(
         boundOperation(byProvider.codex, "codex.image_input", { prompt: "inspect", images }, { executionCwd }),

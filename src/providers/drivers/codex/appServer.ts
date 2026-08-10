@@ -1,4 +1,5 @@
 import { isAbsolute, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 
 import { fingerprint } from "../../../discovery/fingerprint.js";
 import type { NativeControlProbe, ProbeEvidence } from "../../../discovery/types.js";
@@ -36,13 +37,19 @@ import {
   CODEX_APP_SERVER_METHODS,
   CODEX_BASELINE_VERSION,
   CODEX_PUBLIC_NOTIFICATIONS,
+  STRICT_CODEX_APP_SERVER_01425,
   createCodexAppServerDescriptor,
+  type CodexAppServerProtocolProfile,
   type CodexAppServerAcceptedEvidence
 } from "./descriptor.js";
 import {
+  assertCodexStructuredSchema,
   CodexDriverError,
   normalizeCodexAppServerNotification,
   normalizeCodexAppServerResult,
+  normalizeCodexAppServerTurnNotification,
+  normalizeCodexAppServerTurnOutput,
+  type CodexThreadSandboxBinding,
   verifyCodexThreadBinding
 } from "./normalize.js";
 
@@ -139,7 +146,77 @@ export interface CodexJsonRpcFactoryOptions {
 export interface CreateCodexAppServerControlExecutorOptions {
   evidence: CodexAppServerAcceptedEvidence;
   clientFactory: CodexAppServerClientFactory;
+  /** Controls inherit strict evidence unless an explicit compatibility profile is selected. */
+  profile?: CodexAppServerProtocolProfile;
   cleanupTimeoutMs?: number;
+}
+
+/** Native 0.146 user-input variants used by the Gateway request surface. */
+export type CodexAppServerTurnImageInput =
+  | { readonly type: "image"; readonly url: string; readonly detail?: "auto" | "low" | "high" | "original" }
+  | { readonly type: "localImage"; readonly path: string; readonly detail?: "auto" | "low" | "high" | "original" };
+
+/**
+ * Keep the Gateway policy vocabulary separate from the wire spelling.  The
+ * executor converts this to thread `sandbox` and turn `sandboxPolicy` on the
+ * same native thread, then verifies the reflected thread binding.
+ */
+export type CodexAppServerTurnSandbox =
+  | { readonly mode: "read_only"; readonly networkAccess: boolean }
+  | {
+      readonly mode: "workspace_write";
+      readonly networkAccess: boolean;
+      readonly writableRoots: readonly string[];
+    };
+
+export interface CodexAppServerTurnInput {
+  readonly operationId: string;
+  /** Forks do not start a turn and therefore carry no user prompt. */
+  readonly prompt?: string;
+  readonly modelPolicy: "exact" | "provider_default";
+  readonly requestedModel?: string;
+  readonly structuredSchema?: unknown;
+  readonly images?: readonly CodexAppServerTurnImageInput[];
+  readonly sandbox: CodexAppServerTurnSandbox;
+  /** Proven 0.146 thread config: `{ web_search: "live" }`. */
+  readonly webSearch?: boolean;
+  readonly session: {
+    readonly action: "fresh" | "resume" | "continue" | "fork";
+    readonly verifiedNativeThreadId?: string;
+  };
+  readonly ephemeral: boolean;
+}
+
+export interface CodexAppServerTurnContext {
+  readonly executable: string;
+  readonly cwd: string;
+  readonly requestTimeoutMs: number;
+  readonly maxOutputBytes: number;
+  readonly signal: AbortSignal;
+}
+
+export interface CodexAppServerTurnResult {
+  readonly text?: string;
+  readonly structured?: unknown;
+  readonly actualModel: string;
+  /** Ephemeral thread ids are proof-only and never enter public result state. */
+  readonly nativeSessionId?: string;
+  readonly events: readonly DriverEvent[];
+  readonly warnings: readonly ProviderWarning[];
+}
+
+export interface CodexAppServerTurnExecutor {
+  execute(input: CodexAppServerTurnInput, context: CodexAppServerTurnContext): Promise<CodexAppServerTurnResult>;
+}
+
+export interface CreateCodexAppServerTurnExecutorOptions {
+  evidence: CodexAppServerAcceptedEvidence;
+  clientFactory: CodexAppServerClientFactory;
+  profile: CodexAppServerProtocolProfile;
+  cleanupTimeoutMs?: number;
+  now?: () => Date;
+  monotonicNow?: () => number;
+  knownSecrets?: readonly string[];
 }
 
 export interface CreateCodexNativeControlProbeOptions {
@@ -219,6 +296,21 @@ function optionalNullableString(value: unknown, field: string, maximum = 4_096):
   if (value !== undefined && value !== null) stringField(value, field, maximum);
 }
 
+function canonicalAbsolutePath(value: unknown, field: string): string {
+  const path = stringField(value, field, 16_384);
+  if (!isAbsolute(path) || resolve(path) !== path) {
+    return fail("protocol_incompatible", `${field} must be canonical and absolute`);
+  }
+  return path;
+}
+
+function imageDetail(value: unknown, field: string): void {
+  if (value !== undefined && value !== null &&
+      value !== "auto" && value !== "low" && value !== "high" && value !== "original") {
+    return fail("protocol_incompatible", `${field} is invalid`);
+  }
+}
+
 function validateParams(method: string, params: unknown): Readonly<Record<string, unknown>> {
   const source = plain(params, `${method} params`);
   const contractFields = CODEX_APP_SERVER_INPUT_PROTOCOL_FIELDS[
@@ -241,6 +333,16 @@ function validateParams(method: string, params: unknown): Readonly<Record<string
   if (["thread/start", "thread/resume", "thread/fork"].includes(method)) {
     optionalNullableString(source.model, "thread model", 256);
     optionalNullableString(source.cwd, "thread cwd", 16_384);
+    if (source.sandbox !== undefined && source.sandbox !== null &&
+        source.sandbox !== "readOnly" && source.sandbox !== "read-only" &&
+        source.sandbox !== "workspace-write" && source.sandbox !== "danger-full-access") {
+      return fail("protocol_incompatible", "thread sandbox is invalid");
+    }
+    if (source.config !== undefined && source.config !== null) {
+      const config = plain(source.config, "thread config");
+      try { assertJsonValue(config); }
+      catch { return fail("protocol_incompatible", "thread config is not JSON-safe"); }
+    }
     if (source.ephemeral !== undefined && source.ephemeral !== null && typeof source.ephemeral !== "boolean") {
       return fail("protocol_incompatible", "thread ephemeral flag is invalid");
     }
@@ -260,9 +362,11 @@ function validateParams(method: string, params: unknown): Readonly<Record<string
       } else if (type === "image") {
         exactFields(item, itemFields.filter(field => ["type", "url", "detail"].includes(field)), "turn image input");
         stringField(item.url, "turn image url", 16_384);
+        imageDetail(item.detail, "turn image detail");
       } else if (type === "localImage") {
         exactFields(item, itemFields.filter(field => ["type", "path", "detail"].includes(field)), "turn image input");
-        stringField(item.path, "turn image path", 16_384);
+        canonicalAbsolutePath(item.path, "turn image path");
+        imageDetail(item.detail, "turn image detail");
       } else return fail("protocol_incompatible", "turn input type is unsupported");
     }
     if (source.model !== undefined) stringField(source.model, "turn model", 256);
@@ -303,7 +407,7 @@ function bindExperimentalParams(
     const params = immutableClone({
       cwd: spec.executionCwd,
       approvalPolicy: "never",
-      sandbox: "readOnly",
+      sandbox: STRICT_CODEX_APP_SERVER_01425.wire.readOnly.threadSandbox,
       ephemeral: false
     }, "policy-bound thread/start params");
     return deepFreeze({
@@ -321,7 +425,7 @@ function bindExperimentalParams(
       threadId: raw.threadId,
       cwd: spec.executionCwd,
       approvalPolicy: "never",
-      sandbox: "readOnly",
+      sandbox: STRICT_CODEX_APP_SERVER_01425.wire.readOnly.threadSandbox,
       ...(method === "thread/fork" ? { ephemeral: false } : {})
     }, `policy-bound ${method} params`);
     return deepFreeze({
@@ -347,7 +451,7 @@ function bindExperimentalParams(
         input: values,
         cwd: spec.executionCwd,
         approvalPolicy: "never",
-        sandboxPolicy: { type: "readOnly" }
+        sandboxPolicy: { type: STRICT_CODEX_APP_SERVER_01425.wire.readOnly.turnPolicyType }
       }, "policy-bound turn/start params"),
       warnings
     });
@@ -376,15 +480,28 @@ function enforceSpec(spec: OperationSpec, context: DriverExecutionContext): void
   }
 }
 
-function validateInitialize(value: unknown): void {
+function validateInitialize(value: unknown, profile: CodexAppServerProtocolProfile): void {
   const source = plain(value, "Codex initialize result");
   stringField(source.codexHome, "Codex home", 16_384);
   stringField(source.platformFamily, "Codex platform family", 128);
   stringField(source.platformOs, "Codex platform OS", 128);
-  stringField(source.userAgent, "Codex user agent", 512);
+  const userAgent = stringField(source.userAgent, "Codex user agent", 512);
+  const accepted = profile.version.cli.match === "exact"
+    ? userAgent === profile.version.initializeUserAgentPrefix
+    : userAgent.startsWith(profile.version.initializeUserAgentPrefix);
+  if (!accepted) {
+    return fail(
+      "capability_drift",
+      `Codex initialize user agent is outside the ${profile.id} protocol profile`
+    );
+  }
 }
 
-async function handshake(client: CodexAppServerClient): Promise<void> {
+async function handshake(
+  client: CodexAppServerClient,
+  profile: CodexAppServerProtocolProfile,
+  runPhase: <T>(phase: string, operation: () => Promise<T>) => Promise<T> = async (_phase, operation) => operation()
+): Promise<void> {
   const params = {
     clientInfo: { name: "agent-cli-gateway", version: "1.0" },
     capabilities: { experimentalApi: true }
@@ -392,9 +509,9 @@ async function handshake(client: CodexAppServerClient): Promise<void> {
   exactFields(params, topLevelProtocolFields(CODEX_APP_SERVER_INPUT_PROTOCOL_FIELDS.initialize), "Codex initialize params");
   exactFields(params.clientInfo, nestedProtocolFields(CODEX_APP_SERVER_INPUT_PROTOCOL_FIELDS.initialize, "clientInfo."), "Codex client info");
   exactFields(params.capabilities, nestedProtocolFields(CODEX_APP_SERVER_INPUT_PROTOCOL_FIELDS.initialize, "capabilities."), "Codex capabilities");
-  const initialized = await client.initialize(params);
-  validateInitialize(initialized);
-  await Promise.resolve(client.notify(CODEX_APP_SERVER_INITIALIZED_NOTIFICATION));
+  const initialized = await runPhase("initialize", () => Promise.resolve(client.initialize(params)));
+  validateInitialize(initialized, profile);
+  await runPhase("initialized notification", () => Promise.resolve(client.notify(CODEX_APP_SERVER_INITIALIZED_NOTIFICATION)));
 }
 
 function discoverExact(context: DiscoveryContext, evidence: CodexAppServerAcceptedEvidence): DriverDiscoveryEvidence {
@@ -438,6 +555,53 @@ async function bounded<T>(promise: Promise<T>, timeoutMs: number, message: strin
   }
 }
 
+function createOperationDeadline(
+  requestTimeoutMs: number,
+  signal: AbortSignal,
+  monotonicNow: () => number,
+  abort: () => void
+): {
+  readonly remaining: (phase: string) => number;
+  readonly run: <T>(phase: string, operation: () => Promise<T>) => Promise<T>;
+} {
+  if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs <= 0) {
+    return fail("protocol_incompatible", "Codex app-server deadline is invalid");
+  }
+  const deadline = monotonicNow() + requestTimeoutMs;
+  const remaining = (phase: string): number => {
+    if (signal.aborted) return fail("cancelled", `Codex app-server ${phase} was cancelled`);
+    const budget = Math.floor(deadline - monotonicNow());
+    if (budget <= 0) return fail("timeout", `Codex app-server ${phase} exhausted the operation deadline`);
+    return budget;
+  };
+  const run = async <T>(phase: string, operation: () => Promise<T>): Promise<T> => {
+    const timeoutMs = remaining(phase);
+    let timer: NodeJS.Timeout | undefined;
+    let removeAbort: (() => void) | undefined;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(operation),
+        new Promise<T>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            abort();
+            reject(new CodexDriverError("timeout", `Codex app-server ${phase} exhausted the operation deadline`));
+          }, timeoutMs);
+        }),
+        new Promise<T>((_resolve, reject) => {
+          const cancelled = () => reject(new CodexDriverError("cancelled", `Codex app-server ${phase} was cancelled`));
+          if (signal.aborted) return cancelled();
+          signal.addEventListener("abort", cancelled, { once: true });
+          removeAbort = () => signal.removeEventListener("abort", cancelled);
+        })
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      removeAbort?.();
+    }
+  };
+  return Object.freeze({ remaining, run });
+}
+
 async function cleanup(client: CodexAppServerClient, timeoutMs: number): Promise<void> {
   try {
     await bounded(client.close(), timeoutMs, "Codex app-server close timed out");
@@ -478,6 +642,8 @@ export function createCodexJsonRpcClientFactory(options: CodexJsonRpcFactoryOpti
       requestTimeoutMs: context.requestTimeoutMs,
       initializeTimeoutMs: options.initializeTimeoutMs,
       maxFrameBytes: options.maxFrameBytes,
+      // Transport framing keeps its own default stdout bound.  The business
+      // output budget is enforced locally over retained answer/events below.
       maxStdoutBytes: options.maxStdoutBytes,
       maxStderrBytes: options.maxStderrBytes,
       terminationGraceMs: options.terminationGraceMs,
@@ -557,7 +723,7 @@ export function createCodexNativeControlProbe(
           requestTimeoutMs: timeoutMs,
           signal: controller.signal
         });
-        await handshake(client);
+        await handshake(client, STRICT_CODEX_APP_SERVER_01425);
         if (operation === "app-server.initialize") {
           metadata = { initialized: true };
         } else if (operation === "account/read") {
@@ -633,72 +799,626 @@ export function createCodexNativeControlProbe(
 export function createCodexAppServerControlExecutor(
   options: CreateCodexAppServerControlExecutorOptions
 ): CodexControlExecutor {
-  // Construction proves the supplied control runtime is bound to the exact
-  // accepted schema even when the experimental raw app-server operation is not
-  // registered alongside the Stable normalized auth/catalog operations.
-  createCodexAppServerDescriptor(options.evidence);
+  const profile = options.profile ?? STRICT_CODEX_APP_SERVER_01425;
+  if (profile.version.acceptedEvidenceRequired) {
+    // Strict controls are only meaningful against the accepted inventory.
+    createCodexAppServerDescriptor(options.evidence);
+  }
   const clientFactory = options.clientFactory;
   const cleanupTimeoutMs = options.cleanupTimeoutMs ?? 2_000;
-  const executor: CodexControlExecutor = {
-    async call(method, params, context) {
-      if (!["account/read", "model/list", "thread/resume", "thread/fork"].includes(method)) {
-        return fail("protocol_method_gated", "Stable Codex control method is not allowlisted");
+  const execute = async (
+    method: "account/read" | "model/list",
+    params: Readonly<Record<string, unknown>>,
+    context: {
+      readonly executable: string;
+      readonly cwd: string;
+      readonly timeoutMs: number;
+      readonly signal: AbortSignal;
+    }
+  ): Promise<Readonly<{ value: unknown; warnings: readonly ProviderWarning[] }>> => {
+    if (!["account/read", "model/list"].includes(method)) {
+      return fail("protocol_method_gated", "Stable Codex control method is not allowlisted");
+    }
+    const validatedParams = validateParams(method, params);
+    let client: CodexAppServerClient;
+    try {
+      client = clientFactory({
+        executable: context.executable,
+        cwd: context.cwd,
+        requestTimeoutMs: context.timeoutMs,
+        signal: context.signal
+      });
+    } catch {
+      return fail("provider_failure", "Codex control client could not be created");
+    }
+    let notificationFailure: CodexDriverError | undefined;
+    let additiveNotificationObserved = false;
+    let primaryError: CodexDriverError | undefined;
+    const unsubscribe = client.onNotification(notification => {
+      if (notificationFailure) return;
+      if (profile.additiveNotifications === "ignore_method_only_warn_once") {
+        // Payload intentionally untouched: it does not participate in this
+        // control response's proof and must not enter compatibility state.
+        additiveNotificationObserved = true;
+        return;
       }
-      const boundParams = validateParams(method, params);
+      notificationFailure = new CodexDriverError(
+        "protocol_incompatible",
+        "Codex control operation emitted an unexpected notification"
+      );
+    });
+    try {
+      await handshake(client, profile);
+      const value = await client.request(method, validatedParams, {
+        signal: context.signal,
+        timeoutMs: context.timeoutMs
+      });
+      if (notificationFailure) throw notificationFailure;
+      return Object.freeze({
+        value,
+        warnings: additiveNotificationObserved
+          ? [{
+              code: "codex_app_server_additive_notification_ignored",
+              message: "Compatibility mode ignored one or more non-proof Codex app-server notifications."
+            }]
+          : []
+      });
+    } catch (error) {
+      primaryError = sanitizedProtocolFailure(error, "Codex control protocol request failed");
+      throw primaryError;
+    } finally {
+      unsubscribe();
+      try { await cleanup(client, cleanupTimeoutMs); }
+      catch (error) {
+        if (primaryError) throw preservePrimaryCleanupFailure(primaryError, error);
+        throw error;
+      }
+      if (primaryError) throwDriverFailureWithConfirmedProcessClose(primaryError);
+    }
+  };
+  const executor: CodexControlExecutor = {
+    async call(method, params, context) { return (await execute(method, params, context)).value; }
+  };
+  return Object.freeze(executor);
+}
+
+interface BoundTurnSandbox {
+  readonly threadSandbox: "readOnly" | "read-only" | "workspace-write";
+  readonly turnSandboxPolicy: Readonly<Record<string, unknown>>;
+  readonly threadBinding: CodexThreadSandboxBinding;
+  readonly writableRoots?: readonly string[];
+}
+
+function bindTurnSandbox(
+  input: CodexAppServerTurnSandbox,
+  profile: CodexAppServerProtocolProfile
+): BoundTurnSandbox {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return fail("protocol_incompatible", "Codex app-server turn sandbox is invalid");
+  }
+  if (input.mode === "read_only") {
+    if (typeof input.networkAccess !== "boolean") {
+      return fail("protocol_incompatible", "Codex read-only app-server network policy is invalid");
+    }
+    if (!profile.wire.readOnly.includeNetworkAccess && input.networkAccess) {
+      return fail("capability_gated", "Codex strict app-server profile has no read-only network-access wire evidence");
+    }
+    return deepFreeze({
+      threadSandbox: profile.wire.readOnly.threadSandbox,
+      turnSandboxPolicy: {
+        type: profile.wire.readOnly.turnPolicyType,
+        ...(profile.wire.readOnly.includeNetworkAccess ? { networkAccess: input.networkAccess } : {})
+      },
+      threadBinding: { type: "readOnly", networkAccess: input.networkAccess }
+    });
+  }
+  if (input.mode !== "workspace_write" || typeof input.networkAccess !== "boolean" ||
+      !Array.isArray(input.writableRoots)) {
+    return fail("protocol_incompatible", "Codex workspace-write app-server sandbox is invalid");
+  }
+  const workspaceWrite = profile.wire.workspaceWrite;
+  if (workspaceWrite === null) {
+    return fail("capability_gated", "Codex strict app-server profile has no workspace-write wire and proof evidence");
+  }
+  const writableRoots = input.writableRoots.map((root, index) =>
+    canonicalAbsolutePath(root, `Codex writable root ${index}`)
+  );
+  if (new Set(writableRoots).size !== writableRoots.length) {
+    return fail("protocol_incompatible", "Codex workspace-write roots are duplicated");
+  }
+  return deepFreeze({
+    threadSandbox: workspaceWrite.threadSandbox,
+    turnSandboxPolicy: {
+      type: workspaceWrite.turnPolicyType,
+      [workspaceWrite.networkField]: input.networkAccess,
+      [workspaceWrite.rootsField]: writableRoots
+    },
+    writableRoots,
+    // Thread creation carries only the coarse mode.  The subsequent required
+    // settings frame proves the concrete roots that `turn/start` installs.
+    threadBinding: { type: "workspaceWrite", networkAccess: input.networkAccess }
+  });
+}
+
+function bindTurnImages(
+  images: readonly CodexAppServerTurnImageInput[] | undefined,
+  profile: CodexAppServerProtocolProfile
+): readonly Readonly<Record<string, unknown>>[] {
+  const wire = profile.wire.images;
+  if ((images?.length ?? 0) > 0 && wire === null) {
+    return fail("capability_gated", "Codex strict app-server profile has no image-input wire and proof evidence");
+  }
+  const output: Readonly<Record<string, unknown>>[] = [];
+  for (const [index, image] of (images ?? []).entries()) {
+    if (typeof image !== "object" || image === null || Array.isArray(image)) {
+      return fail("protocol_incompatible", `Codex image input ${index} is invalid`);
+    }
+    if (image.type === "image") {
+      const url = stringField(image.url, `Codex image URL ${index}`, 16_384);
+      imageDetail(image.detail, `Codex image detail ${index}`);
+      output.push(deepFreeze({ type: wire!.remoteInputType, url, ...(image.detail === undefined ? {} : { detail: image.detail }) }));
+      continue;
+    }
+    if (image.type === "localImage") {
+      const path = canonicalAbsolutePath(image.path, `Codex local image path ${index}`);
+      imageDetail(image.detail, `Codex local image detail ${index}`);
+      output.push(deepFreeze({ type: wire!.localInputType, path, ...(image.detail === undefined ? {} : { detail: image.detail }) }));
+      continue;
+    }
+    return fail("protocol_incompatible", `Codex image input ${index} has an unsupported type`);
+  }
+  return deepFreeze(output);
+}
+
+function requiredWebSearchItem(
+  params: unknown,
+  profile: CodexAppServerProtocolProfile
+): { readonly threadId: string; readonly turnId: string } {
+  const webSearch = profile.wire.webSearch;
+  if (webSearch === null) return fail("capability_gated", "Codex app-server web search is not in the selected profile");
+  const source = plain(params, "Codex web-search notification");
+  const item = plain(source.item, "Codex web-search item");
+  if (stringField(item.type, "Codex web-search item type", 128) !== webSearch.proof.itemType) {
+    return fail("protocol_incompatible", "Codex required web-search notification has a different item type");
+  }
+  stringField(item.id, "Codex web-search item identity", 512);
+  return Object.freeze({
+    threadId: stringField(source.threadId, "Codex web-search thread identity", 512),
+    turnId: stringField(source.turnId, "Codex web-search turn identity", 512)
+  });
+}
+
+/**
+ * A workspace-write turn has a stronger proof obligation than the broad
+ * `thread/start` sandbox selector can carry: the concrete writable roots are
+ * set on `turn/start`.  Codex reflects that effective turn policy in this
+ * native settings notification, so consume only its identity-bearing and
+ * policy-bearing fields (never retain the ambient settings payload).
+ */
+function requiredWorkspaceSettings(
+  params: unknown,
+  expected: BoundTurnSandbox,
+  cwd: string,
+  profile: CodexAppServerProtocolProfile
+): { readonly threadId: string; readonly model: string } {
+  const workspaceWrite = profile.wire.workspaceWrite;
+  if (workspaceWrite === null) return fail("capability_gated", "Codex app-server workspace write is not in the selected profile");
+  const source = plain(params, "Codex workspace settings notification");
+  const settings = plain(source.threadSettings, "Codex workspace thread settings");
+  const actualSandbox = plain(settings.sandboxPolicy, "Codex workspace settings sandbox");
+  if (stringField(settings.cwd, "Codex workspace settings cwd", 16_384) !== cwd ||
+      settings.approvalPolicy !== "never" ||
+      stringField(actualSandbox.type, "Codex workspace settings sandbox type", 64) !== workspaceWrite.turnPolicyType ||
+      actualSandbox[workspaceWrite.networkField] !== expected.threadBinding.networkAccess ||
+      !Array.isArray(actualSandbox[workspaceWrite.rootsField])) {
+    return fail("capability_drift", "Codex workspace settings disagree with the bound turn policy");
+  }
+  const roots = (actualSandbox[workspaceWrite.rootsField] as unknown[]).map((root, index) =>
+    canonicalAbsolutePath(root, `Codex workspace settings writable root ${index}`)
+  );
+  const expectedRoots = expected.writableRoots ?? [];
+  if (roots.length !== expectedRoots.length || roots.some((root, index) => root !== expectedRoots[index])) {
+    return fail("capability_drift", "Codex workspace settings writable roots disagree with the bound turn policy");
+  }
+  return Object.freeze({
+    threadId: stringField(source.threadId, "Codex workspace settings thread identity", 512),
+    model: stringField(settings.model, "Codex workspace settings model", 256)
+  });
+}
+
+/**
+ * Execute exactly one Codex request on one app-server process.  The thread
+ * response proves model/cwd/sandbox/persistence, then the same client owns the
+ * turn and its terminal notification.  No post-exec resume sidecar exists.
+ */
+export function createCodexAppServerTurnExecutor(
+  options: CreateCodexAppServerTurnExecutorOptions
+): CodexAppServerTurnExecutor {
+  const profile = options.profile;
+  if (profile.version.acceptedEvidenceRequired) createCodexAppServerDescriptor(options.evidence);
+  const clientFactory = options.clientFactory;
+  const cleanupTimeoutMs = options.cleanupTimeoutMs ?? 2_000;
+  const now = options.now ?? (() => new Date());
+  const monotonicNow = options.monotonicNow ?? (() => performance.now());
+  const secrets = Object.freeze([...(options.knownSecrets ?? [])]);
+
+  return Object.freeze({
+    async execute(
+      input: CodexAppServerTurnInput,
+      context: CodexAppServerTurnContext
+    ): Promise<CodexAppServerTurnResult> {
+      const isFork = input.session.action === "fork";
+      if (input.session.action !== "fresh" && input.session.action !== "resume" &&
+          input.session.action !== "continue" && !isFork) {
+        return fail("protocol_incompatible", "Codex app-server turn session action is invalid");
+      }
+      if (isFork && input.operationId !== "codex.fork_session") {
+        return fail("protocol_incompatible", "Codex app-server fork action is not bound to the fork operation");
+      }
+      if (!isFork && input.session.action === "fresh" && !profile.core.freshTextTurn) {
+        return fail("capability_gated", "Codex app-server profile does not support fresh turns");
+      }
+      if (!isFork && input.session.action !== "fresh" && !profile.core.resumeContinue) {
+        return fail("capability_gated", "Codex app-server profile does not support resume/continue turns");
+      }
+      if ((isFork || input.session.action !== "fresh") && !input.session.verifiedNativeThreadId) {
+        return fail("session_continuation_unavailable", "Codex app-server continuation has no verified native thread identity");
+      }
+      if (input.modelPolicy === "exact" && !input.requestedModel) {
+        return fail("model_binding_unverifiable", "Codex exact app-server turn has no requested model");
+      }
+      if (typeof input.ephemeral !== "boolean") {
+        return fail("protocol_incompatible", "Codex app-server ephemeral policy is invalid");
+      }
+      if (input.ephemeral && (input.session.action !== "fresh" || !profile.core.ephemeralFresh)) {
+        return fail("provider_persistence_unavailable", "Codex app-server profile cannot suppress this thread's local persistence");
+      }
+      if (isFork && (
+        input.ephemeral || input.sandbox.mode !== "read_only" || input.sandbox.networkAccess ||
+        input.structuredSchema !== undefined || (input.images?.length ?? 0) > 0 || input.webSearch === true
+      )) {
+        return fail("protocol_incompatible", "Codex app-server fork may only use the durable read-only thread contract");
+      }
+      if (input.structuredSchema !== undefined) {
+        if (profile.wire.structuredOutput === null) {
+          return fail("capability_gated", "Codex strict app-server profile has no structured-output wire and proof evidence");
+        }
+        assertCodexStructuredSchema(input.structuredSchema);
+      }
+      const prompt = isFork ? undefined : stringField(input.prompt, "Codex app-server prompt", 10 * 1024 * 1024);
+      const sandbox = bindTurnSandbox(input.sandbox, profile);
+      const images = bindTurnImages(input.images, profile);
+      if (input.webSearch !== undefined && typeof input.webSearch !== "boolean") {
+        return fail("protocol_incompatible", "Codex app-server web-search flag is invalid");
+      }
+      if (input.webSearch === true && profile.wire.webSearch === null) {
+        return fail("capability_gated", "Codex strict app-server profile has no web-search wire and proof evidence");
+      }
+      if (!Number.isSafeInteger(context.maxOutputBytes) || context.maxOutputBytes <= 0) {
+        return fail("protocol_incompatible", "Codex app-server output cap is invalid");
+      }
+      if (context.signal.aborted) return fail("cancelled", "Codex app-server turn was cancelled before start");
+
+      const lifecycleController = new AbortController();
+      const abortLifecycle = () => lifecycleController.abort();
+      context.signal.addEventListener("abort", abortLifecycle, { once: true });
+      const deadline = createOperationDeadline(
+        context.requestTimeoutMs,
+        context.signal,
+        monotonicNow,
+        abortLifecycle
+      );
       let client: CodexAppServerClient;
       try {
+        deadline.remaining("client creation");
         client = clientFactory({
           executable: context.executable,
           cwd: context.cwd,
-          requestTimeoutMs: context.timeoutMs,
-          signal: context.signal
+          requestTimeoutMs: context.requestTimeoutMs,
+          signal: lifecycleController.signal
         });
-      } catch {
-        return fail("provider_failure", "Codex control client could not be created");
+      } catch (error) {
+        context.signal.removeEventListener("abort", abortLifecycle);
+        if (error instanceof CodexDriverError) throw error;
+        return fail("provider_failure", "Codex app-server client could not be created");
       }
+
+      const events: DriverEvent[] = [];
+      const text: string[] = [];
+      let answerBytes = 0;
+      let retainedEventBytes = 0;
+      let expectedThreadId: string | undefined;
+      let expectedTurnId: string | undefined;
+      let actualModel: string | undefined;
+      let observedThreadId: string | undefined;
+      let observedTurnId: string | undefined;
+      let terminal: { readonly threadId: string; readonly turnId: string; readonly status: string } | undefined;
+      let webSearchObserved = false;
+      let workspaceSettings: { readonly threadId: string; readonly model: string } | undefined;
+      let additiveNotificationObserved = false;
       let notificationFailure: CodexDriverError | undefined;
-      let primaryError: CodexDriverError | undefined;
-      const ignorableLifecycleNotifications = new Set([
-        "mcpServer/startupStatus/updated",
-        "remoteControl/status/changed",
-        "thread/status/changed",
-        "warning"
-      ]);
+      let resolveTerminal!: () => void;
+      let rejectTerminal!: (error: CodexDriverError) => void;
+      const terminalPromise = new Promise<void>((resolve, reject) => {
+        resolveTerminal = resolve;
+        rejectTerminal = reject;
+      });
+      // Notifications may arrive synchronously while `turn/start` is still
+      // resolving.  Register a rejection observer immediately; the awaited
+      // promise below still carries the failure, without an unhandled-reject
+      // gap between the native frame and that await.
+      void terminalPromise.catch(() => {});
+      const failNotification = (error: unknown, fallback: string): void => {
+        if (notificationFailure) return;
+        notificationFailure = sanitizedProtocolFailure(error, fallback);
+        rejectTerminal(notificationFailure);
+      };
+      const observeThread = (threadId: string): void => {
+        if ((observedThreadId !== undefined && observedThreadId !== threadId) ||
+            (expectedThreadId !== undefined && expectedThreadId !== threadId)) {
+          return fail("session_continuation_unavailable", "Codex app-server notification reported a different thread");
+        }
+        observedThreadId = threadId;
+      };
+      const observeTurn = (turnId: string): void => {
+        if ((observedTurnId !== undefined && observedTurnId !== turnId) ||
+            (expectedTurnId !== undefined && expectedTurnId !== turnId)) {
+          return fail("protocol_incompatible", "Codex app-server notification reported a different turn");
+        }
+        observedTurnId = turnId;
+      };
+      const assertObservedIdentities = (): void => {
+        if ((observedThreadId !== undefined && expectedThreadId !== undefined && observedThreadId !== expectedThreadId) ||
+            (observedTurnId !== undefined && expectedTurnId !== undefined && observedTurnId !== expectedTurnId)) {
+          return fail("protocol_incompatible", "Codex app-server response disagrees with notification identities");
+        }
+      };
+      const assertWorkspaceSettings = (): void => {
+        if (workspaceSettings && (
+          (expectedThreadId !== undefined && workspaceSettings.threadId !== expectedThreadId) ||
+          (actualModel !== undefined && workspaceSettings.model !== actualModel)
+        )) {
+          return fail("capability_drift", "Codex workspace settings disagree with the bound thread identity or model");
+        }
+      };
+      const retainEvent = (event: DriverEvent): void => {
+        const eventBytes = Buffer.byteLength(JSON.stringify(event), "utf8");
+        if (answerBytes + retainedEventBytes + eventBytes > context.maxOutputBytes) {
+          return fail("output_overflow", "Codex app-server output and retained events exceeded the configured cap");
+        }
+        retainedEventBytes += eventBytes;
+        events.push(event);
+      };
       const unsubscribe = client.onNotification(notification => {
         if (notificationFailure) return;
-        // Codex 0.144.x emits these ambient lifecycle notifications while a
-        // read-only control request is in flight. They are not part of the
-        // normalized result and their payload is intentionally not consumed.
-        if (ignorableLifecycleNotifications.has(notification.method)) return;
-        if ((method === "thread/resume" || method === "thread/fork") && notification.method === "thread/started") {
-          try {
-            normalizeCodexAppServerNotification(notification.method, notification.params ?? {});
-            return;
-          } catch (error) {
-            notificationFailure = error instanceof CodexDriverError
-              ? error
-              : new CodexDriverError("protocol_incompatible", "Codex control notification drifted");
+        const publicNotification = (profile.rpc.publicNotifications as readonly string[]).includes(notification.method);
+        const requiredWebSearchNotification = input.webSearch === true &&
+          profile.wire.webSearch !== null && notification.method === profile.wire.webSearch.proof.method;
+        const requiredWorkspaceSettingsNotification =
+          input.sandbox.mode === "workspace_write" && profile.wire.workspaceWrite !== null &&
+          notification.method === profile.wire.workspaceWrite.proof.method;
+        if (!publicNotification && !requiredWebSearchNotification && !requiredWorkspaceSettingsNotification) {
+          if (profile.additiveNotifications === "ignore_method_only_warn_once") {
+            // Deliberately inspect the method only: ambient payloads are neither
+            // parsed nor retained on the compatibility execution path.
+            additiveNotificationObserved = true;
             return;
           }
+          failNotification(
+            new CodexDriverError("protocol_incompatible", "Codex app-server emitted a notification outside the exact inventory"),
+            "Codex app-server notification drifted"
+          );
+          return;
         }
-        notificationFailure = new CodexDriverError(
-          "protocol_incompatible",
-          "Codex control operation emitted an unexpected notification"
-        );
+        if (isFork && notification.method !== "thread/started") {
+          failNotification(
+            new CodexDriverError("protocol_incompatible", "Codex app-server fork emitted a turn notification"),
+            "Codex app-server fork notification drifted"
+          );
+          return;
+        }
+        // The protocol terminal is the last frame of a completed turn.  Do
+        // not let a late delta change the public answer after that boundary.
+        if (terminal) {
+          failNotification(
+            new CodexDriverError("protocol_incompatible", "Codex app-server emitted a notification after terminal completion"),
+            "Codex app-server emitted data after terminal completion"
+          );
+          return;
+        }
+        if (requiredWebSearchNotification) {
+          try {
+            const frame = requiredWebSearchItem(notification.params ?? {}, profile);
+            observeThread(frame.threadId);
+            observeTurn(frame.turnId);
+            webSearchObserved = true;
+            assertObservedIdentities();
+          } catch (error) {
+            failNotification(error, "Codex web-search notification drifted");
+          }
+          return;
+        }
+        if (requiredWorkspaceSettingsNotification) {
+          try {
+            workspaceSettings = requiredWorkspaceSettings(notification.params ?? {}, sandbox, context.cwd, profile);
+            observeThread(workspaceSettings.threadId);
+            assertWorkspaceSettings();
+          } catch (error) {
+            failNotification(error, "Codex workspace settings notification drifted");
+          }
+          return;
+        }
+        try {
+          const frame = normalizeCodexAppServerTurnNotification(
+            notification.method,
+            notification.params ?? {},
+            now().toISOString(),
+            secrets
+          );
+          if (frame.kind === "thread_started") {
+            observeThread(frame.nativeSessionId);
+            if (!input.ephemeral) retainEvent(frame.event);
+          } else if (frame.kind === "turn_started") {
+            observeThread(frame.threadId);
+            observeTurn(frame.turnId);
+            retainEvent(frame.event);
+          } else if (frame.kind === "message_delta") {
+            observeThread(frame.threadId);
+            observeTurn(frame.turnId);
+            answerBytes += Buffer.byteLength(frame.text, "utf8");
+            if (answerBytes + retainedEventBytes > context.maxOutputBytes) {
+              return fail("output_overflow", "Codex app-server output exceeded the configured cap");
+            }
+            text.push(frame.text);
+            retainEvent(frame.event);
+          } else if (frame.kind === "turn_completed") {
+            terminal = { threadId: frame.threadId, turnId: frame.turnId, status: frame.status };
+            observeThread(frame.threadId);
+            observeTurn(frame.turnId);
+            if (frame.status !== profile.proof.terminal.status) {
+              return fail("provider_failure", "Codex app-server turn did not complete successfully");
+            }
+            retainEvent(frame.event);
+            resolveTerminal();
+          } else {
+            observeThread(frame.threadId);
+            observeTurn(frame.turnId);
+            return fail("provider_failure", "Codex app-server reported a turn error");
+          }
+          assertObservedIdentities();
+        } catch (error) {
+          failNotification(error, "Codex app-server notification drifted");
+        }
       });
+
+      let primaryError: CodexDriverError | undefined;
       try {
-        await handshake(client);
-        const value = await client.request(method, boundParams, {
-          signal: context.signal,
-          timeoutMs: context.timeoutMs
-        });
+        await handshake(client, profile, deadline.run);
+        const threadMethod = isFork
+          ? "thread/fork"
+          : input.session.action === "fresh" ? "thread/start" : "thread/resume";
+        const webSearch = profile.wire.webSearch;
+        const threadPolicy = {
+          cwd: context.cwd,
+          approvalPolicy: "never",
+          sandbox: sandbox.threadSandbox,
+          ...(input.webSearch ? { config: { [webSearch!.configField]: webSearch!.configValue } } : {}),
+          ...(input.modelPolicy === "exact" ? { model: input.requestedModel } : {})
+        };
+        const threadParams = threadMethod === "thread/start"
+          ? {
+              ephemeral: input.ephemeral,
+              ...threadPolicy
+            }
+          : threadMethod === "thread/resume"
+          ? {
+              threadId: input.session.verifiedNativeThreadId,
+              ...threadPolicy
+            }
+          : {
+              threadId: input.session.verifiedNativeThreadId,
+              ephemeral: false,
+              ...threadPolicy
+            };
+        const threadValue = await deadline.run("thread request", () => client.request(
+          threadMethod,
+          validateParams(threadMethod, threadParams),
+          { signal: lifecycleController.signal, timeoutMs: deadline.remaining("thread request") }
+        ));
         if (notificationFailure) throw notificationFailure;
-        return value;
+        verifyCodexThreadBinding(threadMethod, threadValue, {
+          cwd: context.cwd,
+          ephemeral: input.ephemeral,
+          sandbox: sandbox.threadBinding
+        });
+        const threadResult = normalizeCodexAppServerResult(threadMethod, threadValue);
+        if (typeof threadResult.nativeSessionId !== "string" || typeof threadResult.actualModel !== "string") {
+          return fail("protocol_incompatible", "Codex app-server thread response lacks a usable identity or model");
+        }
+        expectedThreadId = threadResult.nativeSessionId;
+        actualModel = threadResult.actualModel;
+        if (input.modelPolicy === "exact" && actualModel !== input.requestedModel) {
+          return fail("model_binding_unverifiable", "Codex app-server thread response did not verify the exact requested model");
+        }
+        if (!isFork && input.session.action !== "fresh" && expectedThreadId !== input.session.verifiedNativeThreadId) {
+          return fail("session_continuation_unavailable", "Codex app-server resumed a different thread identity");
+        }
+        assertObservedIdentities();
+        assertWorkspaceSettings();
+
+        if (isFork) {
+          return deepFreeze({
+            structured: threadResult,
+            actualModel: actualModel!,
+            nativeSessionId: expectedThreadId,
+            events: [...events],
+            warnings: additiveNotificationObserved
+              ? [{
+                  code: "codex_app_server_additive_notification_ignored",
+                  message: "Compatibility mode ignored one or more non-proof Codex app-server notifications."
+                }]
+              : []
+          });
+        }
+
+        const turnParams = validateParams("turn/start", {
+          threadId: expectedThreadId,
+          input: [{ type: "text", text: prompt! }, ...images],
+          cwd: context.cwd,
+          approvalPolicy: "never",
+          sandboxPolicy: sandbox.turnSandboxPolicy,
+          ...(input.structuredSchema === undefined
+            ? {}
+            : { [profile.wire.structuredOutput!.turnField]: input.structuredSchema })
+        });
+        const turnValue = await deadline.run("turn request", () => client.request("turn/start", turnParams, {
+          signal: lifecycleController.signal,
+          timeoutMs: deadline.remaining("turn request")
+        }));
+        if (notificationFailure) throw notificationFailure;
+        const turnResult = normalizeCodexAppServerResult("turn/start", turnValue);
+        if (typeof turnResult.turnId !== "string") {
+          return fail("protocol_incompatible", "Codex app-server turn response lacks a usable turn identity");
+        }
+        expectedTurnId = turnResult.turnId;
+        assertObservedIdentities();
+        await deadline.run("terminal wait", () => terminalPromise);
+        if (notificationFailure) throw notificationFailure;
+        assertObservedIdentities();
+        if (!terminal) return fail("protocol_incompatible", "Codex app-server turn has no terminal notification");
+        if (input.webSearch === true && !webSearchObserved) {
+          return fail("provider_failure", "Codex app-server web-search turn reached terminal without a native web-search item");
+        }
+        if (input.sandbox.mode === "workspace_write" && !workspaceSettings) {
+          return fail("provider_failure", "Codex workspace-write turn reached terminal without a native sandbox-settings proof");
+        }
+        assertWorkspaceSettings();
+        const normalized = normalizeCodexAppServerTurnOutput(text.join(""), {
+          operationId: input.operationId,
+          structuredSchema: input.structuredSchema,
+          observedAt: now().toISOString(),
+          maxBytes: context.maxOutputBytes,
+          knownSecrets: secrets
+        });
+        return deepFreeze({
+          text: normalized.text!,
+          ...(normalized.structured === undefined ? {} : { structured: normalized.structured }),
+          actualModel: actualModel!,
+          ...(input.ephemeral ? {} : { nativeSessionId: expectedThreadId }),
+          events: [...events],
+          warnings: additiveNotificationObserved
+            ? [{
+                code: "codex_app_server_additive_notification_ignored",
+                message: "Compatibility mode ignored one or more non-proof Codex app-server notifications."
+              }]
+            : []
+        });
       } catch (error) {
-        primaryError = sanitizedProtocolFailure(error, "Codex control protocol request failed");
+        primaryError = sanitizedProtocolFailure(error, "Codex app-server turn failed");
         throw primaryError;
       } finally {
         unsubscribe();
+        context.signal.removeEventListener("abort", abortLifecycle);
         try { await cleanup(client, cleanupTimeoutMs); }
         catch (error) {
           if (primaryError) throw preservePrimaryCleanupFailure(primaryError, error);
@@ -707,8 +1427,7 @@ export function createCodexAppServerControlExecutor(
         if (primaryError) throwDriverFailureWithConfirmedProcessClose(primaryError);
       }
     }
-  };
-  return Object.freeze(executor);
+  });
 }
 
 export function createCodexAppServerDriver(options: CreateCodexAppServerDriverOptions): ProviderDriver {
@@ -774,7 +1493,12 @@ export function createCodexAppServerDriver(options: CreateCodexAppServerDriverOp
       if (signal.aborted) return fail("cancelled", "Codex app-server call was cancelled before start");
       let client: CodexAppServerClient;
       try {
-        client = clientFactory({ executable, cwd: state.command.cwd, requestTimeoutMs, signal });
+        client = clientFactory({
+          executable,
+          cwd: state.command.cwd,
+          requestTimeoutMs,
+          signal
+        });
       } catch {
         return fail("provider_failure", "Codex app-server client could not be created");
       }
@@ -797,7 +1521,7 @@ export function createCodexAppServerDriver(options: CreateCodexAppServerDriverOp
         }
       });
       try {
-        await handshake(client);
+        await handshake(client, STRICT_CODEX_APP_SERVER_01425);
         const rawResult = await client.request(state.input.method, state.input.params, { signal, timeoutMs: requestTimeoutMs });
         if (signal.aborted) return fail("cancelled", "Codex app-server request was cancelled");
         if (notificationFailure) throw notificationFailure;

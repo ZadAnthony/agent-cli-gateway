@@ -14,12 +14,14 @@ import { runProcess } from "../../src/process/runner.js";
 import {
   CODEX_APP_SERVER_METHODS,
   createCodexAppServerControlExecutor,
+  createCodexAppServerTurnExecutor,
   createCodexJsonRpcClientFactory
 } from "../../src/providers/drivers/codex/appServer.js";
 import {
   createCodexAppServerDescriptor,
   createCodexExecReviewDescriptor,
   CODEX_SEATBELT_BASELINE,
+  STRICT_CODEX_APP_SERVER_01425,
   computeCodexAppServerSchemaHash,
   type CodexAppServerAcceptedEvidence,
   type CodexExecReviewAcceptedEvidence
@@ -50,16 +52,11 @@ describe.skipIf(!liveEnabled)("Codex 0.142.5 live acceptance", () => {
     const appEvidencePath = process.env.AGENT_CLI_GATEWAY_LIVE_CODEX_APP_SERVER_EVIDENCE;
     const discoveryPath = process.env.AGENT_CLI_GATEWAY_LIVE_CODEX_DISCOVERY_SNAPSHOT;
     const requestedModel = process.env.AGENT_CLI_GATEWAY_LIVE_CODEX_MODEL;
-    const structuredSchemaPath = process.env.AGENT_CLI_GATEWAY_LIVE_CODEX_SCHEMA;
-    const imagePath = process.env.AGENT_CLI_GATEWAY_LIVE_CODEX_IMAGE;
     expect(execEvidencePath, "accepted Codex exec/review evidence is required").toBeTruthy();
     expect(appEvidencePath, "accepted Codex app-server evidence is required").toBeTruthy();
     expect(discoveryPath, "a fresh complete Codex discovery snapshot is required").toBeTruthy();
     expect(requestedModel, "an exact live Codex model id is required").toBeTruthy();
-    expect(structuredSchemaPath, "a workspace-contained structured schema path is required").toBeTruthy();
-    expect(imagePath, "a workspace-contained image path is required").toBeTruthy();
-    if (!execEvidencePath || !appEvidencePath || !discoveryPath || !requestedModel ||
-        !structuredSchemaPath || !imagePath) return;
+    if (!execEvidencePath || !appEvidencePath || !discoveryPath || !requestedModel) return;
 
     const execEvidence = JSON.parse(await readFile(execEvidencePath, "utf8")) as CodexExecReviewAcceptedEvidence;
     const appEvidence = JSON.parse(await readFile(appEvidencePath, "utf8")) as CodexAppServerAcceptedEvidence;
@@ -88,9 +85,54 @@ describe.skipIf(!liveEnabled)("Codex 0.142.5 live acceptance", () => {
 
     const executable = process.env.AGENT_CLI_GATEWAY_LIVE_CODEX_BINARY ?? "codex";
     const cwd = process.env.AGENT_CLI_GATEWAY_LIVE_CODEX_CWD ?? process.cwd();
-    expect(structuredSchemaPath.startsWith(`${cwd}/`)).toBe(true);
-    expect(imagePath.startsWith(`${cwd}/`)).toBe(true);
-    const structuredSchema = JSON.parse(await readFile(structuredSchemaPath, "utf8")) as unknown;
+    const strictGatedInputs = [
+      {
+        operationId: "codex.structured_request",
+        prompt: "must gate before provider spawn",
+        modelPolicy: "exact" as const,
+        requestedModel,
+        structuredSchema: { type: "object", additionalProperties: false, properties: {} },
+        sandbox: { mode: "read_only" as const, networkAccess: false },
+        session: { action: "fresh" as const },
+        ephemeral: false
+      },
+      {
+        operationId: "codex.image_input",
+        prompt: "must gate before provider spawn",
+        modelPolicy: "exact" as const,
+        requestedModel,
+        images: [{ type: "localImage" as const, path: `${cwd}/strict-gated-image.png` }],
+        sandbox: { mode: "read_only" as const, networkAccess: false },
+        session: { action: "fresh" as const },
+        ephemeral: false
+      },
+      {
+        operationId: "codex.web_search",
+        prompt: "must gate before provider spawn",
+        modelPolicy: "exact" as const,
+        requestedModel,
+        webSearch: true,
+        sandbox: { mode: "read_only" as const, networkAccess: false },
+        session: { action: "fresh" as const },
+        ephemeral: false
+      }
+    ];
+    for (const input of strictGatedInputs) {
+      let clientFactoryCalled = false;
+      const strictGate = createCodexAppServerTurnExecutor({
+        evidence: appEvidence,
+        clientFactory: () => {
+          clientFactoryCalled = true;
+          throw new Error("strict capability gate must run before client creation");
+        },
+        profile: STRICT_CODEX_APP_SERVER_01425
+      });
+      await expect(strictGate.execute(input, {
+        executable, cwd, requestTimeoutMs: 30_000, maxOutputBytes: 1_000_000,
+        signal: new AbortController().signal
+      })).rejects.toMatchObject({ code: "capability_gated" });
+      expect(clientFactoryCalled).toBe(false);
+    }
     const versionRun = await runProcess({
       executable, argv: ["--version"], cwd, timeoutMs: 5_000, maxOutputBytes: 64 * 1024,
       stdin: "ignore", expectedOutputFormat: "text"
@@ -178,6 +220,11 @@ describe.skipIf(!liveEnabled)("Codex 0.142.5 live acceptance", () => {
 
     const clientFactory = createCodexJsonRpcClientFactory();
     const control = createCodexAppServerControlExecutor({ evidence: appEvidence, clientFactory });
+    const turnExecutor = createCodexAppServerTurnExecutor({
+      evidence: appEvidence,
+      clientFactory,
+      profile: STRICT_CODEX_APP_SERVER_01425
+    });
     const controlContext = { executable, cwd, timeoutMs: 30_000, signal: new AbortController().signal };
     const account = normalizeCodexAppServerResult(
       "account/read",
@@ -252,27 +299,6 @@ describe.skipIf(!liveEnabled)("Codex 0.142.5 live acceptance", () => {
           modelPolicy: "exact", requestedModel
         };
       }
-      if (spec.operationId === "codex.structured_request") {
-        return {
-          operationId: spec.operationId, prompt: "Return JSON matching the supplied schema.",
-          modelPolicy: "exact", requestedModel, structuredSchema, structuredSchemaPath,
-          session: { action: "fresh", requireCapture: false }, sandboxMode: "read-only"
-        };
-      }
-      if (spec.operationId === "codex.image_input") {
-        return {
-          operationId: spec.operationId, prompt: "Describe the attached image briefly.",
-          modelPolicy: "exact", requestedModel, images: [imagePath],
-          session: { action: "fresh", requireCapture: false }, sandboxMode: "read-only"
-        };
-      }
-      if (spec.operationId === "codex.web_search") {
-        return {
-          operationId: spec.operationId, prompt: "Search the web and reply with one short sourced fact.",
-          modelPolicy: "exact", requestedModel, webSearch: true,
-          session: { action: "fresh", requireCapture: false }, sandboxMode: "read-only"
-        };
-      }
       return {
         operationId: spec.operationId, prompt: "Reply with the single word OK.", modelPolicy: "exact", requestedModel,
         session: { action: "fresh", requireCapture: spec.operationId === "codex.capture_session" }, sandboxMode: "read-only"
@@ -283,6 +309,7 @@ describe.skipIf(!liveEnabled)("Codex 0.142.5 live acceptance", () => {
       executable,
       inputResolver,
       controlExecutor: control,
+      appServerTurnExecutor: turnExecutor,
       modelCatalogResolver: async () => catalog.models.map(model => model.id),
       sessionBindingResolver: async spec => {
         if (!continuedThreadId) throw new Error("missing captured thread");
@@ -291,10 +318,10 @@ describe.skipIf(!liveEnabled)("Codex 0.142.5 live acceptance", () => {
           verifiedNativeThreadId: continuedThreadId
         };
       },
-      accessBindingResolver: async spec => ({
+      accessBindingResolver: async () => ({
         readableExtraRoots: [],
-        imagePaths: spec.operationId === "codex.image_input" ? [imagePath] : [],
-        outputSchemaPaths: spec.operationId === "codex.structured_request" ? [structuredSchemaPath] : []
+        imagePaths: [],
+        outputSchemaPaths: []
       }),
       executor: {
         async run(command, signal) {
@@ -343,9 +370,6 @@ describe.skipIf(!liveEnabled)("Codex 0.142.5 live acceptance", () => {
     continuedThreadId = captured.nativeSessionId;
     expect((await run("codex.resume_session", true)).actualModel).toBe(requestedModel);
     expect((await run("codex.fork_session", true)).nativeSessionId).toBeTruthy();
-    expect((await run("codex.structured_request")).structured).toBeDefined();
-    expect((await run("codex.image_input")).text).toBeTruthy();
-    expect((await run("codex.web_search")).text).toBeTruthy();
     expect((await run("codex.review")).text).toBeTruthy();
   }, 600_000);
 });

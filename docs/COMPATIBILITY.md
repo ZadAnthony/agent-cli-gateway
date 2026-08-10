@@ -38,7 +38,7 @@ with degraded warnings.
 | Provider | Binary | Login Precondition | Supported Tools | Known Limitations |
 | --- | --- | --- | --- | --- |
 | Claude Code | `claude` | Must already be authenticated through Claude's native CLI flow | common control/execution/job tools plus bounded Claude compatibility facades | MCP inventory is Experimental; exact driver availability is reported separately |
-| Codex CLI | `codex` | Must already be authenticated through Codex's native CLI flow | common control/execution/job tools plus bounded Codex compatibility facades, including image generation through `$imagegen` | app-server is an exact seven-method Experimental subset; no arbitrary methods. The image facade is compatibility-mode execution, not an exact native-driver claim. |
+| Codex CLI | `codex` | Must already be authenticated through Codex's native CLI flow | common control/execution/job tools plus bounded Codex compatibility facades, including image generation through `$imagegen` | The default compatibility registration exposes request, resume, fork, and image generation—not continue or `addDirs`. Request/resume uses one app-server lifecycle with thread-response model proof and a required terminal; fork uses the same lifecycle owner for its profile handshake, `thread/fork` proof, and cleanup. Compatibility ignores non-proof additive notification payloads and returns at most one warning; strict inventory drift fails closed. Review and the precise read-only external-`addDirs` provider-default exception retain one direct CLI process; the latter rejects exact-model work rather than spawning a proof sidecar. |
 | Grok CLI | `grok` | Must already be authenticated through Grok's native CLI flow | common control/execution/job tools plus bounded Grok compatibility facades | X search is Experimental and callable only with exact opt-in. Compatibility mode surfaces version/hash drift from the accepted baseline as a warning; strict mode rejects it. Grok 0.2.111 may fan one model action out to at most three native `x_search` calls; successful invocations require every persisted call to use the same bound query, effective Latest mode, and a positive limit no greater than requested. Any divergent or additional call fails closed. Individual result rows are schema-validated X URLs but are not bound to a persisted native tool result. Media facades use the local Imagine tools and return best-effort local artifact paths. |
 | Antigravity CLI | `agy` | Must already be authenticated through Antigravity's native CLI flow | common control/execution/job tools plus caller-native resume facade | Host-privileged native memory; no sandbox or writable-root enforcement claim |
 
@@ -56,6 +56,11 @@ with degraded warnings.
   compatibility facades over Grok's local Imagine tools. They are registered
   only when the corresponding compatibility driver and provider are ready and
   return normalized local artifact paths.
+- The internal 0.146 compatibility profile can map native `outputSchema`, image
+  inputs, workspace-write roots/network policy, and `webSearch` as thread
+  config `web_search: "live"` when a caller maps them. That is not a default
+  product-operation registration, accepted strict fingerprint update, or live
+  publication claim.
 - Grok X search is unregistered by default. Exact `grok.x_search` opt-in
   registers it. Compatibility mode permits CLI version/hash drift only as a
   structured warning; strict mode still requires the accepted identity. In

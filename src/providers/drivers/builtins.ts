@@ -13,7 +13,6 @@ import type { CompletedProcess, PreparedCommand, ProviderId, ProviderWarning } f
 import {
   DriverRuntimeError,
   type DriverRuntimeErrorCode,
-  driverFailureProcessCloseConfirmed,
   throwDriverFailureWithConfirmedProcessClose
 } from "./types.js";
 import {
@@ -51,16 +50,22 @@ import {
   CODEX_APP_SERVER_METHODS,
   CODEX_APP_SERVER_NATIVE_SURFACE_HASH,
   CODEX_BASELINE_VERSION,
+  COMPAT_CODEX_APP_SERVER_0146,
   CODEX_EXEC_REVIEW_NATIVE_SURFACE_HASH,
   CODEX_PUBLIC_NOTIFICATIONS,
   CODEX_SEATBELT_BASELINE,
+  STRICT_CODEX_APP_SERVER_01425,
   computeCodexAppServerSchemaHash,
   type CodexAppServerAcceptedEvidence,
   type CodexExecReviewAcceptedEvidence
 } from "./codex/descriptor.js";
 import {
   createCodexAppServerControlExecutor,
-  createCodexJsonRpcClientFactory
+  createCodexAppServerTurnExecutor,
+  createCodexJsonRpcClientFactory,
+  type CodexAppServerTurnInput,
+  type CodexAppServerTurnSandbox,
+  type CodexAppServerTurnExecutor
 } from "./codex/appServer.js";
 import {
   createCodexExecReviewDriver,
@@ -69,10 +74,6 @@ import {
   type CodexProcessResult,
   type CodexSessionInput
 } from "./codex/exec.js";
-import {
-  normalizeCodexCompatibilityThreadResume,
-  verifyCodexExecThreadIdentity
-} from "./codex/normalize.js";
 import type { CodexReviewInput } from "./codex/review.js";
 import {
   GROK_ADAPTER_REVISION,
@@ -194,8 +195,10 @@ export interface BuiltInExecutionDriverOptions {
 export interface BuiltInExecutionDriverTestRuntime {
   /** Test-only process seam. Product assembly never accepts caller executors. */
   processExecutor: (command: PreparedCommand, signal: AbortSignal) => Promise<ReturnType<typeof processResult>>;
-  /** Test-only control seam for the Codex app-server operations. */
+  /** Test-only pure-control seam for Codex account/model requests. */
   codexControlExecutor?: CodexControlExecutor;
+  /** Test-only one-process Codex app-server turn seam. */
+  codexAppServerTurnExecutor?: CodexAppServerTurnExecutor;
   /** Test-only trace root. Product execution always uses the provider-owned default. */
   grokXSearchTraceRoot?: string;
   /** Test-only exact-search cwd. Product execution uses a Gateway-owned isolated context. */
@@ -479,9 +482,15 @@ function assembleBuiltInExecutionDrivers(
   });
 
   const controlExecutor = runtime?.codexControlExecutor ?? createCodexAppServerControlExecutor({
-      evidence: codexAppEvidence(config),
-      clientFactory: createCodexJsonRpcClientFactory()
-    });
+    evidence: codexAppEvidence(config),
+    clientFactory: createCodexJsonRpcClientFactory(),
+    profile: STRICT_CODEX_APP_SERVER_01425
+  });
+  const appServerTurnExecutor = runtime?.codexAppServerTurnExecutor ?? createCodexAppServerTurnExecutor({
+    evidence: codexAppEvidence(config),
+    clientFactory: createCodexJsonRpcClientFactory(),
+    profile: STRICT_CODEX_APP_SERVER_01425
+  });
   const codex = createCodexExecReviewDriver({
     evidence: codexExecEvidence(config),
     executable: config.providers.codex.binary,
@@ -489,6 +498,7 @@ function assembleBuiltInExecutionDrivers(
     maxOutputBytes: config.output.maxBytes,
     executor: { run: processExecutor as (command: PreparedCommand, signal: AbortSignal) => Promise<CodexProcessResult> },
     controlExecutor,
+    appServerTurnExecutor,
     modelCatalogResolver: async () => currentDiscovery()?.providers.codex.models.map(model => model.id) ?? [],
     sessionBindingResolver: async (spec, context) => codexSession(spec, context),
     accessBindingResolver: async (spec, context) => {
@@ -515,10 +525,8 @@ function assembleBuiltInExecutionDrivers(
           ...(data.requestedModel === null ? {} : { requestedModel: data.requestedModel })
         };
       }
-      if (args.outputSchema !== undefined) {
-        throw new Error("unsupported_field: packaged Codex outputSchema binding is unavailable");
-      }
       const addDirs = writableExtraRoots(spec, context);
+      const structuredSchema = parseJson(args.jsonSchema, "jsonSchema");
       return {
         operationId: spec.operationId,
         prompt: requiredString(args.prompt, "prompt"),
@@ -528,6 +536,7 @@ function assembleBuiltInExecutionDrivers(
         sandboxMode: context.policy?.sideEffect === "workspace_write" ? "workspace-write" : "read-only",
         addDirs,
         images: optionalPaths(args.images, "images", spec.executionCwd),
+        ...(structuredSchema === undefined ? {} : { structuredSchema }),
         ...(spec.operationId === "codex.web_search" ? { webSearch: true } : {})
       };
     }
@@ -645,7 +654,7 @@ export function createBuiltInExecutionDriversForTest(
       config: options.config,
       currentDiscovery: options.currentDiscovery,
       processExecutor: runtime.processExecutor,
-      codexControlExecutor: runtime.codexControlExecutor,
+      codexAppServerTurnExecutor: runtime.codexAppServerTurnExecutor,
       grokXSearchTraceRoot: runtime.grokXSearchTraceRoot,
       grokXSearchExecutionCwd: runtime.grokXSearchExecutionCwd ?? process.cwd(),
       now: runtime.now
@@ -659,7 +668,8 @@ export function createBuiltInExecutionDriversForTest(
 export interface CompatibilityDriverOptions {
   config: NormalizedGatewayConfig;
   currentDiscovery?: () => DiscoverySnapshot | undefined;
-  codexControlExecutor?: CodexControlExecutor;
+  /** Compatibility still owns one native app-server process per Codex turn. */
+  codexAppServerTurnExecutor?: CodexAppServerTurnExecutor;
   processExecutor?: (
     command: PreparedCommand,
     signal: AbortSignal
@@ -1478,6 +1488,82 @@ export function extractCompatMediaPath(
   return found[0];
 }
 
+function compatibilityCodexSandbox(
+  spec: OperationSpec,
+  context: DriverExecutionContext
+): CodexAppServerTurnSandbox {
+  if (context.policy?.sideEffect !== "workspace_write") {
+    return Object.freeze({ mode: "read_only", networkAccess: false });
+  }
+  const roots = [spec.executionCwd, ...(context.policy.writableRoots ?? [])]
+    .map(root => resolve(spec.executionCwd, root));
+  const writableRoots = [...new Set(roots)].sort((left, right) => left.localeCompare(right));
+  return Object.freeze({ mode: "workspace_write", networkAccess: false, writableRoots });
+}
+
+function compatibilityCodexTurn(
+  spec: OperationSpec,
+  context: DriverExecutionContext,
+  data: BoundExecution,
+  resumeId: string | undefined
+): CodexAppServerTurnInput {
+  const resumed = spec.operationId === "codex.resume_session" || spec.operationId === "codex.continue_session";
+  if (resumed && !resumeId) {
+    throw new Error("session_continuation_unavailable: missing native Codex thread identity for resume");
+  }
+  const images = optionalPaths(data.arguments.images, "images", spec.executionCwd).map(path =>
+    Object.freeze({ type: "localImage" as const, path })
+  );
+  const persistence = context.policy?.providerLocalPersistencePolicy ?? "native";
+  if (resumed && persistence === "require_suppressed") {
+    throw new Error("provider_persistence_unavailable: an existing Codex thread cannot be resumed ephemerally");
+  }
+  const ephemeral = !resumed &&
+    (persistence === "suppress_if_supported" || persistence === "require_suppressed");
+  const structuredSchema = parseJson(data.arguments.jsonSchema, "jsonSchema");
+  const session: CodexAppServerTurnInput["session"] = resumed
+    ? {
+        action: spec.operationId === "codex.continue_session" ? "continue" : "resume",
+        verifiedNativeThreadId: resumeId!
+      }
+    : { action: "fresh" };
+  return Object.freeze({
+    operationId: spec.operationId,
+    prompt: promptOf(spec),
+    modelPolicy: data.modelPolicy,
+    ...(data.requestedModel === null ? {} : { requestedModel: data.requestedModel }),
+    ...(structuredSchema === undefined ? {} : { structuredSchema }),
+    images: Object.freeze(images),
+    sandbox: compatibilityCodexSandbox(spec, context),
+    webSearch: spec.operationId === "codex.web_search",
+    session,
+    ephemeral
+  });
+}
+
+function compatibilityCodexFork(
+  spec: OperationSpec,
+  context: DriverExecutionContext,
+  data: BoundExecution,
+  resumeId: string | undefined
+): CodexAppServerTurnInput {
+  if (!resumeId) {
+    throw new Error("session_continuation_unavailable: missing native Codex thread identity for fork");
+  }
+  const persistence = context.policy?.providerLocalPersistencePolicy ?? "native";
+  if (persistence === "suppress_if_supported" || persistence === "require_suppressed") {
+    throw new Error("provider_persistence_unavailable: a durable Codex fork cannot suppress local persistence");
+  }
+  return Object.freeze({
+    operationId: spec.operationId,
+    modelPolicy: data.modelPolicy,
+    ...(data.requestedModel === null ? {} : { requestedModel: data.requestedModel }),
+    sandbox: { mode: "read_only" as const, networkAccess: false },
+    session: { action: "fork" as const, verifiedNativeThreadId: resumeId },
+    ephemeral: false
+  });
+}
+
 function createSimpleDriver(
   options: CompatibilityDriverOptions,
   provider: ProviderId,
@@ -1518,6 +1604,7 @@ function createSimpleDriver(
     agyLogFile?: string;
     grokXSearch?: GrokCompatXSearchBinding;
     grokXSearchWarnings?: readonly ProviderWarning[];
+    codexTurn?: CodexAppServerTurnInput;
   }>();
   const results = new WeakMap<object, ProviderPublicResult>();
 
@@ -1564,7 +1651,10 @@ function createSimpleDriver(
           ? ensureGrokCompatXSearchExecutionCwd(options.config.stateBaseDir, spec.executionCwd)
           : realpathSync.native(options.grokXSearchExecutionCwd)
         : undefined;
-      const agentPrompt = grokMedia
+      const codexFork = provider === "codex" && spec.operationId === "codex.fork_session";
+      const agentPrompt = codexFork
+        ? ""
+        : grokMedia
         ? buildGrokMediaAgentPrompt(spec.operationId, data.arguments)
         : codexMedia
           ? buildCodexImageAgentPrompt(data.arguments)
@@ -1575,6 +1665,11 @@ function createSimpleDriver(
       if (resume && !resumeId) {
         throw new Error("session_continuation_unavailable: missing native session identity for resume");
       }
+      const codexTurn = provider === "codex" && !codexMedia
+        ? codexFork
+          ? compatibilityCodexFork(spec, context, data, resumeId)
+          : compatibilityCodexTurn(spec, context, data, resumeId)
+        : undefined;
       // Claude/Grok: mint a gateway session id on fresh runs so multi-turn can --resume later.
       const captureSessionId = !media && !resume && (provider === "claude" || provider === "grok")
         ? randomUUID()
@@ -1589,9 +1684,12 @@ function createSimpleDriver(
         agyLogFile?: string;
         grokXSearch?: GrokCompatXSearchBinding;
         grokXSearchWarnings?: readonly ProviderWarning[];
+        codexTurn?: CodexAppServerTurnInput;
       } = {
         executable,
-        argv: grokXSearch
+        argv: codexTurn
+          ? ["app-server"]
+          : grokXSearch
           ? argvForGrokCompatXSearch(grokXSearch)
           : grokMedia
           ? argvForGrokMedia(agentPrompt)
@@ -1610,8 +1708,10 @@ function createSimpleDriver(
         cwd: grokXSearchExecutionCwd ?? spec.executionCwd,
         timeoutMs: media ? Math.max(timeoutMs, 300_000) : timeoutMs,
         maxOutputBytes,
-        stdin: "ignore",
-        expectedOutputFormat: grokXSearch ? "json" : provider === "claude" ? "stream-json" : "text",
+        stdin: codexTurn ? "pipe" : "ignore",
+        expectedOutputFormat: codexTurn
+          ? "jsonl"
+          : grokXSearch ? "json" : provider === "claude" ? "stream-json" : "text",
         operationId: spec.operationId,
         startedAtMs: Date.now(),
         ...((provider === "codex" || provider === "claude") &&
@@ -1624,13 +1724,14 @@ function createSimpleDriver(
         ...(grokXSearch ? { grokXSearch } : {}),
         ...(grokXSearchRuntime?.warnings.length
           ? { grokXSearchWarnings: grokXSearchRuntime.warnings }
-          : {})
+          : {}),
+        ...(codexTurn ? { codexTurn } : {})
       };
       const invocation: PreparedInvocation = { kind: "process", command };
       prepared.set(invocation, command);
       return invocation;
     },
-    async execute(invocation: PreparedInvocation, _sink: DriverEventSink, signal: AbortSignal): Promise<DriverRawResult> {
+    async execute(invocation: PreparedInvocation, sink: DriverEventSink, signal: AbortSignal): Promise<DriverRawResult> {
       const command = prepared.get(invocation as object);
       if (!command || invocation.command !== command) {
         throw new Error("capability_drift: invocation is not owned by the compatibility driver");
@@ -1694,6 +1795,54 @@ function createSimpleDriver(
           })
         ));
       };
+      if (command.codexTurn) {
+        const executor = options.codexAppServerTurnExecutor;
+        if (!executor) {
+          throw new DriverRuntimeError(
+            "provider_failure",
+            "Codex app-server turn executor is unavailable",
+            Object.freeze({ stage: "provider_process" })
+          );
+        }
+        const turn = await executor.execute(command.codexTurn, {
+          executable: command.executable,
+          cwd: command.cwd,
+          requestTimeoutMs: command.timeoutMs,
+          maxOutputBytes: command.maxOutputBytes ?? maxOutputBytes,
+          signal
+        });
+        for (const event of turn.events) await sink.emit(event);
+        const publicResult: ProviderPublicResult = Object.freeze({
+          provider,
+          driverId,
+          operationId: command.operationId,
+          ...(turn.text === undefined ? {} : { text: turn.text }),
+          ...(turn.structured === undefined ? {} : { structured: turn.structured }),
+          actualModel: turn.actualModel,
+          ...(turn.nativeSessionId === undefined ? {} : { nativeSessionId: turn.nativeSessionId }),
+          warnings: Object.freeze([
+            {
+              code: "compatibility_execution",
+              message: "Result produced by the one-process Codex app-server compatibility path."
+            },
+            ...turn.warnings
+          ])
+        });
+        const raw: DriverRawResult = Object.freeze({
+          value: Object.freeze({
+            operationId: command.operationId,
+            ...(turn.text === undefined ? {} : { text: turn.text }),
+            ...(turn.structured === undefined ? {} : { structured: turn.structured }),
+            actualModel: turn.actualModel,
+            ...(turn.nativeSessionId === undefined ? {} : { nativeSessionId: turn.nativeSessionId })
+          }),
+          events: Object.freeze([...turn.events]),
+          actualModel: turn.actualModel,
+          ...(turn.nativeSessionId === undefined ? {} : { nativeSessionId: turn.nativeSessionId })
+        });
+        results.set(raw, publicResult);
+        return raw;
+      }
       type SimpleCompletedProcess = Awaited<ReturnType<typeof run>>;
       const runAttempt = async (
         attemptCommand: typeof command
@@ -2017,66 +2166,11 @@ function createSimpleDriver(
           "model_verification"
         );
       }
-      const codexControlExecutor = options.codexControlExecutor;
       if (provider === "codex" && command.requestedExactModel) {
-        if (!nativeSessionId) failClosed(
-          "model_binding_unverifiable: Codex exact exec did not report a native thread",
+        failClosed(
+          "model_binding_unverifiable: Codex CLI compatibility operation has no same-process actual-model proof",
           "model_verification"
         );
-        if (!codexControlExecutor) failClosed(
-          "model_binding_unverifiable: Codex native model verifier is unavailable",
-          "model_verification"
-        );
-        let controlValue: unknown;
-        try {
-          controlValue = await codexControlExecutor!.call(
-            "thread/resume",
-            { threadId: nativeSessionId },
-            {
-              executable: command.executable,
-              cwd: command.cwd,
-              timeoutMs: command.timeoutMs,
-              signal
-            }
-          );
-        } catch (error) {
-          if (completed.terminationConfirmed === true && driverFailureProcessCloseConfirmed(error)) {
-            const code = error && typeof error === "object" && "code" in error &&
-              typeof (error as { code?: unknown }).code === "string"
-              ? (error as { code: string }).code
-              : "model_binding_unverifiable";
-            failClosed(
-              `${code}: Codex native thread model could not be read safely`,
-              "model_verification"
-            );
-          }
-          throw new DriverRuntimeError(
-            "model_binding_unverifiable",
-            "Codex native thread model could not be read safely",
-            Object.freeze({ stage: "model_verification" })
-          );
-        }
-        try {
-          verifyCodexExecThreadIdentity(controlValue, {
-            cwd: command.cwd,
-            ephemeral: false
-          });
-          const normalized = normalizeCodexCompatibilityThreadResume(controlValue);
-          if (normalized.nativeSessionId !== nativeSessionId ||
-              normalized.actualModel !== command.requestedExactModel) {
-            failClosed(
-              "model_binding_unverifiable: Codex native thread did not verify the exact requested model",
-              "model_verification"
-            );
-          }
-          actualModel = command.requestedExactModel;
-        } catch (error) {
-          if (driverFailureProcessCloseConfirmed(error)) throw error;
-          failClosed(
-            "model_binding_unverifiable: Codex native thread binding could not be verified",
-            "model_verification"
-          );
-        }
       }
       const publicResult: ProviderPublicResult = Object.freeze({
         provider,
@@ -2129,9 +2223,10 @@ export function createCompatibilityRequestDrivers(
 ): readonly ProviderDriver[] {
   const compatibilityOptions: CompatibilityDriverOptions = {
     ...options,
-    codexControlExecutor: options.codexControlExecutor ?? createCodexAppServerControlExecutor({
+    codexAppServerTurnExecutor: options.codexAppServerTurnExecutor ?? createCodexAppServerTurnExecutor({
       evidence: codexAppEvidence(options.config),
-      clientFactory: createCodexJsonRpcClientFactory()
+      clientFactory: createCodexJsonRpcClientFactory(),
+      profile: COMPAT_CODEX_APP_SERVER_0146
     })
   };
   // Revisions MUST match CURRENT_DRIVER_REVISIONS in jobs/runtimeRevisions.ts so

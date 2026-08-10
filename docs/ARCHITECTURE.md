@@ -28,8 +28,25 @@ MCP client
 Default installs use compatibility mode; strict mode requires the accepted
 exact provider evidence. Compatibility must not widen protocol validators.
 Allowlisted Claude exact-model requests use the structurally normalized native
-stream result as their post-execution proof; Codex exact-model requests check
-the same native thread. Both fail closed if the actual model cannot be proved.
+stream result as their post-execution proof. The product-default Codex
+compatibility surface registers request, resume, fork, and image generation;
+it does not register continue or `addDirs`. Its request/resume path uses one
+app-server client for `thread/start|resume`, `turn/start`, the required
+terminal frame, and cleanup; its fork path uses that same lifecycle owner for
+the profile handshake, `thread/fork` response proof, and cleanup (without a
+synthetic turn). The thread response supplies the actual-model and native
+identity proof. There is no `codex exec --json` result followed by a second
+`thread/resume` proof process. Compatibility consumes only operation-required
+proof frames and emits at most one additive-frame warning without reading an
+ambient payload; strict mode treats inventory drift as failure. Both paths fail
+closed if model, identity, terminal, policy, output, or cleanup proof fails.
+
+Codex review remains its distinct native CLI product operation. The low-level
+strict lifecycle retains its internal fresh/resume/continue core. The precise
+read-only external-`addDirs` exception has no app-server equivalent: it may use
+one direct CLI process for provider-default work, while exact-model work fails
+closed rather than adding a proof sidecar. This design statement does not
+publish or widen the accepted strict fingerprint evidence.
 
 ## Core Components
 

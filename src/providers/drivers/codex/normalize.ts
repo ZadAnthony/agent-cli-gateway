@@ -52,6 +52,22 @@ export interface CodexNormalizedOutput {
   events: readonly DriverEvent[];
 }
 
+/** The proof-bearing notification subset for one app-server turn. */
+export type CodexAppServerTurnNotification =
+  | { readonly kind: "thread_started"; readonly nativeSessionId: string; readonly event: DriverEvent }
+  | { readonly kind: "turn_started"; readonly threadId: string; readonly turnId: string; readonly event: DriverEvent }
+  | { readonly kind: "turn_completed"; readonly threadId: string; readonly turnId: string; readonly status: string; readonly event: DriverEvent }
+  | { readonly kind: "message_delta"; readonly threadId: string; readonly turnId: string; readonly text: string; readonly event: DriverEvent }
+  | { readonly kind: "error"; readonly threadId: string; readonly turnId: string; readonly event: DriverEvent };
+
+/** Bound sandbox state reflected by a thread/start or thread/resume response. */
+export type CodexThreadSandboxBinding =
+  | { readonly type: "readOnly"; readonly networkAccess: boolean }
+  | {
+      readonly type: "workspaceWrite";
+      readonly networkAccess: boolean;
+    };
+
 type PlainRecord = Record<string, unknown>;
 
 export const CODEX_APP_SERVER_OUTPUT_PROTOCOL_FIELDS = Object.freeze({
@@ -187,7 +203,7 @@ function primitiveMatches(value: unknown, type: string): boolean {
   return type === "null" && value === null;
 }
 
-function assertSafeSchema(value: unknown, depth = 0): asserts value is PlainRecord {
+export function assertCodexStructuredSchema(value: unknown, depth = 0): asserts value is PlainRecord {
   if (depth > 64) return fail("structured_output_invalid", "structured schema is too deeply nested");
   let schema: PlainRecord;
   try { schema = record(value, "structured schema", "structured_output_invalid"); }
@@ -208,14 +224,14 @@ function assertSafeSchema(value: unknown, depth = 0): asserts value is PlainReco
       if (PRIVATE_KEY.test(key) || DANGEROUS_KEYS.has(key)) {
         return fail("structured_output_invalid", "structured schema contains a private field");
       }
-      assertSafeSchema(child, depth + 1);
+      assertCodexStructuredSchema(child, depth + 1);
     }
     const required = own(schema, "required");
     if (required !== undefined && (!Array.isArray(required) || required.some(key => typeof key !== "string" || !Object.hasOwn(properties, key)))) {
       return fail("structured_output_invalid", "structured schema required fields are invalid");
     }
   } else if (type === "array") {
-    assertSafeSchema(own(schema, "items"), depth + 1);
+    assertCodexStructuredSchema(own(schema, "items"), depth + 1);
   }
   try { assertJsonValue(schema); }
   catch { return fail("structured_output_invalid", "structured schema is not JSON-safe"); }
@@ -240,7 +256,7 @@ function projectStructured(value: unknown, schema: PlainRecord): unknown {
 }
 
 function validatedStructured(value: unknown, schema: unknown): unknown {
-  assertSafeSchema(schema);
+  assertCodexStructuredSchema(schema);
   let validate: (value: unknown) => boolean;
   try { validate = new AjvConstructor({ allErrors: true, strict: false }).compile(schema); }
   catch { return fail("structured_output_invalid", "structured schema could not be compiled"); }
@@ -348,6 +364,38 @@ export function normalizeCodexReviewOutput(input: string, options: CodexNormaliz
   return normalizeCodexExecOutput(input, { ...options, operationId: "codex.review" });
 }
 
+/**
+ * App-server exposes assistant text as deltas instead of exec JSONL items.
+ * Apply the same public redaction and structured-output contract only after
+ * the caller has proved that the turn reached its terminal notification.
+ */
+export function normalizeCodexAppServerTurnOutput(
+  text: string,
+  options: CodexNormalizeOptions
+): Pick<CodexNormalizedOutput, "text" | "structured"> {
+  if (!options || !EXEC_OPERATIONS.has(options.operationId)) {
+    return fail("capability_unavailable", "Codex app-server turn normalization is unavailable");
+  }
+  if (text.length === 0) return fail("provider_failure", "Codex app-server turn produced no text output");
+  const secrets = knownSecrets(options.knownSecrets ?? []);
+  const publicText = redactKnownSecrets(
+    safeText(text, "Codex app-server agent output", options.maxBytes ?? 16 * 1024 * 1024),
+    secrets
+  );
+  if (!publicText) return fail("provider_failure", "Codex app-server turn produced no text output");
+  if (options.operationId !== "codex.structured_request") return Object.freeze({ text: publicText });
+  if (options.structuredSchema === undefined) {
+    return fail("structured_output_invalid", "promised structured output is missing");
+  }
+  let structuredValue: unknown;
+  try { structuredValue = JSON.parse(publicText); }
+  catch { return fail("structured_output_invalid", "promised structured output is not valid JSON"); }
+  return Object.freeze({
+    text: publicText,
+    structured: redactKnownSecrets(validatedStructured(structuredValue, options.structuredSchema), secrets)
+  });
+}
+
 function model(value: unknown): Readonly<Record<string, unknown>> {
   const source = record(value, "Codex model");
   for (const field of ["defaultReasoningEffort", "description", "displayName", "id", "model"] as const) {
@@ -401,6 +449,10 @@ export function normalizeCodexAppServerResult(method: string, value: unknown): R
     }
     const thread = record(own(source, "thread"), "Codex thread");
     validateThread(thread);
+    const modelProvider = safeString(own(source, "modelProvider"), "thread model provider", 256);
+    if (safeString(own(thread, "modelProvider"), "thread model provider", 256) !== modelProvider) {
+      return fail("protocol_incompatible", `${method} result reports conflicting model providers`);
+    }
     return Object.freeze({
       nativeSessionId: safeString(own(thread, "id"), "thread identity", 512),
       actualModel: safeString(own(source, "model"), "thread model", 256)
@@ -417,72 +469,31 @@ export function normalizeCodexAppServerResult(method: string, value: unknown): R
   return Object.freeze({ interrupted: true });
 }
 
-export function normalizeCodexCompatibilityThreadResume(
-  value: unknown
-): Readonly<{ nativeSessionId: string; actualModel: string }> {
-  const source = record(value, "compatibility thread/resume result");
-  for (const field of ["cwd", "model", "thread"] as const) {
-    if (own(source, field) === undefined) {
-      return fail("protocol_incompatible", `compatibility thread/resume result is missing ${field}`);
-    }
-  }
-  const thread = record(own(source, "thread"), "compatibility Codex thread");
-  validateCompatibilityThread(thread);
-  return Object.freeze({
-    nativeSessionId: safeString(own(thread, "id"), "thread identity", 512),
-    actualModel: safeString(own(source, "model"), "thread model", 256)
-  });
-}
-
 export function verifyCodexThreadBinding(
   method: "thread/start" | "thread/resume" | "thread/fork",
   value: unknown,
-  expected: { readonly cwd: string; readonly ephemeral: boolean }
+  expected: {
+    readonly cwd: string;
+    readonly ephemeral: boolean;
+    readonly sandbox?: CodexThreadSandboxBinding;
+  }
 ): void {
   const source = record(value, `${method} result`);
   const thread = record(own(source, "thread"), "Codex thread");
   const sandbox = record(own(source, "sandbox"), `${method} sandbox`);
+  const expectedSandbox: CodexThreadSandboxBinding = expected.sandbox ?? {
+    type: "readOnly",
+    networkAccess: false
+  };
   validateThread(thread);
   if (safeString(own(source, "cwd"), `${method} cwd`, 16_384) !== expected.cwd ||
       safeString(own(thread, "cwd"), "thread cwd", 16_384) !== expected.cwd ||
       own(thread, "ephemeral") !== expected.ephemeral ||
       own(source, "approvalPolicy") !== "never" ||
-      own(sandbox, "type") !== "readOnly") {
+      safeString(own(sandbox, "type"), `${method} sandbox type`, 64) !== expectedSandbox.type ||
+      own(sandbox, "networkAccess") !== expectedSandbox.networkAccess) {
     return fail("capability_drift", `${method} result disagrees with the bound cwd, persistence, approval, or sandbox policy`);
   }
-}
-
-/**
- * Verify an exec-created thread resumed by a separate read-only app-server.
- * The response sandbox describes the control process, not the original exec,
- * so execution sandbox proof remains the explicit `codex exec --sandbox` argv.
- */
-export function verifyCodexExecThreadIdentity(
-  value: unknown,
-  expected: { readonly cwd: string; readonly ephemeral: boolean }
-): void {
-  const source = record(value, "thread/resume result");
-  const thread = record(own(source, "thread"), "Codex thread");
-  validateCompatibilityThread(thread);
-  if (safeString(own(source, "cwd"), "thread/resume cwd", 16_384) !== expected.cwd ||
-      safeString(own(thread, "cwd"), "thread cwd", 16_384) !== expected.cwd ||
-      own(thread, "ephemeral") !== expected.ephemeral) {
-    return fail("capability_drift", "thread/resume result disagrees with the exec thread cwd or persistence binding");
-  }
-}
-
-function validateCompatibilityThread(thread: PlainRecord): void {
-  for (const field of ["cliVersion", "cwd", "id", "modelProvider", "sessionId"] as const) {
-    safeString(own(thread, field), `thread ${field}`, 16_384);
-  }
-  safeText(own(thread, "preview"), "thread preview", 1024 * 1024, true);
-  for (const field of ["createdAt", "updatedAt"] as const) {
-    if (!Number.isSafeInteger(own(thread, field))) return fail("protocol_incompatible", `thread ${field} is invalid`);
-  }
-  if (typeof own(thread, "ephemeral") !== "boolean" || !Array.isArray(own(thread, "turns"))) {
-    return fail("protocol_incompatible", "thread generated fields are invalid");
-  }
-  record(own(thread, "status"), "thread status");
 }
 
 function validateThread(thread: PlainRecord): void {
@@ -544,4 +555,60 @@ export function normalizeCodexAppServerNotification(
   const errorValue = record(own(source, "error"), "Codex notification error");
   safeString(own(errorValue, "message"), "Codex notification error message", 16_384);
   return event("error", timestamp, { code: "provider_failure", message: "Codex app-server reported an error" });
+}
+
+/**
+ * Retain the identity-bearing fields used by the single-process turn seam.
+ * Unknown notification methods are deliberately left to that seam: strict
+ * mode rejects them while compatibility mode ignores their payload entirely.
+ */
+export function normalizeCodexAppServerTurnNotification(
+  method: string,
+  params: unknown,
+  at = new Date().toISOString(),
+  secretsInput: readonly string[] = []
+): CodexAppServerTurnNotification {
+  const projected = normalizeCodexAppServerNotification(method, params, at, secretsInput);
+  const source = record(params, "Codex app-server notification");
+  if (method === "thread/started") {
+    const thread = record(own(source, "thread"), "notification thread");
+    return Object.freeze({
+      kind: "thread_started",
+      nativeSessionId: safeString(own(thread, "id"), "thread identity", 512),
+      event: projected
+    });
+  }
+  if (method === "turn/started" || method === "turn/completed") {
+    const turn = record(own(source, "turn"), "notification turn");
+    const common = {
+      threadId: safeString(own(source, "threadId"), "notification thread identity", 512),
+      turnId: safeString(own(turn, "id"), "notification turn identity", 512),
+      event: projected
+    };
+    return method === "turn/started"
+      ? Object.freeze({ kind: "turn_started" as const, ...common })
+      : Object.freeze({
+          kind: "turn_completed" as const,
+          ...common,
+          status: safeString(own(turn, "status"), "notification turn status", 128)
+        });
+  }
+  if (method === "item/agentMessage/delta") {
+    return Object.freeze({
+      kind: "message_delta",
+      threadId: safeString(own(source, "threadId"), "notification thread identity", 512),
+      turnId: safeString(own(source, "turnId"), "notification turn identity", 512),
+      text: redactKnownSecrets(
+        safeString(own(source, "delta"), "notification delta", 1024 * 1024),
+        knownSecrets(secretsInput)
+      ),
+      event: projected
+    });
+  }
+  return Object.freeze({
+    kind: "error",
+    threadId: safeString(own(source, "threadId"), "notification thread identity", 512),
+    turnId: safeString(own(source, "turnId"), "notification turn identity", 512),
+    event: projected
+  });
 }

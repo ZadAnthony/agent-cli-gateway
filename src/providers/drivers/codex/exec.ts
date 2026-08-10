@@ -15,7 +15,7 @@ import {
   discoveryEvidenceFromMatch,
   matchDiscoveryEvidence
 } from "../registry.js";
-import { bindModel, verifyActualModel, type ModelBinding } from "../modelBinding.js";
+import { bindModel, type ModelBinding } from "../modelBinding.js";
 import {
   driverFailureProcessCloseConfirmed,
   throwDriverFailureWithConfirmedProcessClose,
@@ -37,9 +37,14 @@ import {
   CodexDriverError,
   normalizeCodexAppServerResult,
   normalizeCodexExecOutput,
-  normalizeCodexReviewOutput,
-  verifyCodexThreadBinding
+  normalizeCodexReviewOutput
 } from "./normalize.js";
+import type {
+  CodexAppServerTurnInput,
+  CodexAppServerTurnExecutor,
+  CodexAppServerTurnImageInput,
+  CodexAppServerTurnSandbox
+} from "./appServer.js";
 import { buildCodexReviewCommand, type CodexReviewInput } from "./review.js";
 
 const EXEC_OPERATIONS = new Set([
@@ -67,21 +72,22 @@ export interface CodexExecInput {
   webSearch?: boolean;
 }
 
-export type CodexControlInput =
-  | {
-      operationId: "codex.auth_status" | "codex.model_catalog";
-      method: "account/read" | "model/list";
-      params: Readonly<Record<string, unknown>>;
-    }
-  | {
-      operationId: "codex.fork_session";
-      method: "thread/fork";
-      params: Readonly<{ threadId: string }>;
-      modelPolicy: "exact" | "provider_default";
-      requestedModel?: string;
-    };
+export interface CodexControlInput {
+  operationId: "codex.auth_status" | "codex.model_catalog";
+  method: "account/read" | "model/list";
+  params: Readonly<Record<string, unknown>>;
+}
 
-export type CodexDriverInput = CodexExecInput | CodexReviewInput | CodexControlInput;
+/** A fork is a lifecycle input, never a product control request. */
+export interface CodexForkInput {
+  operationId: "codex.fork_session";
+  method: "thread/fork";
+  params: Readonly<{ threadId: string }>;
+  modelPolicy: "exact" | "provider_default";
+  requestedModel?: string;
+}
+
+export type CodexDriverInput = CodexExecInput | CodexReviewInput | CodexControlInput | CodexForkInput;
 
 export interface CodexProcessResult {
   exitCode: number | null;
@@ -99,7 +105,7 @@ export interface CodexProcessExecutor {
 
 export interface CodexControlExecutor {
   call(
-    method: "account/read" | "model/list" | "thread/resume" | "thread/fork",
+    method: "account/read" | "model/list",
     params: Readonly<Record<string, unknown>>,
     context: {
       readonly executable: string;
@@ -149,6 +155,8 @@ export interface CodexExecReviewDriverOptions {
   inputResolver: CodexInputResolver;
   executor: CodexProcessExecutor;
   controlExecutor: CodexControlExecutor;
+  /** One app-server lifecycle for request/resume/continue turns and forks. */
+  appServerTurnExecutor: CodexAppServerTurnExecutor;
   modelCatalogResolver: CodexModelCatalogResolver;
   sessionBindingResolver?: CodexSessionBindingResolver;
   accessBindingResolver?: CodexAccessBindingResolver;
@@ -165,6 +173,7 @@ interface PreparedState {
   readonly input: CodexDriverInput;
   readonly modelBinding: ModelBinding | null;
   readonly warnings: readonly ProviderWarning[];
+  readonly appServerInput?: CodexAppServerTurnInput;
 }
 
 function fail(code: ConstructorParameters<typeof CodexDriverError>[0], message: string): never {
@@ -235,32 +244,35 @@ function isReview(input: CodexDriverInput): input is CodexReviewInput {
 }
 
 function isControl(input: CodexDriverInput): input is CodexControlInput {
-  return Object.hasOwn(input, "method");
+  return input.operationId === "codex.auth_status" || input.operationId === "codex.model_catalog";
+}
+
+function isForkInput(input: CodexDriverInput): input is CodexForkInput {
+  return input.operationId === "codex.fork_session" && Object.hasOwn(input, "method");
 }
 
 function validateControlInput(input: CodexControlInput): void {
   const expected = input.operationId === "codex.auth_status"
     ? "account/read"
-    : input.operationId === "codex.model_catalog"
-      ? "model/list"
-      : "thread/fork";
+    : "model/list";
   if (input.method !== expected) return fail("capability_drift", "Codex control method does not match the routed operation");
   if (typeof input.params !== "object" || input.params === null || Array.isArray(input.params) ||
       Reflect.ownKeys(input.params).some(key => typeof key !== "string")) {
     return fail("protocol_incompatible", "Codex control params are invalid");
   }
-  if (input.operationId === "codex.fork_session") {
-    if (Object.keys(input.params).length !== 1 || !Object.hasOwn(input.params, "threadId")) {
-      return fail("protocol_incompatible", "Codex fork params contain caller-controlled policy fields");
-    }
-    token(input.params.threadId, "verified thread identity", 512);
-    if (input.requestedModel !== undefined) token(input.requestedModel, "requested model", 512);
-    if (input.modelPolicy === "exact" && input.requestedModel === undefined) {
-      return fail("model_binding_unverifiable", "Codex fork exact model is missing");
-    }
-    if (input.modelPolicy === "provider_default" && input.requestedModel !== undefined) {
-      return fail("model_binding_unverifiable", "Codex provider-default fork cannot name a model");
-    }
+}
+
+function validateForkInput(input: CodexForkInput): void {
+  if (input.method !== "thread/fork" || Object.keys(input.params).length !== 1 || !Object.hasOwn(input.params, "threadId")) {
+    return fail("protocol_incompatible", "Codex fork params contain caller-controlled policy fields");
+  }
+  token(input.params.threadId, "verified thread identity", 512);
+  if (input.requestedModel !== undefined) token(input.requestedModel, "requested model", 512);
+  if (input.modelPolicy === "exact" && input.requestedModel === undefined) {
+    return fail("model_binding_unverifiable", "Codex fork exact model is missing");
+  }
+  if (input.modelPolicy === "provider_default" && input.requestedModel !== undefined) {
+    return fail("model_binding_unverifiable", "Codex provider-default fork cannot name a model");
   }
 }
 
@@ -272,9 +284,8 @@ function validateExecInput(input: CodexExecInput): void {
   uniqueTokens(input.addDirs, "additional directory");
   uniqueTokens(input.images, "image path");
   if (input.structuredSchemaPath !== undefined) token(input.structuredSchemaPath, "output schema path", 16_384);
-  if (input.operationId === "codex.structured_request" &&
-      (input.structuredSchema === undefined || input.structuredSchemaPath === undefined)) {
-    return fail("structured_output_invalid", "structured request requires bound schema data and path");
+  if (input.operationId === "codex.structured_request" && input.structuredSchema === undefined) {
+    return fail("structured_output_invalid", "structured request requires bound schema data");
   }
   if (input.structuredSchema === undefined && input.structuredSchemaPath !== undefined) {
     return fail("structured_output_invalid", "output schema path has no promised schema");
@@ -314,6 +325,9 @@ function immutableCommand(command: PreparedCommand): PreparedCommand {
 
 export function buildCodexExecCommand(input: CodexExecInput, options: CodexExecCommandOptions): PreparedCommand {
   validateExecInput(input);
+  if (input.operationId === "codex.structured_request" && input.structuredSchemaPath === undefined) {
+    return fail("capability_unavailable", "Codex CLI compatibility fallback requires a bound output-schema file");
+  }
   if (input.session.action === "fork") {
     return fail("session_continuation_unavailable", "Codex fork requires the app-server thread/fork method");
   }
@@ -471,6 +485,38 @@ async function bindAccessAndSession(
   return immutableClone({ ...input, addDirs: expectedAddDirs, images: boundImages, session: expectedSession }, "policy-bound Codex input");
 }
 
+interface AppServerTurnBinding {
+  readonly sandbox: CodexAppServerTurnSandbox;
+  readonly images: readonly CodexAppServerTurnImageInput[];
+  readonly webSearch: boolean;
+}
+
+/**
+ * Native app-server 0.146 has no independently proven read-only equivalent of
+ * CLI `--add-dir`.  Preserve that compatibility slice on one direct CLI
+ * process; all other normal request inputs have a schema-backed app-server
+ * representation (including local images, structured schemas, write roots,
+ * and web-search config).
+ */
+function appServerTurnBinding(
+  input: CodexExecInput,
+  policy: NormalizedExecutionPolicy
+): AppServerTurnBinding | undefined {
+  if (input.sandboxMode === "read-only" && (input.addDirs?.length ?? 0) > 0) return undefined;
+  const sandbox: CodexAppServerTurnSandbox = input.sandboxMode === "workspace-write"
+    ? {
+        mode: "workspace_write",
+        networkAccess: false,
+        writableRoots: canonicalPaths(policy.writableRoots, "writable root")
+      }
+    : { mode: "read_only", networkAccess: false };
+  const images: CodexAppServerTurnImageInput[] = (input.images ?? []).map(path => ({
+    type: "localImage" as const,
+    path
+  }));
+  return deepFreeze({ sandbox, images, webSearch: input.webSearch === true });
+}
+
 function persistenceEvidenceFor(spec: OperationSpec, evidence: CodexExecReviewAcceptedEvidence): PersistenceEvidence | undefined {
   if (!evidence.ephemeralPersistence || spec.operationId !== "codex.request") return undefined;
   return {
@@ -483,6 +529,24 @@ function persistenceEvidenceFor(spec: OperationSpec, evidence: CodexExecReviewAc
     observedAt: evidence.observedAt,
     localSuppression: { kind: "argv", flag: "--ephemeral" }
   };
+}
+
+function shouldUseAppServerEphemeral(
+  input: CodexExecInput,
+  policy: NormalizedExecutionPolicy,
+  evidence: CodexExecReviewAcceptedEvidence
+): boolean {
+  if (policy.providerLocalPersistencePolicy === "native") return false;
+  if (!evidence.ephemeralPersistence) {
+    return fail("provider_persistence_unavailable", "Codex app-server has no accepted ephemeral persistence evidence");
+  }
+  if (input.session.action !== "fresh") {
+    return fail("provider_persistence_unavailable", "Codex app-server continuation cannot suppress an existing native thread");
+  }
+  if (input.session.requireCapture) {
+    return fail("session_continuation_unavailable", "Codex ephemeral app-server turn cannot satisfy required session capture");
+  }
+  return true;
 }
 
 function discoverExact(context: DiscoveryContext, evidence: CodexExecReviewAcceptedEvidence): DriverDiscoveryEvidence {
@@ -518,6 +582,7 @@ export function createCodexExecReviewDriver(options: CodexExecReviewDriverOption
   const inputResolver = options.inputResolver;
   const modelCatalogResolver = options.modelCatalogResolver;
   const controlExecutor = options.controlExecutor;
+  const appServerTurnExecutor = options.appServerTurnExecutor;
   const sessionBindingResolver = options.sessionBindingResolver;
   const accessBindingResolver = options.accessBindingResolver;
   const executor = options.executor;
@@ -548,60 +613,61 @@ export function createCodexExecReviewDriver(options: CodexExecReviewDriverOption
       let modelBinding: ModelBinding | null = null;
       let warnings: readonly ProviderWarning[] = Object.freeze([]);
       let boundInput = resolved;
-      if (isControl(resolved)) {
-        validateControlInput(resolved);
-        if (resolved.operationId === "codex.fork_session") {
-          if (!policy.continuationIntent || policy.memory !== "session_only") {
-            return fail("policy_denied", "Codex fork requires bound session-only continuation policy");
-          }
-          if (!sessionBindingResolver) return fail("session_continuation_unavailable", "Codex fork has no route-plan session binding");
-          const expected = immutableClone(await sessionBindingResolver(spec, context), "bound Codex fork session");
-          if (expected.action !== "fork" || expected.verifiedNativeThreadId !== resolved.params.threadId) {
-            return fail("session_continuation_unavailable", "Codex fork session disagrees with route-plan binding");
-          }
-          if (resolved.modelPolicy === "exact") {
-            const models = immutableClone(await modelCatalogResolver(spec, context), "Codex model catalog");
-            if (!Array.isArray(models) || !models.includes(resolved.requestedModel ?? "")) {
-              return fail("model_unavailable", "requested Codex model is not in the account-aware catalog");
-            }
-          }
-          modelBinding = bindModel(driver, {
-            modelPolicy: resolved.modelPolicy,
-            requestedModel: resolved.requestedModel
-          });
-          let persistence;
-          try {
-            persistence = resolvePersistencePolicy({
-              provider: "codex",
-              driverId: "codex.exec_review",
-              operationId: spec.operationId,
-              commandSurface: "codex.app_server",
-              driverRevision: CODEX_EXEC_REVIEW_DRIVER_REVISION,
-              fingerprint: evidence.binarySha256,
-              policy,
-              authenticatedAccount: null
-            });
-          } catch (error) {
-            if (error instanceof PersistencePolicyError) {
-              if (error.code === "capability_gated") return fail("capability_gated", "Codex persistence policy is gated");
-              if (error.code === "persistence_required") return fail("persistence_required", "Codex durable persistence is required");
-              return fail("provider_persistence_unavailable", "Codex fork persistence policy cannot be satisfied");
-            }
-            throw error;
-          }
-          warnings = persistence.warnings;
-          boundInput = immutableClone({
-            ...resolved,
-            params: {
-              threadId: resolved.params.threadId,
-              ...(resolved.modelPolicy === "exact" ? { model: resolved.requestedModel } : {}),
-              cwd: spec.executionCwd,
-              ephemeral: false,
-              approvalPolicy: "never",
-              sandbox: "readOnly"
-            }
-          }, "policy-bound Codex fork input");
+      let appServerInput: CodexAppServerTurnInput | undefined;
+      if (isForkInput(resolved)) {
+        validateForkInput(resolved);
+        if (!policy.continuationIntent || policy.memory !== "session_only") {
+          return fail("policy_denied", "Codex fork requires bound session-only continuation policy");
         }
+        if (!sessionBindingResolver) return fail("session_continuation_unavailable", "Codex fork has no route-plan session binding");
+        const expected = immutableClone(await sessionBindingResolver(spec, context), "bound Codex fork session");
+        if (expected.action !== "fork" || expected.verifiedNativeThreadId !== resolved.params.threadId) {
+          return fail("session_continuation_unavailable", "Codex fork session disagrees with route-plan binding");
+        }
+        if (resolved.modelPolicy === "exact") {
+          const models = immutableClone(await modelCatalogResolver(spec, context), "Codex model catalog");
+          if (!Array.isArray(models) || !models.includes(resolved.requestedModel ?? "")) {
+            return fail("model_unavailable", "requested Codex model is not in the account-aware catalog");
+          }
+        }
+        try {
+          warnings = resolvePersistencePolicy({
+            provider: "codex",
+            driverId: "codex.exec_review",
+            operationId: spec.operationId,
+            commandSurface: "codex.app_server",
+            driverRevision: CODEX_EXEC_REVIEW_DRIVER_REVISION,
+            fingerprint: evidence.binarySha256,
+            policy,
+            authenticatedAccount: null
+          }).warnings;
+        } catch (error) {
+          if (error instanceof PersistencePolicyError) {
+            if (error.code === "capability_gated") return fail("capability_gated", "Codex persistence policy is gated");
+            if (error.code === "persistence_required") return fail("persistence_required", "Codex durable persistence is required");
+            return fail("provider_persistence_unavailable", "Codex fork persistence policy cannot be satisfied");
+          }
+          throw error;
+        }
+        appServerInput = deepFreeze({
+          operationId: resolved.operationId,
+          modelPolicy: resolved.modelPolicy,
+          ...(resolved.requestedModel === undefined ? {} : { requestedModel: resolved.requestedModel }),
+          sandbox: { mode: "read_only", networkAccess: false },
+          session: { action: "fork", verifiedNativeThreadId: resolved.params.threadId },
+          ephemeral: false
+        });
+        command = immutableCommand({
+          executable,
+          argv: ["app-server"],
+          cwd: spec.executionCwd,
+          timeoutMs,
+          maxOutputBytes,
+          stdin: "pipe",
+          expectedOutputFormat: "jsonl"
+        });
+      } else if (isControl(resolved)) {
+        validateControlInput(resolved);
         command = immutableCommand({
           executable,
           argv: ["app-server"],
@@ -633,38 +699,71 @@ export function createCodexExecReviewDriver(options: CodexExecReviewDriverOption
           modelPolicy: boundInput.modelPolicy,
           requestedModel: boundInput.requestedModel
         });
-        let persistence;
-        try {
-          persistence = resolvePersistencePolicy({
-            provider: "codex",
-            driverId: "codex.exec_review",
+        const turnBinding = appServerTurnBinding(boundInput, policy);
+        if (turnBinding) {
+          appServerInput = deepFreeze({
             operationId: spec.operationId,
-            commandSurface: "codex.exec",
-            driverRevision: CODEX_EXEC_REVIEW_DRIVER_REVISION,
-            fingerprint: evidence.binarySha256,
-            policy,
-            authenticatedAccount: null,
-            evidence: persistenceEvidenceFor(spec, evidence)
+            prompt: boundInput.prompt,
+            modelPolicy: boundInput.modelPolicy,
+            ...(boundInput.requestedModel === undefined ? {} : { requestedModel: boundInput.requestedModel }),
+            ...(boundInput.structuredSchema === undefined ? {} : { structuredSchema: boundInput.structuredSchema }),
+            ...(turnBinding.images.length === 0 ? {} : { images: turnBinding.images }),
+            sandbox: turnBinding.sandbox,
+            ...(turnBinding.webSearch ? { webSearch: true } : {}),
+            session: boundInput.session.action === "fresh"
+              ? { action: "fresh" as const }
+              : {
+                  action: boundInput.session.action,
+                  verifiedNativeThreadId: boundInput.session.verifiedNativeThreadId
+                },
+            ephemeral: shouldUseAppServerEphemeral(boundInput, policy, evidence)
           });
-        } catch (error) {
-          if (error instanceof PersistencePolicyError) {
-            if (error.code === "capability_gated") return fail("capability_gated", "Codex persistence policy is gated");
-            if (error.code === "persistence_required") return fail("persistence_required", "Codex durable persistence is required");
-            return fail("provider_persistence_unavailable", "Codex persistence policy cannot be satisfied");
+          command = immutableCommand({
+            executable,
+            cwd: spec.executionCwd,
+            timeoutMs,
+            maxOutputBytes,
+            argv: ["app-server"],
+            stdin: "pipe",
+            expectedOutputFormat: "jsonl"
+          });
+        } else {
+          if (modelBinding.modelPolicy === "exact") {
+            return fail(
+              "model_binding_unverifiable",
+              "Codex CLI compatibility fallback has no same-process actual-model proof"
+            );
           }
-          throw error;
+          let persistence;
+          try {
+            persistence = resolvePersistencePolicy({
+              provider: "codex",
+              driverId: "codex.exec_review",
+              operationId: spec.operationId,
+              commandSurface: "codex.exec",
+              driverRevision: CODEX_EXEC_REVIEW_DRIVER_REVISION,
+              fingerprint: evidence.binarySha256,
+              policy,
+              authenticatedAccount: null,
+              evidence: persistenceEvidenceFor(spec, evidence)
+            });
+          } catch (error) {
+            if (error instanceof PersistencePolicyError) {
+              if (error.code === "capability_gated") return fail("capability_gated", "Codex persistence policy is gated");
+              if (error.code === "persistence_required") return fail("persistence_required", "Codex durable persistence is required");
+              return fail("provider_persistence_unavailable", "Codex persistence policy cannot be satisfied");
+            }
+            throw error;
+          }
+          warnings = persistence.warnings;
+          command = buildCodexExecCommand(boundInput, {
+            executable,
+            cwd: spec.executionCwd,
+            timeoutMs,
+            maxOutputBytes,
+            persistenceArgv: persistence.additionalArgv
+          });
         }
-        warnings = persistence.warnings;
-        if (modelBinding.modelPolicy === "exact" && persistence.additionalArgv.includes("--ephemeral")) {
-          return fail("model_binding_unverifiable", "Codex ephemeral exec cannot be resumed for exact-model proof");
-        }
-        command = buildCodexExecCommand(boundInput, {
-          executable,
-          cwd: spec.executionCwd,
-          timeoutMs,
-          maxOutputBytes,
-          persistenceArgv: persistence.additionalArgv
-        });
       }
       const invocation = deepFreeze({ kind: "process" as const, command });
       preparedStates.set(invocation, deepFreeze({
@@ -672,7 +771,8 @@ export function createCodexExecReviewDriver(options: CodexExecReviewDriverOption
         command,
         input: boundInput,
         modelBinding,
-        warnings: [...warnings]
+        warnings: [...warnings],
+        ...(appServerInput === undefined ? {} : { appServerInput })
       }));
       return invocation;
     },
@@ -691,25 +791,13 @@ export function createCodexExecReviewDriver(options: CodexExecReviewDriverOption
             signal
           });
           try {
-            if (state.input.operationId === "codex.fork_session") {
-              verifyCodexThreadBinding("thread/fork", controlValue, {
-                cwd: state.command.cwd,
-                ephemeral: false
-              });
-            }
             const structured = normalizeCodexAppServerResult(state.input.method, controlValue);
-            let verifiedBinding = state.modelBinding;
-            if (verifiedBinding) {
-              const actualModel = typeof structured.actualModel === "string" ? structured.actualModel : undefined;
-              verifiedBinding = verifyActualModel(driver, verifiedBinding, actualModel);
-            }
             const nativeSessionId = typeof structured.nativeSessionId === "string" ? structured.nativeSessionId : undefined;
             const publicResult: ProviderPublicResult = deepFreeze({
               provider: "codex",
               driverId: "codex.exec_review",
               operationId: state.specOperationId,
               structured,
-              ...(verifiedBinding === null ? {} : { actualModel: verifiedBinding.actualModel }),
               ...(nativeSessionId === undefined ? {} : { nativeSessionId }),
               warnings: [...state.warnings]
             });
@@ -728,6 +816,37 @@ export function createCodexExecReviewDriver(options: CodexExecReviewDriverOption
           if (driverFailureProcessCloseConfirmed(error) || error instanceof CodexDriverError) throw error;
           return fail("protocol_incompatible", "Codex control operation failed");
         }
+      }
+      if (state.appServerInput) {
+        const turn = await appServerTurnExecutor.execute(state.appServerInput, {
+            executable: state.command.executable,
+            cwd: state.command.cwd,
+            requestTimeoutMs: state.command.timeoutMs,
+            maxOutputBytes: state.command.maxOutputBytes ?? maxOutputBytes,
+            signal
+          });
+        for (const event of turn.events) await sink.emit(event);
+        const publicResult: ProviderPublicResult = deepFreeze({
+          provider: "codex",
+          driverId: "codex.exec_review",
+          operationId: state.specOperationId,
+          ...(turn.text === undefined ? {} : { text: turn.text }),
+          ...(turn.structured === undefined ? {} : { structured: turn.structured }),
+          actualModel: turn.actualModel,
+          ...(turn.nativeSessionId === undefined ? {} : { nativeSessionId: turn.nativeSessionId }),
+          warnings: [...state.warnings, ...turn.warnings]
+        });
+        const raw: DriverRawResult = deepFreeze({
+          value: publicResult,
+          events: [...turn.events],
+          actualModel: publicResult.actualModel,
+          ...(publicResult.nativeSessionId === undefined ? {} : { nativeSessionId: publicResult.nativeSessionId })
+        });
+        publicResults.set(raw, publicResult);
+        return raw;
+      }
+      if (isForkInput(state.input)) {
+        return fail("capability_drift", "Codex fork lifecycle input is missing from its prepared invocation");
       }
       let processResult: CodexProcessResult;
       try { processResult = await executor.run(state.command, signal); }
@@ -752,41 +871,12 @@ export function createCodexExecReviewDriver(options: CodexExecReviewDriverOption
               observedAt: now().toISOString(),
               maxBytes: maxOutputBytes,
               knownSecrets: secrets
-            });
+        });
         let verifiedBinding = state.modelBinding;
         if (verifiedBinding?.modelPolicy === "exact") {
-          if (!normalized.nativeSessionId) return fail("model_binding_unverifiable", "Codex exact exec did not report a thread identity");
-          let resumed: Readonly<Record<string, unknown>>;
-          try {
-            allProviderProcessesCloseConfirmed = false;
-            const resumeValue = await controlExecutor.call("thread/resume", { threadId: normalized.nativeSessionId }, {
-              executable: state.command.executable,
-              cwd: state.command.cwd,
-              timeoutMs: state.command.timeoutMs,
-              signal
-            });
-            allProviderProcessesCloseConfirmed = processResult.terminationConfirmed === true;
-            resumed = normalizeCodexAppServerResult("thread/resume", resumeValue);
-          } catch (error) {
-            const controlProcessCloseConfirmed = driverFailureProcessCloseConfirmed(error);
-            if (processResult.terminationConfirmed === true && controlProcessCloseConfirmed) {
-              allProviderProcessesCloseConfirmed = true;
-            }
-            if (error instanceof CodexDriverError) {
-              if (controlProcessCloseConfirmed && !allProviderProcessesCloseConfirmed) {
-                return fail(error.code, "Codex exact model verification ended before every process close was confirmed");
-              }
-              throw error;
-            }
-            return fail("model_binding_unverifiable", "Codex exact model could not be verified from the native thread");
-          }
-          if (resumed.nativeSessionId !== normalized.nativeSessionId) {
-            return fail("session_continuation_unavailable", "Codex model verification resumed a different thread identity");
-          }
-          verifiedBinding = verifyActualModel(
-            driver,
-            verifiedBinding,
-            typeof resumed.actualModel === "string" ? resumed.actualModel : undefined
+          return fail(
+            "model_binding_unverifiable",
+            "Codex CLI compatibility fallback cannot prove an exact model without a second protocol"
           );
         }
         if (!isReview(state.input)) {
