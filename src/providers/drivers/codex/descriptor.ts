@@ -36,7 +36,6 @@ export interface CodexAppServerProtocolProfile {
   readonly mode: "strict" | "compatibility";
   readonly version: {
     readonly cli: { readonly match: "exact" | "prefix"; readonly value: string };
-    readonly initializeUserAgentPrefix: "codex_app_server/0.142.5" | "codex_app_server/0.146.";
     readonly acceptedEvidenceRequired: boolean;
   };
   readonly rpc: {
@@ -85,7 +84,6 @@ export const STRICT_CODEX_APP_SERVER_01425: CodexAppServerProtocolProfile = deep
   mode: "strict",
   version: {
     cli: { match: "exact", value: CODEX_BASELINE_VERSION },
-    initializeUserAgentPrefix: "codex_app_server/0.142.5",
     acceptedEvidenceRequired: true
   },
   rpc: { methods: CODEX_APP_SERVER_METHODS, publicNotifications: CODEX_PUBLIC_NOTIFICATIONS },
@@ -113,7 +111,6 @@ export const COMPAT_CODEX_APP_SERVER_0146: CodexAppServerProtocolProfile = deepF
   mode: "compatibility",
   version: {
     cli: { match: "prefix", value: "codex-cli 0.146." },
-    initializeUserAgentPrefix: "codex_app_server/0.146.",
     acceptedEvidenceRequired: false
   },
   rpc: { methods: CODEX_APP_SERVER_METHODS, publicNotifications: CODEX_PUBLIC_NOTIFICATIONS },

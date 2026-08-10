@@ -331,10 +331,12 @@ function turnLifecycleClient(
   const emit = (frame: { method: string; params?: unknown }) => { void handler?.(frame); };
   return {
     async initialize() {
+      const profileVersion = profile.version.cli.value.slice("codex-cli ".length);
       return {
-        userAgent: script.userAgent ?? `${profile.version.initializeUserAgentPrefix}${
-          profile.version.cli.match === "prefix" ? "0" : ""
-        }`, codexHome: "/fixture/codex-home",
+        userAgent: script.userAgent ?? (profile.version.cli.match === "prefix"
+          ? `agent-cli-gateway/${profileVersion}0 (Mac OS fixture; arm64) dumb (agent-cli-gateway; 1.0)`
+          : `codex_app_server/${profileVersion}`),
+        codexHome: "/fixture/codex-home",
         platformFamily: "unix", platformOs: "macos"
       };
     },
@@ -1187,8 +1189,12 @@ describe("Codex app-server subset", () => {
     }
   });
 
-  it("rejects a compatibility user agent before thread/start", async () => {
-    const lifecycle = lifecycleTurnExecutor({ userAgent: "codex_app_server/0.142.5" }, COMPAT_CODEX_APP_SERVER_0146);
+  it.each([
+    "codex_app_server/0.142.5",
+    "other-client/0.146.0 (Mac OS fixture; arm64)",
+    "agent-cli-gateway/0.147.0 (Mac OS fixture; arm64) dumb (agent-cli-gateway; 1.0)"
+  ])("rejects compatibility user agent %s before thread/start", async userAgent => {
+    const lifecycle = lifecycleTurnExecutor({ userAgent }, COMPAT_CODEX_APP_SERVER_0146);
     await expect(lifecycle.executor.execute(appTurnInput(), appTurnContext()))
       .rejects.toMatchObject({ code: "capability_drift" });
     expect(lifecycle.calls).toEqual([]);

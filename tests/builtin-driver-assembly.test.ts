@@ -1413,11 +1413,13 @@ describe("built-in execution driver assembly", () => {
       context("codex", false, { ambientConfig: "isolated" })
     );
     expect(invocation.command.argv).toEqual(["app-server"]);
-    await expect(codex.execute(invocation, { emit() {} }, new AbortController().signal))
-      .rejects.toMatchObject({
-        code: "protocol_incompatible",
-        details: { stage: "output_parse", reason: "unsupported_item_type" }
-      });
+    const failure = await codex.execute(invocation, { emit() {} }, new AbortController().signal)
+      .then(() => undefined, error => error as unknown);
+    expect(failure).toMatchObject({
+      code: "protocol_incompatible",
+      details: { stage: "output_parse", reason: "unsupported_item_type" }
+    });
+    expect(driverFailureProcessCloseConfirmed(failure)).toBe(true);
   });
 
   it("requires native web_search only for real search operations and filters it symmetrically", () => {

@@ -58,6 +58,8 @@ export { CODEX_APP_SERVER_METHODS, CODEX_PUBLIC_NOTIFICATIONS } from "./descript
 
 export const CODEX_APP_SERVER_INITIALIZE_METHOD = JSON_RPC_INITIALIZE_METHOD;
 export const CODEX_APP_SERVER_INITIALIZED_NOTIFICATION = "initialized" as const;
+const CODEX_APP_SERVER_CLIENT_INFO = Object.freeze({ name: "agent-cli-gateway", version: "1.0" });
+const CODEX_CLI_VERSION_PREFIX = "codex-cli ";
 // Keep the outer lifecycle guard beyond the transport's complete default
 // shutdown sequence. The margin absorbs timer scheduling without weakening
 // the fail-closed termination confirmation boundary.
@@ -494,9 +496,12 @@ function validateInitialize(value: unknown, profile: CodexAppServerProtocolProfi
   stringField(source.platformFamily, "Codex platform family", 128);
   stringField(source.platformOs, "Codex platform OS", 128);
   const userAgent = stringField(source.userAgent, "Codex user agent", 512);
+  const profileVersion = profile.version.cli.value.slice(CODEX_CLI_VERSION_PREFIX.length);
+  const compatibilityMatch = /^([A-Za-z0-9._-]+)\/(\d+\.\d+\.\d+)(?:\s|$)/u.exec(userAgent);
   const accepted = profile.version.cli.match === "exact"
-    ? userAgent === profile.version.initializeUserAgentPrefix
-    : userAgent.startsWith(profile.version.initializeUserAgentPrefix);
+    ? userAgent === `codex_app_server/${profileVersion}`
+    : compatibilityMatch?.[1] === CODEX_APP_SERVER_CLIENT_INFO.name &&
+      `${CODEX_CLI_VERSION_PREFIX}${compatibilityMatch[2]}`.startsWith(profile.version.cli.value);
   if (!accepted) {
     return fail(
       "capability_drift",
@@ -511,7 +516,7 @@ async function handshake(
   runPhase: <T>(phase: string, operation: () => Promise<T>) => Promise<T> = async (_phase, operation) => operation()
 ): Promise<void> {
   const params = {
-    clientInfo: { name: "agent-cli-gateway", version: "1.0" },
+    clientInfo: CODEX_APP_SERVER_CLIENT_INFO,
     capabilities: { experimentalApi: true }
   };
   exactFields(params, topLevelProtocolFields(CODEX_APP_SERVER_INPUT_PROTOCOL_FIELDS.initialize), "Codex initialize params");
