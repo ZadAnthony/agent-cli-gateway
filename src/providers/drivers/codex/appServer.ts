@@ -301,6 +301,19 @@ function stringField(value: unknown, field: string, maximum = 4_096): string {
   return value;
 }
 
+function textField(value: unknown, field: string, maximum: number): string {
+  if (typeof value !== "string" || value.length === 0 || value.length > maximum ||
+      /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value)) {
+    return fail("protocol_incompatible", `${field} is invalid`);
+  }
+  return value;
+}
+
+/** Public prepare-time validator shared by every route that enters a Codex app-server turn. */
+export function validateCodexAppServerPrompt(value: unknown): string {
+  return textField(value, "Codex app-server prompt", 10 * 1024 * 1024);
+}
+
 function optionalNullableString(value: unknown, field: string, maximum = 4_096): void {
   if (value !== undefined && value !== null) stringField(value, field, maximum);
 }
@@ -367,7 +380,7 @@ function validateParams(method: string, params: unknown): Readonly<Record<string
       const itemFields = nestedProtocolFields(CODEX_APP_SERVER_INPUT_PROTOCOL_FIELDS["turn/start"], "input[].");
       if (type === "text") {
         exactFields(item, itemFields.filter(field => ["type", "text", "text_elements"].includes(field)), "turn text input");
-        stringField(item.text, "turn text", 10 * 1024 * 1024);
+        textField(item.text, "turn text", 10 * 1024 * 1024);
       } else if (type === "image") {
         exactFields(item, itemFields.filter(field => ["type", "url", "detail"].includes(field)), "turn image input");
         stringField(item.url, "turn image url", 16_384);
@@ -1114,7 +1127,7 @@ export function createCodexAppServerTurnExecutor(
         }
         assertCodexStructuredSchema(input.structuredSchema);
       }
-      const prompt = isFork ? undefined : stringField(input.prompt, "Codex app-server prompt", 10 * 1024 * 1024);
+      const prompt = isFork ? undefined : validateCodexAppServerPrompt(input.prompt);
       const effort = input.effort === undefined
         ? undefined
         : stringField(input.effort, "Codex app-server effort", 128);

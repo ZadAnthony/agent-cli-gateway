@@ -1344,6 +1344,37 @@ describe("built-in execution driver assembly", () => {
     expect(processExecutor).not.toHaveBeenCalled();
   });
 
+  it("validates compatibility Codex prompt text during prepare", async () => {
+    const execute = vi.fn(async input => ({
+      text: "done",
+      actualModel: "codex-fixture",
+      events: [],
+      warnings: []
+    }));
+    const drivers = createBuiltInExecutionDriversForTest({
+      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      currentDiscovery: () => undefined
+    }, {
+      codexAppServerTurnExecutor: { execute },
+      processExecutor: vi.fn(async () => { throw new Error("app-server seam owns Codex text turns"); })
+    });
+    const codex = drivers.find(driver => driver.descriptor.provider === "codex")!;
+    const multiline = "line one\nline two\r\nline three\tindented";
+    const invocation = await codex.prepare(
+      boundOperation(codex, "codex.request", { prompt: multiline }),
+      context("codex")
+    );
+    await expect(codex.execute(invocation, { emit() {} }, new AbortController().signal))
+      .resolves.toMatchObject({ actualModel: "codex-fixture" });
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({ prompt: multiline }), expect.any(Object));
+
+    await expect(codex.prepare(
+      boundOperation(codex, "codex.request", { prompt: "unsafe\u0000prompt" }),
+      context("codex")
+    )).rejects.toMatchObject({ code: "protocol_incompatible" });
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
   it("preserves the confirmed close when Codex event persistence fails after execution", async () => {
     const processExecutor = vi.fn(async () => { throw new Error("Codex app-server seam should own this request"); });
     const codexAppServerTurnExecutor: CodexAppServerTurnExecutor = {

@@ -1124,15 +1124,31 @@ describe("Codex app-server subset", () => {
   });
 
   it("keeps multiline redacted deltas through the complete app-server turn lifecycle", async () => {
+    const prompt = "first prompt line\nsecond prompt line\r\nthird prompt line\tindented";
     const lifecycle = lifecycleTurnExecutor(
       { text: "first\nsecond\r\nthird\tgateway-secret" },
       COMPAT_CODEX_APP_SERVER_0146,
       ["gateway-secret"]
     );
-    await expect(lifecycle.executor.execute(appTurnInput(), appTurnContext())).resolves.toMatchObject({
+    await expect(lifecycle.executor.execute(appTurnInput({ prompt }), appTurnContext())).resolves.toMatchObject({
       text: "first\nsecond\r\nthird\t[REDACTED]"
     });
+    expect(lifecycle.calls[1]?.params).toMatchObject({
+      input: expect.arrayContaining([{ type: "text", text: prompt }])
+    });
     expect(lifecycle.close).toHaveBeenCalledOnce();
+  });
+
+  it("rejects unsafe prompt controls before constructing an app-server client", async () => {
+    const clientFactory = vi.fn(() => { throw new Error("invalid prompt must not construct a client"); });
+    const executor = createCodexAppServerTurnExecutor({
+      evidence: appEvidence(),
+      clientFactory,
+      profile: COMPAT_CODEX_APP_SERVER_0146
+    });
+    await expect(executor.execute(appTurnInput({ prompt: "unsafe\u0000prompt" }), appTurnContext()))
+      .rejects.toMatchObject({ code: "protocol_incompatible" });
+    expect(clientFactory).not.toHaveBeenCalled();
   });
 
   it("validates and wires compatibility effort only to turn/start, preserving provider rejection", async () => {

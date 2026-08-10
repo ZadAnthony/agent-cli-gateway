@@ -39,11 +39,12 @@ import {
   normalizeCodexExecOutput,
   normalizeCodexReviewOutput
 } from "./normalize.js";
-import type {
-  CodexAppServerTurnInput,
-  CodexAppServerTurnExecutor,
-  CodexAppServerTurnImageInput,
-  CodexAppServerTurnSandbox
+import {
+  validateCodexAppServerPrompt,
+  type CodexAppServerTurnInput,
+  type CodexAppServerTurnExecutor,
+  type CodexAppServerTurnImageInput,
+  type CodexAppServerTurnSandbox
 } from "./appServer.js";
 import { buildCodexReviewCommand, type CodexReviewInput } from "./review.js";
 
@@ -703,7 +704,9 @@ export function createCodexExecReviewDriver(options: CodexExecReviewDriverOption
         if (turnBinding) {
           appServerInput = deepFreeze({
             operationId: spec.operationId,
-            prompt: boundInput.prompt,
+            // Validate before worker spawn authority; the executor repeats the
+            // same contract for direct callers before constructing a client.
+            prompt: validateCodexAppServerPrompt(boundInput.prompt),
             modelPolicy: boundInput.modelPolicy,
             ...(boundInput.requestedModel === undefined ? {} : { requestedModel: boundInput.requestedModel }),
             ...(boundInput.structuredSchema === undefined ? {} : { structuredSchema: boundInput.structuredSchema }),

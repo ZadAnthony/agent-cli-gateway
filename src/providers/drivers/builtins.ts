@@ -63,6 +63,7 @@ import {
   createCodexAppServerControlExecutor,
   createCodexAppServerTurnExecutor,
   createCodexJsonRpcClientFactory,
+  validateCodexAppServerPrompt,
   type CodexAppServerTurnInput,
   type CodexAppServerTurnSandbox,
   type CodexAppServerTurnExecutor
@@ -1529,7 +1530,7 @@ function compatibilityCodexTurn(
     : { action: "fresh" };
   return Object.freeze({
     operationId: spec.operationId,
-    prompt: promptOf(spec),
+    prompt: validateCodexAppServerPrompt(promptOf(spec)),
     modelPolicy: data.modelPolicy,
     ...(data.requestedModel === null ? {} : { requestedModel: data.requestedModel }),
     ...(data.effort === undefined || data.effort === null ? {} : { effort: data.effort }),
