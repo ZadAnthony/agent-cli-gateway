@@ -43,7 +43,9 @@ import {
 } from "../../src/providers/drivers/codex/exec.js";
 import { buildCodexReviewCommand } from "../../src/providers/drivers/codex/review.js";
 import {
+  CodexDriverError,
   normalizeCodexAppServerResult,
+  normalizeCodexAppServerTurnNotification,
   normalizeCodexExecOutput,
   normalizeCodexReviewOutput
 } from "../../src/providers/drivers/codex/normalize.js";
@@ -304,6 +306,9 @@ interface TurnLifecycleScript {
   readonly terminationConfirmed?: boolean;
   readonly emitThreadStarted?: boolean;
   readonly userAgent?: string;
+  readonly turnStartError?: unknown;
+  readonly postTerminalFrame?: { readonly method: string; readonly params?: unknown };
+  readonly drainClose?: boolean;
 }
 
 function turnLifecycleClient(
@@ -362,32 +367,39 @@ function turnLifecycleClient(
         };
       }
       if (method === "turn/start") {
+        if (script.turnStartError !== undefined) throw script.turnStartError;
         const frames = script.frames ?? [
           { method: "turn/started", params: { threadId, turn: { id: turnId, items: [], status: "inProgress" } } },
           { method: "item/agentMessage/delta", params: { itemId: "message-1", threadId, turnId, delta: script.text ?? "done" } },
           { method: "turn/completed", params: { threadId, turn: { id: turnId, items: [], status: "completed" } } }
         ];
         for (const frame of frames) emit(frame);
+        if (script.postTerminalFrame) setImmediate(() => emit(script.postTerminalFrame!));
         return { turn: { id: turnId, items: [], status: "inProgress" } };
       }
       throw new Error(`unexpected turn lifecycle method ${method}`);
     },
     onNotification(next) { handler = next; return () => { handler = undefined; }; },
-    close,
+    async close() {
+      await close();
+      if (script.drainClose) await new Promise<void>(resolve => setImmediate(resolve));
+    },
     terminationConfirmed() { return script.terminationConfirmed ?? true; }
   };
 }
 
 function lifecycleTurnExecutor(
   script: TurnLifecycleScript = {},
-  profile: CodexAppServerProtocolProfile = STRICT_CODEX_APP_SERVER_01425
+  profile: CodexAppServerProtocolProfile = STRICT_CODEX_APP_SERVER_01425,
+  knownSecrets: readonly string[] = []
 ): { executor: CodexAppServerTurnExecutor; calls: Array<{ method: string; params: unknown }>; close: ReturnType<typeof vi.fn> } {
   const calls: Array<{ method: string; params: unknown }> = [];
   const close = vi.fn(async () => {});
   const executor = createCodexAppServerTurnExecutor({
     evidence: appEvidence(),
     clientFactory: () => turnLifecycleClient(script, calls, close, profile),
-    profile
+    profile,
+    knownSecrets
   });
   return { executor, calls, close };
 }
@@ -624,6 +636,24 @@ describe("Codex exec/review", () => {
       ])
     });
     expect(JSON.stringify(output)).not.toContain("future_private_field");
+  });
+
+  it("normalizes redacted multiline app-server deltas while rejecting unsafe or oversized text", () => {
+    const notification = (delta: string) => normalizeCodexAppServerTurnNotification(
+      "item/agentMessage/delta",
+      { itemId: "message-1", threadId: "thread-1", turnId: "turn-1", delta },
+      "2026-07-13T01:00:00.000Z",
+      ["gateway-secret"]
+    );
+    expect(notification("first\nsecond\r\nthird\tgateway-secret")).toMatchObject({
+      kind: "message_delta",
+      text: "first\nsecond\r\nthird\t[REDACTED]",
+      event: { kind: "message_delta", payload: { text: "first\nsecond\r\nthird\t[REDACTED]" } }
+    });
+    expect(() => notification("unsafe\u000bcontrol"))
+      .toThrowError(expect.objectContaining({ code: "protocol_incompatible" }));
+    expect(() => notification("x".repeat(1024 * 1024 + 1)))
+      .toThrowError(expect.objectContaining({ code: "protocol_incompatible" }));
   });
 
   it("executes an owned invocation once through the app-server turn seam", async () => {
@@ -1085,6 +1115,53 @@ describe("Codex app-server subset", () => {
     const durable = lifecycleTurnExecutor({}, COMPAT_CODEX_APP_SERVER_0146);
     await expect(durable.executor.execute(appTurnInput({ ephemeral: false }), appTurnContext()))
       .resolves.toMatchObject({ nativeSessionId: "thread-1" });
+  });
+
+  it("keeps multiline redacted deltas through the complete app-server turn lifecycle", async () => {
+    const lifecycle = lifecycleTurnExecutor(
+      { text: "first\nsecond\r\nthird\tgateway-secret" },
+      COMPAT_CODEX_APP_SERVER_0146,
+      ["gateway-secret"]
+    );
+    await expect(lifecycle.executor.execute(appTurnInput(), appTurnContext())).resolves.toMatchObject({
+      text: "first\nsecond\r\nthird\t[REDACTED]"
+    });
+    expect(lifecycle.close).toHaveBeenCalledOnce();
+  });
+
+  it("validates and wires compatibility effort only to turn/start, preserving provider rejection", async () => {
+    const lifecycle = lifecycleTurnExecutor({}, COMPAT_CODEX_APP_SERVER_0146);
+    await expect(lifecycle.executor.execute(appTurnInput({ effort: "high" }), appTurnContext()))
+      .resolves.toMatchObject({ text: "done" });
+    expect(lifecycle.calls[0]?.params).not.toHaveProperty("effort");
+    expect(lifecycle.calls[1]?.params).toMatchObject({ effort: "high" });
+
+    const invalid = lifecycleTurnExecutor({}, COMPAT_CODEX_APP_SERVER_0146);
+    await expect(invalid.executor.execute(appTurnInput({ effort: "" }), appTurnContext()))
+      .rejects.toMatchObject({ code: "protocol_incompatible" });
+    expect(invalid.calls).toEqual([]);
+
+    const rejected = lifecycleTurnExecutor({
+      turnStartError: new CodexDriverError("provider_failure", "provider rejected requested effort")
+    }, COMPAT_CODEX_APP_SERVER_0146);
+    await expect(rejected.executor.execute(appTurnInput({ effort: "high" }), appTurnContext()))
+      .rejects.toMatchObject({ code: "provider_failure", message: expect.stringContaining("provider rejected requested effort") });
+    expect(rejected.calls[1]?.params).toMatchObject({ effort: "high" });
+  });
+
+  it("fails closed for a post-terminal delta delivered during transport cleanup drain", async () => {
+    const lifecycle = lifecycleTurnExecutor({
+      drainClose: true,
+      postTerminalFrame: {
+        method: "item/agentMessage/delta",
+        params: { itemId: "late-message", threadId: "thread-1", turnId: "turn-1", delta: "late" }
+      }
+    }, COMPAT_CODEX_APP_SERVER_0146);
+    const failure = await lifecycle.executor.execute(appTurnInput(), appTurnContext())
+      .then(() => undefined, error => error as unknown);
+    expect(failure).toMatchObject({ code: "protocol_incompatible" });
+    expect(driverFailureProcessCloseConfirmed(failure)).toBe(true);
+    expect(lifecycle.close).toHaveBeenCalledOnce();
   });
 
   it("gates strict optional features before constructing an app-server client", async () => {

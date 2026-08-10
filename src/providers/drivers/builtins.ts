@@ -1532,6 +1532,7 @@ function compatibilityCodexTurn(
     prompt: promptOf(spec),
     modelPolicy: data.modelPolicy,
     ...(data.requestedModel === null ? {} : { requestedModel: data.requestedModel }),
+    ...(data.effort === undefined || data.effort === null ? {} : { effort: data.effort }),
     ...(structuredSchema === undefined ? {} : { structuredSchema }),
     images: Object.freeze(images),
     sandbox: compatibilityCodexSandbox(spec, context),

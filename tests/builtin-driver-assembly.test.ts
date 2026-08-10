@@ -262,11 +262,18 @@ describe("built-in execution driver assembly", () => {
     const requestedModel = "gpt-5.6-sol";
     let reportedModel = requestedModel;
     const processExecutor = vi.fn(async () => { throw new Error("Codex app-server seam should own this request"); });
-    const codexAppServerTurnExecutor = fixtureCodexTurnExecutor({
+    const fixtureExecutor = fixtureCodexTurnExecutor({
       actualModel: () => reportedModel,
       nativeSessionId: () => "codex-thread-exact-1",
       text: "verified response"
     });
+    let capturedCodexTurn: Parameters<CodexAppServerTurnExecutor["execute"]>[0] | undefined;
+    const codexAppServerTurnExecutor: CodexAppServerTurnExecutor = {
+      async execute(turn, executionContext) {
+        capturedCodexTurn = turn;
+        return fixtureExecutor.execute(turn, executionContext);
+      }
+    };
     const drivers = createBuiltInExecutionDriversForTest({
       config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
       currentDiscovery: () => undefined
@@ -292,6 +299,11 @@ describe("built-in execution driver assembly", () => {
       actualModel: requestedModel,
       nativeSessionId: "codex-thread-exact-1",
       warnings: expect.arrayContaining([expect.objectContaining({ code: "compatibility_execution" })])
+    });
+    expect(capturedCodexTurn).toMatchObject({
+      modelPolicy: "exact",
+      requestedModel,
+      effort: "high"
     });
 
     reportedModel = "gpt-5.4";

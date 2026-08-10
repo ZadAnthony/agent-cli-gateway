@@ -546,7 +546,7 @@ export function normalizeCodexAppServerNotification(
   if (method === "item/agentMessage/delta") {
     for (const field of ["itemId", "threadId", "turnId"] as const) safeString(own(source, field), `notification ${field}`, 512);
     return event("message_delta", timestamp, {
-      text: redactKnownSecrets(safeString(own(source, "delta"), "message delta", 1024 * 1024), secrets)
+      text: redactKnownSecrets(safeText(own(source, "delta"), "message delta", 1024 * 1024), secrets)
     });
   }
   safeString(own(source, "threadId"), "error thread identity", 512);
@@ -599,7 +599,7 @@ export function normalizeCodexAppServerTurnNotification(
       threadId: safeString(own(source, "threadId"), "notification thread identity", 512),
       turnId: safeString(own(source, "turnId"), "notification turn identity", 512),
       text: redactKnownSecrets(
-        safeString(own(source, "delta"), "notification delta", 1024 * 1024),
+        safeText(own(source, "delta"), "notification delta", 1024 * 1024),
         knownSecrets(secretsInput)
       ),
       event: projected

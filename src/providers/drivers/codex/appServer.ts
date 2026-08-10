@@ -175,6 +175,8 @@ export interface CodexAppServerTurnInput {
   readonly prompt?: string;
   readonly modelPolicy: "exact" | "provider_default";
   readonly requestedModel?: string;
+  /** Compatibility route effort; passed unchanged to the proven turn/start field. */
+  readonly effort?: string;
   readonly structuredSchema?: unknown;
   readonly images?: readonly CodexAppServerTurnImageInput[];
   readonly sandbox: CodexAppServerTurnSandbox;
@@ -370,6 +372,7 @@ function validateParams(method: string, params: unknown): Readonly<Record<string
       } else return fail("protocol_incompatible", "turn input type is unsupported");
     }
     if (source.model !== undefined) stringField(source.model, "turn model", 256);
+    if (source.effort !== undefined) stringField(source.effort, "turn effort", 128);
   }
   if (method === "turn/interrupt") stringField(source.turnId, "turn identity", 512);
   try { assertJsonValue(source); }
@@ -611,6 +614,19 @@ async function cleanup(client: CodexAppServerClient, timeoutMs: number): Promise
     if (error instanceof CodexDriverError) throw error;
     return fail("provider_failure", "Codex app-server cleanup failed");
   }
+}
+
+/**
+ * The transport's close confirmation is the final observation boundary. Keep
+ * its notification subscription active until that boundary has been reached.
+ */
+async function cleanupThenUnsubscribe(
+  client: CodexAppServerClient,
+  timeoutMs: number,
+  unsubscribe: () => void
+): Promise<void> {
+  try { await cleanup(client, timeoutMs); }
+  finally { unsubscribe(); }
 }
 
 function preservePrimaryCleanupFailure(primary: CodexDriverError, cleanupError: unknown): CodexDriverError {
@@ -867,11 +883,14 @@ export function createCodexAppServerControlExecutor(
       primaryError = sanitizedProtocolFailure(error, "Codex control protocol request failed");
       throw primaryError;
     } finally {
-      unsubscribe();
-      try { await cleanup(client, cleanupTimeoutMs); }
+      try { await cleanupThenUnsubscribe(client, cleanupTimeoutMs, unsubscribe); }
       catch (error) {
         if (primaryError) throw preservePrimaryCleanupFailure(primaryError, error);
         throw error;
+      }
+      const cleanupNotificationFailure = notificationFailure;
+      if (cleanupNotificationFailure && !primaryError) {
+        throwDriverFailureWithConfirmedProcessClose(cleanupNotificationFailure);
       }
       if (primaryError) throwDriverFailureWithConfirmedProcessClose(primaryError);
     }
@@ -1086,6 +1105,9 @@ export function createCodexAppServerTurnExecutor(
         assertCodexStructuredSchema(input.structuredSchema);
       }
       const prompt = isFork ? undefined : stringField(input.prompt, "Codex app-server prompt", 10 * 1024 * 1024);
+      const effort = input.effort === undefined
+        ? undefined
+        : stringField(input.effort, "Codex app-server effort", 128);
       const sandbox = bindTurnSandbox(input.sandbox, profile);
       const images = bindTurnImages(input.images, profile);
       if (input.webSearch !== undefined && typeof input.webSearch !== "boolean") {
@@ -1367,6 +1389,7 @@ export function createCodexAppServerTurnExecutor(
           cwd: context.cwd,
           approvalPolicy: "never",
           sandboxPolicy: sandbox.turnSandboxPolicy,
+          ...(effort === undefined ? {} : { effort }),
           ...(input.structuredSchema === undefined
             ? {}
             : { [profile.wire.structuredOutput!.turnField]: input.structuredSchema })
@@ -1417,12 +1440,15 @@ export function createCodexAppServerTurnExecutor(
         primaryError = sanitizedProtocolFailure(error, "Codex app-server turn failed");
         throw primaryError;
       } finally {
-        unsubscribe();
         context.signal.removeEventListener("abort", abortLifecycle);
-        try { await cleanup(client, cleanupTimeoutMs); }
+        try { await cleanupThenUnsubscribe(client, cleanupTimeoutMs, unsubscribe); }
         catch (error) {
           if (primaryError) throw preservePrimaryCleanupFailure(primaryError, error);
           throw error;
+        }
+        const cleanupNotificationFailure = notificationFailure;
+        if (cleanupNotificationFailure && !primaryError) {
+          throwDriverFailureWithConfirmedProcessClose(cleanupNotificationFailure);
         }
         if (primaryError) throwDriverFailureWithConfirmedProcessClose(primaryError);
       }
@@ -1553,11 +1579,14 @@ export function createCodexAppServerDriver(options: CreateCodexAppServerDriverOp
         primaryError = sanitizedProtocolFailure(error, "Codex app-server protocol request failed");
         throw primaryError;
       } finally {
-        unsubscribe();
-        try { await cleanup(client, cleanupTimeoutMs); }
+        try { await cleanupThenUnsubscribe(client, cleanupTimeoutMs, unsubscribe); }
         catch (error) {
           if (primaryError) throw preservePrimaryCleanupFailure(primaryError, error);
           throw error;
+        }
+        const cleanupNotificationFailure = notificationFailure;
+        if (cleanupNotificationFailure && !primaryError) {
+          throwDriverFailureWithConfirmedProcessClose(cleanupNotificationFailure);
         }
         if (primaryError) throwDriverFailureWithConfirmedProcessClose(primaryError);
       }
