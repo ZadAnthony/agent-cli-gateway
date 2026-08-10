@@ -1812,37 +1812,44 @@ function createSimpleDriver(
           maxOutputBytes: command.maxOutputBytes ?? maxOutputBytes,
           signal
         });
-        for (const event of turn.events) await sink.emit(event);
-        const publicResult: ProviderPublicResult = Object.freeze({
-          provider,
-          driverId,
-          operationId: command.operationId,
-          ...(turn.text === undefined ? {} : { text: turn.text }),
-          ...(turn.structured === undefined ? {} : { structured: turn.structured }),
-          actualModel: turn.actualModel,
-          ...(turn.nativeSessionId === undefined ? {} : { nativeSessionId: turn.nativeSessionId }),
-          warnings: Object.freeze([
-            {
-              code: "compatibility_execution",
-              message: "Result produced by the one-process Codex app-server compatibility path."
-            },
-            ...turn.warnings
-          ])
-        });
-        const raw: DriverRawResult = Object.freeze({
-          value: Object.freeze({
+        // A resolved turn executor is the close certificate for its native
+        // process. Preserve that proof if downstream event persistence or
+        // result assembly fails after the process has already closed.
+        try {
+          for (const event of turn.events) await sink.emit(event);
+          const publicResult: ProviderPublicResult = Object.freeze({
+            provider,
+            driverId,
             operationId: command.operationId,
             ...(turn.text === undefined ? {} : { text: turn.text }),
             ...(turn.structured === undefined ? {} : { structured: turn.structured }),
             actualModel: turn.actualModel,
+            ...(turn.nativeSessionId === undefined ? {} : { nativeSessionId: turn.nativeSessionId }),
+            warnings: Object.freeze([
+              {
+                code: "compatibility_execution",
+                message: "Result produced by the one-process Codex app-server compatibility path."
+              },
+              ...turn.warnings
+            ])
+          });
+          const raw: DriverRawResult = Object.freeze({
+            value: Object.freeze({
+              operationId: command.operationId,
+              ...(turn.text === undefined ? {} : { text: turn.text }),
+              ...(turn.structured === undefined ? {} : { structured: turn.structured }),
+              actualModel: turn.actualModel,
+              ...(turn.nativeSessionId === undefined ? {} : { nativeSessionId: turn.nativeSessionId })
+            }),
+            events: Object.freeze([...turn.events]),
+            actualModel: turn.actualModel,
             ...(turn.nativeSessionId === undefined ? {} : { nativeSessionId: turn.nativeSessionId })
-          }),
-          events: Object.freeze([...turn.events]),
-          actualModel: turn.actualModel,
-          ...(turn.nativeSessionId === undefined ? {} : { nativeSessionId: turn.nativeSessionId })
-        });
-        results.set(raw, publicResult);
-        return raw;
+          });
+          results.set(raw, publicResult);
+          return raw;
+        } catch (error) {
+          throwDriverFailureWithConfirmedProcessClose(error);
+        }
       }
       type SimpleCompletedProcess = Awaited<ReturnType<typeof run>>;
       const runAttempt = async (

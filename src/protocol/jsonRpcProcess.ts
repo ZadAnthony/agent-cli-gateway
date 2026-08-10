@@ -12,6 +12,14 @@ const DEFAULT_MAX_STDERR_BYTES = 256 * 1024;
 const DEFAULT_MAX_PENDING_REQUESTS = 256;
 const DEFAULT_MAX_OUTBOUND_MESSAGES = 256;
 const DEFAULT_MAX_OUTBOUND_BYTES = 1024 * 1024;
+export const JSON_RPC_DEFAULT_TERMINATION_GRACE_MS = 100;
+export const JSON_RPC_DEFAULT_GROUP_CLOSE_TIMEOUT_MS = 1_000;
+/**
+ * Worst-case default shutdown sequence: graceful group wait, forced group
+ * close, then child close/stdio confirmation.
+ */
+export const JSON_RPC_DEFAULT_SHUTDOWN_BUDGET_MS =
+  JSON_RPC_DEFAULT_TERMINATION_GRACE_MS + (2 * JSON_RPC_DEFAULT_GROUP_CLOSE_TIMEOUT_MS);
 
 export const JSON_RPC_INITIALIZE_METHOD = "initialize" as const;
 export const JSON_RPC_CANCEL_REQUEST_METHOD = "$/cancelRequest" as const;
@@ -122,8 +130,16 @@ export class JsonRpcProcessClient {
     this.maxPendingRequests = bounded(options.maxPendingRequests, DEFAULT_MAX_PENDING_REQUESTS, "maxPendingRequests");
     this.maxOutboundMessages = bounded(options.maxOutboundMessages, DEFAULT_MAX_OUTBOUND_MESSAGES, "maxOutboundMessages");
     this.maxOutboundBytes = bounded(options.maxOutboundBytes, DEFAULT_MAX_OUTBOUND_BYTES, "maxOutboundBytes");
-    this.terminationGraceMs = bounded(options.terminationGraceMs, 100, "terminationGraceMs");
-    this.groupCloseTimeoutMs = bounded(options.groupCloseTimeoutMs, 1_000, "groupCloseTimeoutMs");
+    this.terminationGraceMs = bounded(
+      options.terminationGraceMs,
+      JSON_RPC_DEFAULT_TERMINATION_GRACE_MS,
+      "terminationGraceMs"
+    );
+    this.groupCloseTimeoutMs = bounded(
+      options.groupCloseTimeoutMs,
+      JSON_RPC_DEFAULT_GROUP_CLOSE_TIMEOUT_MS,
+      "groupCloseTimeoutMs"
+    );
     this.onProcessGroupSignal = options.onProcessGroupSignal;
     this.wireFormat = options.wireFormat ?? "jsonrpc2";
     this.framer = new BoundedLineFramer({

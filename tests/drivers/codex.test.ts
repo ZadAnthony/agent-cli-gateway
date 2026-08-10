@@ -309,6 +309,7 @@ interface TurnLifecycleScript {
   readonly turnStartError?: unknown;
   readonly postTerminalFrame?: { readonly method: string; readonly params?: unknown };
   readonly drainClose?: boolean;
+  readonly closeDelayMs?: number;
 }
 
 function turnLifecycleClient(
@@ -382,6 +383,9 @@ function turnLifecycleClient(
     onNotification(next) { handler = next; return () => { handler = undefined; }; },
     async close() {
       await close();
+      if (script.closeDelayMs !== undefined) {
+        await new Promise<void>(resolve => setTimeout(resolve, script.closeDelayMs));
+      }
       if (script.drainClose) await new Promise<void>(resolve => setImmediate(resolve));
     },
     terminationConfirmed() { return script.terminationConfirmed ?? true; }
@@ -1458,6 +1462,19 @@ describe("Codex app-server subset", () => {
     expect(unconfirmedFork.close).toHaveBeenCalledOnce();
   });
 
+  it("does not clip a valid transport close at the JSON-RPC shutdown budget", async () => {
+    vi.useFakeTimers();
+    try {
+      const lifecycle = lifecycleTurnExecutor({ closeDelayMs: 2_100 });
+      const pending = lifecycle.executor.execute(appTurnInput(), appTurnContext());
+      await vi.advanceTimersByTimeAsync(2_100);
+      await expect(pending).resolves.toMatchObject({ text: "done" });
+      expect(lifecycle.close).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("uses one deadline across initialize, thread, turn, and terminal phases", async () => {
     let monotonic = 0;
     const calls: string[] = [];
@@ -1804,6 +1821,43 @@ describe("Codex app-server subset", () => {
     expect(request).toHaveBeenCalledWith("model/list", {}, expect.any(Object));
     expect(events).toHaveLength(4);
     expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("gives the registered app-server driver the complete default shutdown budget", async () => {
+    const modelList = JSON.parse(await readFile(fixturePath("model-list.json"), "utf8")) as unknown;
+    vi.useFakeTimers();
+    try {
+      const close = vi.fn(async () => {
+        await new Promise<void>(resolve => setTimeout(resolve, 2_100));
+      });
+      const client: HandshakeClient = {
+        async initialize() {
+          return {
+            userAgent: "codex_app_server/0.142.5", codexHome: "/fixture/codex-home",
+            platformFamily: "unix", platformOs: "macos"
+          };
+        },
+        notify() {},
+        async request() { return modelList; },
+        onNotification() { return () => {}; },
+        close,
+        terminationConfirmed() { return true; }
+      };
+      const driver = createCodexAppServerDriver({
+        evidence: appEvidence(),
+        inputResolver: async () => ({ method: "model/list", params: {} }),
+        clientFactory: () => client
+      });
+      const prepared = await driver.prepare(operation("codex.app_server_driver", "codex.app_server"), {
+        policy: normalizeExecutionPolicy({}, { provider: "codex" })
+      });
+      const pending = driver.execute(prepared, { emit() {} }, new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(2_100);
+      await expect(pending).resolves.toBeDefined();
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("backs Stable account/model discovery with the same fingerprinted client lifecycle", async () => {

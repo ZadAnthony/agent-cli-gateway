@@ -9,6 +9,7 @@ import { evaluateDriverPolicy } from "../../../policy/evaluate.js";
 import type { NormalizedExecutionPolicy } from "../../../policy/types.js";
 import {
   JSON_RPC_INITIALIZE_METHOD,
+  JSON_RPC_DEFAULT_SHUTDOWN_BUDGET_MS,
   JsonRpcProcessClient,
   type JsonRpcNotification
 } from "../../../protocol/jsonRpcProcess.js";
@@ -57,6 +58,10 @@ export { CODEX_APP_SERVER_METHODS, CODEX_PUBLIC_NOTIFICATIONS } from "./descript
 
 export const CODEX_APP_SERVER_INITIALIZE_METHOD = JSON_RPC_INITIALIZE_METHOD;
 export const CODEX_APP_SERVER_INITIALIZED_NOTIFICATION = "initialized" as const;
+// Keep the outer lifecycle guard beyond the transport's complete default
+// shutdown sequence. The margin absorbs timer scheduling without weakening
+// the fail-closed termination confirmation boundary.
+const DEFAULT_CODEX_APP_SERVER_CLEANUP_TIMEOUT_MS = JSON_RPC_DEFAULT_SHUTDOWN_BUDGET_MS + 400;
 export const CODEX_APP_SERVER_INPUT_PROTOCOL_FIELDS = Object.freeze({
   initialize: Object.freeze([
     "clientInfo", "clientInfo.name", "clientInfo.version", "capabilities", "capabilities.experimentalApi"
@@ -710,7 +715,7 @@ export function createCodexNativeControlProbe(
   const executable = options.executable ?? "codex";
   const cwd = options.cwd ?? process.cwd();
   const timeoutMs = options.timeoutMs ?? 30_000;
-  const cleanupTimeoutMs = options.cleanupTimeoutMs ?? 2_000;
+  const cleanupTimeoutMs = options.cleanupTimeoutMs ?? DEFAULT_CODEX_APP_SERVER_CLEANUP_TIMEOUT_MS;
   const clientFactory = options.clientFactory ?? createCodexJsonRpcClientFactory();
   const enabled = options.enabled ?? true;
   const now = options.now ?? (() => new Date());
@@ -821,7 +826,7 @@ export function createCodexAppServerControlExecutor(
     createCodexAppServerDescriptor(options.evidence);
   }
   const clientFactory = options.clientFactory;
-  const cleanupTimeoutMs = options.cleanupTimeoutMs ?? 2_000;
+  const cleanupTimeoutMs = options.cleanupTimeoutMs ?? DEFAULT_CODEX_APP_SERVER_CLEANUP_TIMEOUT_MS;
   const execute = async (
     method: "account/read" | "model/list",
     params: Readonly<Record<string, unknown>>,
@@ -1056,7 +1061,7 @@ export function createCodexAppServerTurnExecutor(
   const profile = options.profile;
   if (profile.version.acceptedEvidenceRequired) createCodexAppServerDescriptor(options.evidence);
   const clientFactory = options.clientFactory;
-  const cleanupTimeoutMs = options.cleanupTimeoutMs ?? 2_000;
+  const cleanupTimeoutMs = options.cleanupTimeoutMs ?? DEFAULT_CODEX_APP_SERVER_CLEANUP_TIMEOUT_MS;
   const now = options.now ?? (() => new Date());
   const monotonicNow = options.monotonicNow ?? (() => performance.now());
   const secrets = Object.freeze([...(options.knownSecrets ?? [])]);
@@ -1463,7 +1468,7 @@ export function createCodexAppServerDriver(options: CreateCodexAppServerDriverOp
   const clientFactory = options.clientFactory;
   const executable = options.executable ?? "codex";
   const requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
-  const cleanupTimeoutMs = options.cleanupTimeoutMs ?? 2_000;
+  const cleanupTimeoutMs = options.cleanupTimeoutMs ?? DEFAULT_CODEX_APP_SERVER_CLEANUP_TIMEOUT_MS;
   const now = options.now ?? (() => new Date());
   const secrets = Object.freeze([...(options.knownSecrets ?? [])]);
   const preparedStates = new WeakMap<object, PreparedState>();

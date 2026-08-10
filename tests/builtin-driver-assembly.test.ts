@@ -1344,6 +1344,40 @@ describe("built-in execution driver assembly", () => {
     expect(processExecutor).not.toHaveBeenCalled();
   });
 
+  it("preserves the confirmed close when Codex event persistence fails after execution", async () => {
+    const processExecutor = vi.fn(async () => { throw new Error("Codex app-server seam should own this request"); });
+    const codexAppServerTurnExecutor: CodexAppServerTurnExecutor = {
+      async execute() {
+        return {
+          text: "done",
+          actualModel: "codex-fixture",
+          events: [{
+            kind: "message_delta",
+            observedAt: "2026-08-10T00:00:00.000Z",
+            payload: { text: "done" }
+          }],
+          warnings: []
+        };
+      }
+    };
+    const drivers = createBuiltInExecutionDriversForTest({
+      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      currentDiscovery: () => undefined
+    }, { processExecutor, codexAppServerTurnExecutor });
+    const codex = drivers.find(driver => driver.descriptor.provider === "codex")!;
+    const invocation = await codex.prepare(
+      boundOperation(codex, "codex.request", { prompt: "fixture" }),
+      context("codex")
+    );
+    const persistenceFailure = new Error("event persistence failed");
+    const failure = await codex.execute(invocation, {
+      emit() { throw persistenceFailure; }
+    }, new AbortController().signal).then(() => undefined, error => error as unknown);
+    expect(failure).toBe(persistenceFailure);
+    expect(driverFailureProcessCloseConfirmed(failure)).toBe(true);
+    expect(processExecutor).not.toHaveBeenCalled();
+  });
+
   it("preserves typed compatibility Codex lifecycle diagnostics through the confirmed-close wrapper", async () => {
     const processExecutor = vi.fn(async () => ({
       exitCode: 0,
