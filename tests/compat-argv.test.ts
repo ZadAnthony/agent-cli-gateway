@@ -71,7 +71,7 @@ describe("compatibility argvFor", () => {
     expect(argv).toEqual(expect.arrayContaining(["--reasoning-effort", "high"]));
   });
 
-  it("isolates read-only one-shot Grok compatibility runs from ambient memory and subagents", () => {
+  it("keeps native search but isolates read-only Grok runs from ambient mutation tools", () => {
     const argv = argvFor("grok", "hi", null, {
       memory: "disabled",
       sideEffect: "read_only"
@@ -80,10 +80,12 @@ describe("compatibility argvFor", () => {
       "--no-memory",
       "--no-subagents",
       "--disallowed-tools",
-      "Agent,search_tool,use_tool,run_terminal_cmd,search_replace",
+      "Agent,run_terminal_cmd,search_replace",
       "--deny",
       "MCPTool(*)"
     ]));
+    expect(argv.join(",")).not.toContain("search_tool");
+    expect(argv.join(",")).not.toContain("use_tool");
     expect(argv).not.toContain("--permission-mode");
   });
 
