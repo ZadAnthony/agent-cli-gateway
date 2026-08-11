@@ -4,7 +4,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 
 import { defaultGatewayConfig, type NormalizedGatewayConfig } from "./config/schema.js";
 import { CapabilityRegistry, unknownDiscoverySnapshot } from "./capabilities/registry.js";
-import { FileDiscoveryCache, type DiscoveryCache } from "./discovery/cache.js";
+import { MemoryDiscoveryCache } from "./discovery/cache.js";
 import { fingerprint } from "./discovery/fingerprint.js";
 import { DiscoveryManager } from "./discovery/manager.js";
 import type { DiscoverySnapshot, NativeControlProbe } from "./discovery/types.js";
@@ -18,14 +18,18 @@ import { SessionService } from "./sessions/service.js";
 import { EventRepository } from "./events/repository.js";
 import {
   ExecutionService,
-  executionContextManifestId,
-  isExecutableOperation,
   type ExecutionCreateRequest,
-  type ExecutionDriverBinding,
   type ExecutionSessionBinding
 } from "./execution/service.js";
+import { runDurableInvocationWorker } from "./execution/durableInvocation.js";
+import {
+  type VerifiedExecutionDriver
+} from "./execution/verifiedDriverCatalog.js";
+import {
+  DiscoveryGenerationOwner,
+  type DiscoveryDriverGeneration
+} from "./execution/freshnessGeneration.js";
 import { JobDispatcher } from "./jobs/dispatcher.js";
-import { JobWorker } from "./jobs/worker.js";
 import { computeJobPolicyRevision } from "./jobs/bootstrap.js";
 import { JobRepository } from "./jobs/repository.js";
 import {
@@ -35,21 +39,13 @@ import {
   PROVIDER_ADAPTER_REVISION
 } from "./jobs/runtimeRevisions.js";
 import type { OperationSpec, WorkerSpawner } from "./jobs/types.js";
-import { DriverRegistry } from "./providers/drivers/registry.js";
 import {
   createBuiltInExecutionDrivers,
   createBuiltInExecutionDriversForTest,
   type BuiltInExecutionDriverTestRuntime
 } from "./providers/drivers/builtins.js";
 import { createCodexNativeControlProbe } from "./providers/drivers/codex/appServer.js";
-import {
-  driverFailureProcessCloseConfirmed,
-  type DriverOperationDescriptor,
-  type ProviderDriver
-} from "./providers/drivers/types.js";
-import { NormalizedExecutionPolicySchema } from "./policy/normalize.js";
-import { knownSecrets } from "./security/redact.js";
-import { sanitizeStructuredOutput } from "./tools/requestTools.js";
+import type { ProviderDriver } from "./providers/drivers/types.js";
 import type { Router } from "./routing/router.js";
 import { StateStore } from "./state/store.js";
 import { registerTools } from "./tools/registerTools.js";
@@ -77,8 +73,6 @@ export interface GatewayServerOptions {
   runner?: CommandRunner;
   discoveryRunner?: CommandRunner;
   discovery?: DiscoveryManager;
-  discoveryCache?: DiscoveryCache;
-  discoveryCachePath?: string;
   nativeControlProbe?: NativeControlProbe;
   clock?: () => Date;
   routerRevision?: string;
@@ -104,10 +98,6 @@ export interface GatewayServer {
   startup(): Promise<DiscoverySnapshot>;
   close(): Promise<void>;
 }
-
-const durableMatrixDrivers = new Set<MatrixDriverId>([
-  "claude.headless", "codex.exec_review", "grok.headless", "agy.headless"
-]);
 
 function executionOperationIds(input: ExecutionCreateRequest): string[] {
   if (input.route.mode === "manual") return [input.route.operationId];
@@ -238,9 +228,7 @@ function createGatewayServerInternal(
   );
   const discovery = options.discovery ?? new DiscoveryManager({
     runner: options.discoveryRunner ?? options.runner,
-    cache: options.discoveryCache ?? (
-      options.discoveryCachePath ? new FileDiscoveryCache(options.discoveryCachePath) : undefined
-    ),
+    cache: new MemoryDiscoveryCache(),
     nativeControlProbe,
     executables: Object.fromEntries(
       Object.entries(config.providers).map(([provider, providerConfig]) => [provider, providerConfig.binary])
@@ -257,11 +245,87 @@ function createGatewayServerInternal(
     adapterRevision: PROVIDER_ADAPTER_REVISION,
     now: options.clock
   });
-  const builtInExecutionDrivers = options.executionDrivers || options.resolveExecutionDrivers
+  let builtInExecutionDrivers: readonly ProviderDriver[] | undefined;
+  const freshness = new DiscoveryGenerationOwner({
+    discovery,
+    config,
+    resolveDrivers: () => options.resolveExecutionDrivers?.() ?? options.executionDrivers ?? builtInExecutionDrivers ?? []
+  });
+  type RefreshFailureReason =
+    | "refresh_deadline_exceeded"
+    | "catalog_publication_failed"
+    | "discovery_probe_failed";
+  let lastRefreshFailure: { code: "catalog_unavailable"; reason: RefreshFailureReason } | undefined;
+
+  function classifyRefreshFailure(error: unknown): RefreshFailureReason {
+    const message = error instanceof Error ? error.message.toLowerCase() : "";
+    if (message.includes("deadline") || message.includes("timeout") || message.includes("timed out")) {
+      return "refresh_deadline_exceeded";
+    }
+    if (
+      message.includes("publish") ||
+      message.includes("publication") ||
+      message.includes("cache write") ||
+      message.includes("cache replace") ||
+      message.includes("cache did not retain")
+    ) {
+      return "catalog_publication_failed";
+    }
+    return "discovery_probe_failed";
+  }
+
+  function availabilityError(failure: { code: "catalog_unavailable"; reason: RefreshFailureReason }): Error {
+    const publicationFailure = failure.reason === "catalog_publication_failed";
+    const error = new Error(
+      publicationFailure
+        ? "catalog_unavailable: verified execution catalog refresh could not be published"
+        : "capability_unavailable: verified execution generation refresh is unavailable"
+    );
+    Object.assign(error, { details: { reason: failure.reason } });
+    return error;
+  }
+
+  async function startupGeneration(): Promise<DiscoveryDriverGeneration> {
+    try {
+      const generation = await freshness.startup();
+      lastRefreshFailure = undefined;
+      return generation;
+    } catch (error) {
+      const failure = { code: "catalog_unavailable" as const, reason: classifyRefreshFailure(error) };
+      lastRefreshFailure = failure;
+      throw availabilityError(failure);
+    }
+  }
+
+  async function refreshGeneration(): Promise<DiscoveryDriverGeneration> {
+    try {
+      const generation = await freshness.refresh();
+      lastRefreshFailure = undefined;
+      return generation;
+    } catch (error) {
+      const failure = { code: "catalog_unavailable" as const, reason: classifyRefreshFailure(error) };
+      lastRefreshFailure = failure;
+      throw availabilityError(failure);
+    }
+  }
+
+  async function acquireGeneration(providers: readonly ProviderId[]): Promise<DiscoveryDriverGeneration> {
+    const before = freshness.currentGeneration();
+    try {
+      const generation = await freshness.acquire(providers);
+      if (!before || before.snapshot.revision !== generation.snapshot.revision) lastRefreshFailure = undefined;
+      return generation;
+    } catch (error) {
+      const failure = { code: "catalog_unavailable" as const, reason: classifyRefreshFailure(error) };
+      lastRefreshFailure = failure;
+      throw availabilityError(failure);
+    }
+  }
+  builtInExecutionDrivers = options.executionDrivers || options.resolveExecutionDrivers
     ? undefined
     : builtInTestRuntime
-      ? createBuiltInExecutionDriversForTest({ config, currentDiscovery: () => discovery.current() }, builtInTestRuntime)
-      : createBuiltInExecutionDrivers({ config, currentDiscovery: () => discovery.current() });
+      ? createBuiltInExecutionDriversForTest({ config, currentDiscovery: () => freshness.current() }, builtInTestRuntime)
+      : createBuiltInExecutionDrivers({ config, currentDiscovery: () => freshness.current() });
   const { router, routePlanStore } = createGatewayRouterAuthority({
     routerRevision,
     providerOrder: config.routing.providerOrder,
@@ -281,100 +345,32 @@ function createGatewayServerInternal(
     }
   );
 
-  interface VerifiedExecutionDriver {
-    driver: ProviderDriver;
-    operation: DriverOperationDescriptor;
-    binding: ExecutionDriverBinding;
-  }
-  let verifiedExecutionDrivers: readonly VerifiedExecutionDriver[] = [];
-  let verifiedDriverRegistry: DriverRegistry | undefined;
-  let verifiedDiscoveryRevision: string | undefined;
+  const discoveryFacade = {
+    startup: async () => (await startupGeneration()).snapshot,
+    current: () => freshness.current(),
+    invalidate: (provider: ProviderId) => freshness.invalidate(provider),
+    refresh: async () => (await refreshGeneration()).snapshot
+  } as unknown as DiscoveryManager;
 
-  async function verifyExecutionDrivers(snapshot: DiscoverySnapshot): Promise<void> {
-    const configured = options.resolveExecutionDrivers?.() ?? options.executionDrivers ?? builtInExecutionDrivers ?? [];
-    let registry: DriverRegistry;
-    try { registry = new DriverRegistry(configured); } catch {
-      verifiedExecutionDrivers = [];
-      verifiedDriverRegistry = undefined;
-      verifiedDiscoveryRevision = snapshot.revision;
-      return;
-    }
-    const verified: VerifiedExecutionDriver[] = [];
-    for (const driver of registry.list()) {
-      const providerDiscovery = snapshot.providers[driver.descriptor.provider];
-      const authenticationAccepted = providerDiscovery.authentication === "ready" ||
-        providerDiscovery.authentication === "not_required" ||
-        (driver.descriptor.provider === "agy" && providerDiscovery.authentication === "unknown") ||
-        // Compatibility: an inconclusive auth probe must not permanently hide an
-        // installed binary. Strict mode still requires ready/not_required (agy unknown).
-        (config.executionMode === "compatibility" &&
-          providerDiscovery.authentication === "unknown" &&
-          providerDiscovery.binary === "present");
-      if (!providerDiscovery.binaryIdentity || !authenticationAccepted) continue;
-      let discoveryEvidence;
-      try {
-        discoveryEvidence = await driver.discover({
-          snapshot,
-          platform: process.platform,
-          architecture: process.arch,
-          matchMode: config.executionMode
-        });
-      } catch { continue; }
-      if (!discoveryEvidence.supported || discoveryEvidence.provider !== driver.descriptor.provider ||
-          discoveryEvidence.driverId !== driver.descriptor.driverId ||
-          discoveryEvidence.revision !== driver.descriptor.revision ||
-          discoveryEvidence.evidenceHashes.length === 0 ||
-          discoveryEvidence.evidenceHashes.some(value => typeof value !== "string" || value.length === 0)) continue;
-      for (const operation of driver.descriptor.operations) {
-        if (!isExecutableOperation(operation.operationId) ||
-            !durableMatrixDrivers.has(driver.descriptor.driverId as MatrixDriverId)) continue;
-        try {
-          const resolved = registry.resolve({
-            provider: driver.descriptor.provider,
-            driverId: driver.descriptor.driverId,
-            driverRevision: driver.descriptor.revision,
-            descriptorHash: driver.descriptor.evidence.descriptorHash,
-            operationId: operation.operationId,
-            platform: process.platform,
-            architecture: process.arch,
-            binarySha256: providerDiscovery.binaryIdentity.sha256,
-            adapterRevision: PROVIDER_ADAPTER_REVISION,
-            fingerprints: providerDiscovery.fingerprints,
-            experimentalOperationOptIns: config.tools.enabled.filter(value => value.includes(".")),
-            matchMode: config.executionMode
-          });
-          verified.push({
-            driver: resolved,
-            operation,
-            binding: {
-              descriptorHash: resolved.descriptor.evidence.descriptorHash,
-              binarySha256: providerDiscovery.binaryIdentity.sha256,
-              discoveryRevision: snapshot.revision,
-              evidenceHashes: Object.freeze([...discoveryEvidence.evidenceHashes])
-            }
-          });
-        } catch { /* fingerprint mismatch remains unavailable under the active match mode */ }
-      }
-    }
-    verifiedExecutionDrivers = Object.freeze(verified);
-    verifiedDriverRegistry = registry;
-    verifiedDiscoveryRevision = snapshot.revision;
-  }
-
-  function resolvedExecutionDrivers(): readonly VerifiedExecutionDriver[] {
-    const snapshot = discovery.current();
-    return snapshot && snapshot.revision === verifiedDiscoveryRevision ? verifiedExecutionDrivers : [];
+  function resolvedExecutionDrivers(
+    generation: DiscoveryDriverGeneration | undefined = freshness.currentGeneration()
+  ): readonly VerifiedExecutionDriver[] {
+    return generation ? generation.catalog.candidates(generation.snapshot) : [];
   }
 
   function executionOperationAvailable(operationId: string): boolean {
     return resolvedExecutionDrivers().some(item => item.operation.operationId === operationId);
   }
 
-  function exactCandidates(snapshot: DiscoverySnapshot, operationIds: ReadonlySet<string>): RouterCandidateInput[] {
+  function exactCandidates(
+    snapshot: DiscoverySnapshot,
+    operationIds: ReadonlySet<string>,
+    generation?: DiscoveryDriverGeneration
+  ): RouterCandidateInput[] {
     const capabilities = CapabilityRegistry.catalog(snapshot, config);
     const registered = new Set(capabilities.registeredOperations());
     const candidates = new Map<string, RouterCandidateInput>();
-    for (const { driver, operation } of resolvedExecutionDrivers()) {
+    for (const { driver, operation } of resolvedExecutionDrivers(generation)) {
       if (!operationIds.has(operation.operationId)) continue;
       const descriptor = capabilities.get(operation.operationId);
       if (!descriptor || descriptor.provider !== driver.descriptor.provider ||
@@ -436,8 +432,13 @@ function createGatewayServerInternal(
     return [...candidates.values()];
   }
 
-  function executionRouting(input: ExecutionCreateRequest, requestHash: string): RouterPlanInput {
-    const snapshot = discovery.current();
+  function executionRouting(
+    input: ExecutionCreateRequest,
+    requestHash: string,
+    generation?: DiscoveryDriverGeneration
+  ): RouterPlanInput {
+    const currentGeneration = generation ?? freshness.currentGeneration();
+    const snapshot = currentGeneration?.snapshot;
     if (!snapshot) throw new Error("capability_unavailable: discovery has not started");
     const operationIds = new Set(executionOperationIds(input));
     const allowedProviders = config.routing.providerOrder.filter(provider => config.providers[provider].enabled);
@@ -446,7 +447,7 @@ function createGatewayServerInternal(
       catalogRevision: snapshot.revision,
       policyRevision,
       requestedPlanStorage: "process_local",
-      candidates: exactCandidates(snapshot, operationIds),
+      candidates: exactCandidates(snapshot, operationIds, currentGeneration),
       policy: input.policy,
       requiredInputModalities: ["text"],
       modelPolicy: input.modelPolicy,
@@ -456,17 +457,17 @@ function createGatewayServerInternal(
       offloadPolicy: "allow_primary",
       allowedProviders,
       deniedProviders: config.routing.providerOrder.filter(provider => !allowedProviders.includes(provider)),
-      experimentalOperationOptIns: config.tools.enabled.filter(value => value.includes("."))
+      experimentalOperationOptIns: config.tools.experimental
     };
   }
 
-  const exactControlRouter = {
-    plan(input: RouterPlanInput) {
-      const snapshot = discovery.current();
+  function planExactControl(input: RouterPlanInput, generation?: DiscoveryDriverGeneration) {
+      const currentGeneration = generation ?? freshness.currentGeneration();
+      const snapshot = currentGeneration?.snapshot;
       if (!snapshot) throw new Error("capability_unavailable: discovery has not started");
       const candidates = exactCandidates(snapshot, new Set([
         "claude.request", "codex.request", "grok.request", "agy.request"
-      ]));
+      ]), currentGeneration);
       if (candidates.length === 0) {
         throw new Error("capability_unavailable: no verified exact execution driver is available");
       }
@@ -474,21 +475,18 @@ function createGatewayServerInternal(
         ...input,
         candidates
       });
+  }
+
+  const exactControlRouter = {
+    plan(input: RouterPlanInput) {
+      return planExactControl(input);
     }
   } as unknown as Router;
 
   registerTools(server, {
     config,
     sessionStore,
-    resolveProviderFingerprint: provider => {
-      const current = discovery.current()?.providers[provider];
-      return fingerprint(current ? {
-        binaryIdentity: current.binaryIdentity ?? null,
-        fingerprints: current.fingerprints
-      } : { provider, state: "unknown" });
-    },
-    artifactBaseDir: config.artifactBaseDir,
-    discovery,
+    discovery: discoveryFacade,
     resolveJobRepository: () => lifecycleState === "started" ? jobRepository : undefined,
     resolveEventRepository: () => lifecycleState === "started" ? eventRepository : undefined,
     resolveExecutionService: () => lifecycleState === "started" ? executionService : undefined,
@@ -502,28 +500,29 @@ function createGatewayServerInternal(
       policy: policyRevision
     },
     controlServices: () => {
-      const snapshot = discovery.current() ?? unknownDiscoverySnapshot(config);
+      const snapshot = freshness.current() ?? unknownDiscoverySnapshot(config);
       const capabilities = CapabilityRegistry.catalog(snapshot, config);
-      // discovery_refresh must re-bind exact/compatibility drivers. Otherwise a new
-      // discovery revision makes resolvedExecutionDrivers() return empty forever.
-      const discoveryWithDriverReverify = {
-        startup: () => discovery.startup(),
-        current: () => discovery.current(),
-        invalidate: (...args: Parameters<DiscoveryManager["invalidate"]>) => discovery.invalidate(...args),
-        refresh: async () => {
-          const refreshed = await discovery.refresh();
-          await verifyExecutionDrivers(refreshed);
-          return refreshed;
-        }
-      };
       return {
-        discovery: discoveryWithDriverReverify as unknown as DiscoveryManager,
+        discovery: discoveryFacade,
+        freshness: {
+          acquire: async (providers: readonly ProviderId[]) => await acquireGeneration(providers),
+          refresh: async () => await refreshGeneration()
+        },
+        planRoute: (input, generation) => planExactControl(input, generation),
         capabilities,
         router: exactControlRouter,
         status: () => {
-          const current = discovery.current() ?? snapshot;
+          const generation = freshness.currentGeneration();
+          const current = generation?.snapshot ?? freshness.current() ?? snapshot;
           const currentCapabilities = CapabilityRegistry.catalog(current as DiscoverySnapshot, config);
           const providers = Object.values(current.providers);
+          const verified = resolvedExecutionDrivers(generation);
+          const verifiedProviders = [...new Set(verified.map(item => item.driver.descriptor.provider))];
+          const executionUnavailabilityReason = !generation
+            ? "execution_generation_unavailable"
+            : verified.length === 0
+              ? "no_verified_execution_driver"
+              : undefined;
           return {
             version: GATEWAY_PACKAGE_VERSION,
             transport: "stdio",
@@ -538,10 +537,18 @@ function createGatewayServerInternal(
               policy: policyRevision
             },
             diagnostics: {
-              ready: providers.some(provider => provider.requestEligibility === "eligible"),
+              // A discovery-eligible CLI is not sufficient for execution. This
+              // only becomes ready after the same published generation owns at
+              // least one verified executable driver.
+              ready: verified.length > 0,
               eligibleProviders: providers
                 .filter(provider => provider.requestEligibility === "eligible")
                 .map(provider => provider.provider),
+              verifiedExecutionDriverCount: verified.length,
+              verifiedExecutionProviders: verifiedProviders,
+              availability: verified.length > 0 ? "available" : "unavailable",
+              ...(executionUnavailabilityReason ? { unavailabilityReason: executionUnavailabilityReason } : {}),
+              ...(lastRefreshFailure ? { lastRefreshFailure } : {}),
               matrixRevision: fingerprint(driverEnforcementMatrix)
             }
           };
@@ -559,310 +566,47 @@ function createGatewayServerInternal(
   function exactBindingFor(
     provider: ProviderId,
     operationId: string,
-    driverId: string
+    driverId: string,
+    generation?: DiscoveryDriverGeneration
   ): VerifiedExecutionDriver | undefined {
-    return resolvedExecutionDrivers().find(item =>
+    return resolvedExecutionDrivers(generation).find(item =>
       item.driver.descriptor.provider === provider && item.operation.operationId === operationId &&
       item.driver.descriptor.driverId === driverId
     );
   }
 
-  async function runExactDriverWorker(request: Parameters<WorkerSpawner>[0]): Promise<void> {
-    if (!jobRepository) throw new Error("capability_unavailable: durable job state is unavailable");
-    await new JobWorker(jobRepository, {
-      ownerId: `exact-worker:${process.pid}:${randomUUID()}`,
-      config,
-      execute: async context => {
-        const spec = context.operation.spec;
-        const verified = exactBindingFor(spec.provider, spec.operationId, spec.driverId);
-        const snapshot = discovery.current();
-        if (!verified || !snapshot || snapshot.revision !== verified.binding.discoveryRevision ||
-            verified.driver.descriptor.revision !== spec.driverRevision || !verifiedDriverRegistry) {
-          throw new Error("capability_unavailable: the exact bound driver is unavailable");
-        }
-        const providerDiscovery = snapshot.providers[spec.provider];
-        if (!providerDiscovery.binaryIdentity) throw new Error("capability_unavailable: binary evidence is unavailable");
-        const driver = verifiedDriverRegistry.resolve({
-          provider: spec.provider,
-          driverId: spec.driverId,
-          driverRevision: spec.driverRevision,
-          descriptorHash: verified.binding.descriptorHash,
-          operationId: spec.operationId,
-          platform: process.platform,
-          architecture: process.arch,
-          binarySha256: verified.binding.binarySha256,
-          adapterRevision: PROVIDER_ADAPTER_REVISION,
-          fingerprints: providerDiscovery.fingerprints,
-          experimentalOperationOptIns: config.tools.enabled.filter(value => value.includes(".")),
-          matchMode: config.executionMode
-        });
-        const liveEvidence = await driver.discover({
-          snapshot,
-          platform: process.platform,
-          architecture: process.arch,
-          matchMode: config.executionMode
-        });
-        if (!liveEvidence.supported || liveEvidence.provider !== spec.provider ||
-            liveEvidence.driverId !== spec.driverId || liveEvidence.revision !== spec.driverRevision ||
-            liveEvidence.evidenceHashes.length === 0 ||
-            !sameEvidenceHashes(liveEvidence.evidenceHashes, verified.binding.evidenceHashes)) {
-          throw new Error("capability_drift: exact driver discovery changed before execution");
-        }
-        const envelope = jobRepository!.executionEnvelope(context.job.jobId);
-        const decision = envelope.routeDecision;
-        if (!decision || Array.isArray(decision) || typeof decision !== "object") {
-          throw new Error("capability_drift: route decision is unavailable");
-        }
-        const route = decision as Record<string, unknown>;
-        const parsedPolicy = NormalizedExecutionPolicySchema.safeParse(route.executionAccessProfile);
-        if (!parsedPolicy.success) throw new Error("capability_drift: route policy is invalid");
-        const contextTransferMode = route.contextTransferMode;
-        if (contextTransferMode !== "task_only" && contextTransferMode !== "scoped" &&
-            contextTransferMode !== "handoff") throw new Error("capability_drift: context binding is invalid");
-        const modelPolicy = route.modelPolicy;
-        const requestedModel = route.requestedModel;
-        const effort = route.effort;
-        if ((modelPolicy !== "exact" && modelPolicy !== "provider_default") ||
-            (requestedModel !== null && typeof requestedModel !== "string") ||
-            (effort !== null && typeof effort !== "string") ||
-            (modelPolicy === "exact" ? typeof requestedModel !== "string" : requestedModel !== null)) {
-          throw new Error("capability_drift: route model binding is invalid");
-        }
-        const storedPayload = envelope.payload;
-        if (!storedPayload || Array.isArray(storedPayload) || typeof storedPayload !== "object") {
-          throw new Error("capability_drift: execution payload is invalid");
-        }
-        const sessionBinding = storedSessionBinding((storedPayload as Record<string, unknown>).sessionBinding);
-        if (sessionBinding) {
-          const currentSession = sessionService?.requireContinuable(sessionBinding.gatewaySessionId);
-          if (!currentSession || currentSession.provider !== sessionBinding.provider ||
-              currentSession.providerFingerprint !== sessionBinding.providerFingerprint ||
-              currentSession.nativeSessionId !== sessionBinding.nativeSessionId ||
-              currentSession.nativeConversationId !== sessionBinding.nativeConversationId) {
-            throw new Error("session_continuation_unavailable: Gateway session binding changed before execution");
-          }
-        }
-        const expectedManifest = executionContextManifestId({
-          contextTransferMode,
-          policy: parsedPolicy.data,
-          modelPolicy,
-          ...(requestedModel ? { requestedModel } : {}),
-          ...(effort ? { effort } : {}),
-          ...(sessionBinding ? { sessionBinding } : {})
-        }, spec.executionCwd, context.operation.arguments, verified.binding);
-        if (expectedManifest !== spec.contextManifestId) {
-          throw new Error("capability_drift: exact driver/context binding changed");
-        }
-        const preparedSpec = frozenData({
-          ...spec,
-          executionBinding: {
-            version: 1 as const,
-            arguments: structuredClone(context.operation.arguments),
-            modelPolicy,
-            requestedModel,
-            effort,
-            contextTransferMode,
-            session: sessionBinding ?? null
-          }
-        }) as ExecutionBoundProviderSpec;
-        const invocation = await driver.prepare(preparedSpec, {
-          policy: parsedPolicy.data,
-          workspaceIdentity: spec.cwdIdentity,
-          routeDecisionId: spec.routeDecisionId
-        });
-        let continuation: ReturnType<SessionService["beginContinuation"]> | undefined;
-        let renewalTimer: NodeJS.Timeout | undefined;
-        let renewalFailure: unknown;
-        let renewalTail: Promise<void> = Promise.resolve();
-        const continuationAbort = new AbortController();
-        const isContinuationOp = spec.operationId === "agy.resume_session" ||
-          spec.operationId === "claude.resume_session" ||
-          spec.operationId === "codex.resume_session" ||
-          spec.operationId === "grok.resume_session" ||
-          spec.operationId === "codex.fork_session";
-        if (sessionBinding && isContinuationOp) {
-          const hasNative = Boolean(sessionBinding.nativeConversationId || sessionBinding.nativeSessionId);
-          if (!sessionService || !hasNative) {
-            throw new Error("session_continuation_unavailable: durable continuation state is unavailable");
-          }
-          continuation = sessionService.beginContinuation(sessionBinding.gatewaySessionId);
-          if (continuation.session.provider !== sessionBinding.provider ||
-              continuation.session.providerFingerprint !== sessionBinding.providerFingerprint ||
-              continuation.session.nativeConversationId !== sessionBinding.nativeConversationId ||
-              continuation.session.nativeSessionId !== sessionBinding.nativeSessionId) {
-            sessionService.endContinuation(continuation);
-            throw new Error("session_continuation_unavailable: Gateway session changed before execution");
-          }
-          renewalTimer = setInterval(() => {
-            renewalTail = renewalTail.then(() => {
-              if (continuation && renewalFailure === undefined) {
-                continuation = sessionService!.renewContinuation(continuation);
-              }
-            }).catch(error => {
-              renewalFailure ??= error;
-              continuationAbort.abort(error);
-            });
-          }, sessionService.continuationRenewIntervalMs());
-          renewalTimer.unref?.();
-        }
-        const executionSignal = continuation
-          ? AbortSignal.any([context.signal, continuationAbort.signal])
-          : context.signal;
-        const assertContinuationLease = async (): Promise<void> => {
-          await renewalTail;
-          if (renewalFailure !== undefined) {
-            throw new Error("session_continuation_unavailable: continuation lease was lost");
-          }
-        };
-        try {
-          await assertContinuationLease();
-          if (!await context.authorizeProviderSpawn()) {
-            throw new Error("capability_unavailable: provider spawn authority was revoked");
-          }
-          let raw;
-          try {
-            raw = await driver.execute(invocation, {
-              emit: event => {
-                // The durable worker owns the one public terminal event after
-                // normalization, session persistence, and result storage all
-                // succeed. A provider terminal frame is execution evidence,
-                // not authority to close the Gateway job early.
-                if (event.kind === "completed") return;
-                eventRepository?.append({
-                  jobId: context.job.jobId,
-                  kind: event.kind,
-                  observedAt: event.observedAt,
-                  ...(event.nativeEventId ? { nativeEventId: event.nativeEventId } : {}),
-                  payload: structuredClone(event.payload) as Record<string, unknown>
-                });
-              }
-            }, executionSignal);
-          } catch (error) {
-            if (driverFailureProcessCloseConfirmed(error)) context.recordProcessCloseConfirmed();
-            throw error;
-          }
-          // Resolution is the ordinary exact-driver lifecycle boundary. A
-          // rejected execution reaches this point only through the typed
-          // confirmation path above.
-          context.recordProcessCloseConfirmed();
-          await assertContinuationLease();
-          const normalized = await driver.normalize(raw, spec.operationId);
-          if (normalized.provider !== spec.provider || normalized.driverId !== spec.driverId ||
-              normalized.operationId !== spec.operationId) {
-            throw new Error("capability_drift: normalized driver identity changed");
-          }
-          if (modelPolicy === "exact" && driver.descriptor.model.actualModelVerification &&
-              normalized.actualModel !== requestedModel) {
-            throw new Error("model_binding_unverifiable: normalized actual model disagrees with the exact route");
-          }
-          let gatewaySessionId: string | undefined;
-          if (normalized.nativeSessionId && !driver.descriptor.sessions.nativeIdCapture) {
-            throw new Error("capability_drift: driver returned an unverified native session identity");
-          }
-          if (sessionBinding && isContinuationOp) {
-            if (!sessionService || !continuation) {
-              throw new Error("session_continuation_unavailable: continuation state is unavailable");
-            }
-            const expectedNative = sessionBinding.nativeConversationId ?? sessionBinding.nativeSessionId;
-            if (normalized.nativeSessionId !== undefined && expectedNative &&
-                normalized.nativeSessionId !== expectedNative) {
-              throw new Error("session_continuation_unavailable: continuation identity changed");
-            }
-            if (renewalTimer) clearInterval(renewalTimer);
-            renewalTimer = undefined;
-            await assertContinuationLease();
-            gatewaySessionId = sessionService.commitContinuationNativeIdentity(continuation, {
-              ...(sessionBinding.nativeConversationId
-                ? { nativeConversationId: sessionBinding.nativeConversationId }
-                : {}),
-              ...(sessionBinding.nativeSessionId
-                ? { nativeSessionId: sessionBinding.nativeSessionId }
-                : {}),
-              verified: true
-            }).gatewaySessionId;
-          } else if (normalized.nativeSessionId) {
-          if (spec.operationId === "codex.fork_session" && normalized.nativeSessionId === sessionBinding?.nativeConversationId) {
-            throw new Error("session_continuation_unavailable: Codex did not create a distinct fork session");
-          }
-          const existing = sessionService?.get(context.job.jobId);
-          const nativeIds = spec.provider === "codex" || spec.provider === "agy"
-            ? { nativeConversationId: normalized.nativeSessionId }
-            : { nativeSessionId: normalized.nativeSessionId };
-          if (existing) {
-            if (existing.provider !== spec.provider || existing.nativeSessionId !== nativeIds.nativeSessionId ||
-                existing.nativeConversationId !== nativeIds.nativeConversationId) {
-              throw new Error("capability_drift: persisted Gateway session identity changed");
-            }
-            gatewaySessionId = existing.gatewaySessionId;
-          } else {
-            if (!sessionService) throw new Error("capability_unavailable: durable session state is unavailable");
-            gatewaySessionId = sessionService.create({
-              gatewaySessionId: context.job.jobId,
-              provider: spec.provider,
-              ...nativeIds,
-              nativeIdentityVerified: true,
-              driverId: spec.driverId,
-              workspaceIdentity: sessionWorkspaceIdentity(spec.executionCwd),
-              modelPolicy,
-              requestedModel,
-              actualModel: normalized.actualModel ?? null,
-              effort,
-              executionAccessProfile: {
-                workspaceScope: parsedPolicy.data.workspaceScope,
-                memory: parsedPolicy.data.memory,
-                sandboxStrength: parsedPolicy.data.requiredSandboxStrength,
-                sideEffect: parsedPolicy.data.sideEffect
-              },
-              policyRevision: spec.policyRevision,
-              providerFingerprint: verified.binding.descriptorHash,
-              contextManifestId: spec.contextManifestId,
-              sensitivity: parsedPolicy.data.sensitivity,
-              origin: "gateway_created"
-            }).gatewaySessionId;
-          }
-          }
-          const providerWarnings = normalized.warnings.map(warning => ({ code: warning.code, message: warning.message }));
-          let publicStructured: unknown;
-          if (normalized.structured !== undefined) {
-            try {
-              publicStructured = sanitizeStructuredOutput(
-                spec.operationId,
-                normalized.structured,
-                knownSecrets([]),
-                context.operation.arguments
-              );
-            } catch (error) {
-              if (promisedStructuredOutput(spec.operationId, context.operation.arguments) || typeof normalized.text !== "string") {
-                throw error;
-              }
-              providerWarnings.push({
-                code: "structured_output_degraded",
-                message: "Optional structured output was invalid and has been omitted."
-              });
-            }
-          }
-          const metadata = {
-            ...(typeof normalized.actualModel === "string" ? { actualModel: normalized.actualModel } : {}),
-            ...(gatewaySessionId ? { session: { gatewaySessionId } } : {})
-          };
-          return {
-            structuredContent: {
-              ok: true,
-              ...(typeof normalized.text === "string" ? { text: normalized.text } : {}),
-              ...(publicStructured === undefined ? {} : { structured: publicStructured }),
-              warnings: providerWarnings,
-              ...(Object.keys(metadata).length === 0 ? {} : { metadata })
-            }
-          };
-        } finally {
-          if (renewalTimer) clearInterval(renewalTimer);
-          await renewalTail;
-          if (continuation && sessionService) sessionService.endContinuation(continuation);
-        }
-      }
-    }).run(request.jobId, request.fence);
+  function freshnessProvidersFor(input: ExecutionCreateRequest): ProviderId[] {
+    if (input.sessionBinding) return [input.sessionBinding.provider];
+    if (input.route.mode === "manual") return [input.route.provider];
+    return config.routing.providerOrder.filter(provider => config.providers[provider].enabled);
   }
 
+  const currentGenerationCatalog = {
+    async resolveBound(spec: OperationSpec, _snapshot: DiscoverySnapshot | undefined) {
+      const generation = freshness.currentGeneration();
+      return generation ? await generation.catalog.resolveBound(spec, generation.snapshot) : undefined;
+    }
+  };
+
+  async function runExactDriverWorker(request: Parameters<WorkerSpawner>[0]): Promise<void> {
+    if (!jobRepository) throw new Error("capability_unavailable: durable job state is unavailable");
+    await runDurableInvocationWorker({
+      jobId: request.jobId,
+      fence: request.fence,
+      ownerId: `exact-worker:${process.pid}:${randomUUID()}`,
+      policyRevision,
+      repository: jobRepository,
+      discovery: discoveryFacade,
+      catalog: currentGenerationCatalog,
+      acquireFreshness: async provider => await acquireGeneration([provider]),
+      config,
+      ...(sessionService ? { sessionService } : {}),
+      ...(eventRepository ? { eventRepository } : {}),
+      // Test-only injected executors may be process-free. Product assembly
+      // never enables this escape hatch.
+      ...(builtInTestRuntime ? { allowProcessFreeSuccessForTest: true } : {})
+    });
+  }
   async function startup(): Promise<DiscoverySnapshot> {
     return serialized(async () => {
       if (lifecycleState === "closed" || lifecycleState === "closing") {
@@ -871,8 +615,7 @@ function createGatewayServerInternal(
       if (lifecycleState === "started") return startupSnapshot!;
       lifecycleState = "starting";
       try {
-        const snapshot = await discovery.startup();
-        await verifyExecutionDrivers(snapshot);
+        const snapshot = (await startupGeneration()).snapshot;
         if (!stateStore) {
           stateStore = StateStore.open({
             path: join(config.stateBaseDir, "state.sqlite"),
@@ -885,9 +628,10 @@ function createGatewayServerInternal(
           repository: jobRepository,
           router,
           routePlanStore,
+          acquireFreshness: async input => await acquireGeneration(freshnessProvidersFor(input)),
           routing: executionRouting,
-          driverBinding: candidate => {
-            const exact = exactBindingFor(candidate.provider, candidate.operationId, candidate.driverId);
+          driverBinding: (candidate, generation) => {
+            const exact = exactBindingFor(candidate.provider, candidate.operationId, candidate.driverId, generation);
             if (!exact) throw new Error("capability_unavailable: exact driver binding is unavailable");
             return exact.binding;
           },
@@ -913,9 +657,6 @@ function createGatewayServerInternal(
         await jobDispatcher?.stop();
         jobDispatcher = undefined;
         executionService = undefined;
-        verifiedExecutionDrivers = [];
-        verifiedDriverRegistry = undefined;
-        verifiedDiscoveryRevision = undefined;
         if (ownsStateStore && stateStore) {
           stateStore.close();
           stateStore = undefined;
@@ -938,9 +679,6 @@ function createGatewayServerInternal(
       } finally {
         jobDispatcher = undefined;
         executionService = undefined;
-        verifiedExecutionDrivers = [];
-        verifiedDriverRegistry = undefined;
-        verifiedDiscoveryRevision = undefined;
         try {
           if (ownsStateStore && stateStore) {
             stateStore.close();
@@ -964,7 +702,7 @@ function createGatewayServerInternal(
     server,
     sessionStore,
     config,
-    discovery,
+    discovery: discoveryFacade,
     get stateStore() { return stateStore; },
     get jobRepository() { return jobRepository; },
     get sessionService() { return sessionService; },

@@ -1,8 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { realpath, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { hrtime } from "node:process";
 
@@ -23,6 +23,34 @@ export interface RunProcessOptions {
   terminationGraceMs?: number;
   groupCloseTimeoutMs?: number;
   onSpawn?: (identity: ProcessIdentity) => void;
+  /** Called only with process-group closure proof, never merely on leader exit. */
+  onProcessClose?: (identity: ProcessIdentity, allClosed: boolean) => void;
+  /** Verified before the one final spawn-authorization gate. */
+  expectedExecutableIdentity?: ExpectedExecutableIdentity;
+  /** @internal Deterministic seam for testing an asynchronous identity proof. */
+  verifyExecutableIdentity?: ExecutableIdentityVerifier;
+}
+
+/** The executable facts frozen into a verified provider binding. */
+export interface ExpectedExecutableIdentity {
+  readonly realpath: string;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly sha256: string;
+}
+
+export type ExecutableIdentityVerifier = (
+  executable: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  expected: ExpectedExecutableIdentity | undefined
+) => Promise<string>;
+
+export class ProcessCapabilityDriftError extends Error {
+  constructor(message = "provider executable identity changed after binding") {
+    super(`capability_drift: ${message}`);
+    this.name = "ProcessCapabilityDriftError";
+  }
 }
 
 export interface ProcessStartIdentityDependencies {
@@ -124,7 +152,7 @@ async function assertValidCwd(cwd: string): Promise<void> {
   }
 }
 
-async function resolveExecutableIdentity(
+export async function resolveExecutableIdentity(
   executable: string,
   cwd: string,
   env: NodeJS.ProcessEnv
@@ -138,6 +166,48 @@ async function resolveExecutableIdentity(
     try { return await realpath(candidate); } catch { /* try the next PATH entry */ }
   }
   return executable;
+}
+
+/**
+ * Prove that the resolved executable still matches the binding immediately
+ * before crossing the provider-spawn boundary. This catches PATH symlink
+ * switches and in-place replacement without re-discovery, re-binding, retry,
+ * or provider fallback.
+ */
+export async function assertExpectedExecutableIdentity(
+  executable: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  expected: ExpectedExecutableIdentity | undefined
+): Promise<string> {
+  const executableRealpath = await resolveExecutableIdentity(executable, cwd, env);
+  if (!expected) return executableRealpath;
+  try {
+    const [metadata, contents] = await Promise.all([stat(executableRealpath), readFile(executableRealpath)]);
+    const actual = {
+      realpath: executableRealpath,
+      size: metadata.size,
+      mtimeMs: metadata.mtimeMs,
+      sha256: createHash("sha256").update(contents).digest("hex")
+    };
+    if (actual.realpath !== expected.realpath || actual.size !== expected.size ||
+        actual.mtimeMs !== expected.mtimeMs || actual.sha256 !== expected.sha256) {
+      throw new ProcessCapabilityDriftError();
+    }
+    return executableRealpath;
+  } catch (error) {
+    if (error instanceof ProcessCapabilityDriftError) throw error;
+    throw new ProcessCapabilityDriftError("provider executable is unavailable after binding");
+  }
+}
+
+async function assertSpawnAuthorized(
+  authorizeSpawn: RunProcessOptions["authorizeSpawn"]
+): Promise<void> {
+  if (!authorizeSpawn) return;
+  let authorized = false;
+  try { authorized = await authorizeSpawn(); } catch { authorized = false; }
+  if (!authorized) throw new Error("provider spawn authorization denied");
 }
 
 export async function runProcess(command: PreparedCommand, options: RunProcessOptions = {}): Promise<CompletedProcess> {
@@ -160,16 +230,23 @@ export async function runProcess(command: PreparedCommand, options: RunProcessOp
     closeConfirmed: false
   };
   const childEnv = buildChildEnv(command.env);
-  const executableRealpath = await resolveExecutableIdentity(command.executable, command.cwd, childEnv);
   if (options.signal?.aborted) throw abortError();
-  if (options.authorizeSpawn) {
-    let authorized = false;
-    try { authorized = await options.authorizeSpawn(); } catch { authorized = false; }
-    if (!authorized) throw new Error("provider spawn authorization denied");
-  }
+  const executableRealpath = await (options.verifyExecutableIdentity ?? assertExpectedExecutableIdentity)(
+    command.executable,
+    command.cwd,
+    childEnv,
+    options.expectedExecutableIdentity
+  );
+  if (options.signal?.aborted) throw abortError();
+  // Identity hashing can await filesystem I/O long enough for a lease/fence
+  // to be lost. Do not consume durable spawn authority until that complete
+  // proof succeeds; the one authority check is the final awaited operation
+  // before the synchronous provider-spawn boundary.
+  await assertSpawnAuthorized(options.authorizeSpawn);
+  if (options.signal?.aborted) throw abortError();
 
   return await new Promise<CompletedProcess>((resolve, reject) => {
-    const child = spawn(command.executable, command.argv, {
+    const child = spawn(executableRealpath, command.argv, {
       cwd: command.cwd,
       env: childEnv,
       shell: false,
@@ -181,6 +258,14 @@ export async function runProcess(command: PreparedCommand, options: RunProcessOp
     let spawnCleanupPending = false;
     let normalCloseConfirmationPending = false;
     let timeout: NodeJS.Timeout | undefined;
+    let processIdentity: ProcessIdentity | undefined;
+    let processCloseReported = false;
+
+    const reportProcessClose = (allClosed: boolean): void => {
+      if (!processIdentity || processCloseReported) return;
+      processCloseReported = true;
+      try { options.onProcessClose?.(processIdentity, allClosed); } catch { /* durable caller will reconcile */ }
+    };
 
     const stdoutData = (chunk: Buffer): void => appendWithCap(stdout, chunk, maxOutputBytes);
     const stderrData = (chunk: Buffer): void => appendWithCap(stderr, chunk, maxOutputBytes);
@@ -222,6 +307,7 @@ export async function runProcess(command: PreparedCommand, options: RunProcessOp
       if (settled) return;
       settled = true;
       const failed = "error" in outcome;
+      if (failed) reportProcessClose(false);
       cleanup(failed);
       if (failed) reject(outcome.error);
       else resolve(outcome.result!);
@@ -280,6 +366,7 @@ export async function runProcess(command: PreparedCommand, options: RunProcessOp
       if (settled || !leaderClose) return;
       const ended = hrtime.bigint();
       termination.closeConfirmed = closeConfirmed;
+      reportProcessClose(closeConfirmed);
       settle({
         result: {
           command,
@@ -380,14 +467,15 @@ export async function runProcess(command: PreparedCommand, options: RunProcessOp
 
     if (child.pid !== undefined && options.onSpawn) {
       try {
-        options.onSpawn({
+        processIdentity = {
           pid: child.pid,
           pgid: child.pid,
           executableRealpath,
           startIdentity: captureProcessStartIdentity(child.pid),
           spawnedAt: new Date().toISOString(),
           workerNonce: randomUUID()
-        });
+        };
+        options.onSpawn(processIdentity);
       } catch (error) {
         spawnCleanupPending = true;
         terminating = true;
@@ -419,11 +507,14 @@ export async function runOwnedProcess(
  * Product CLIs (notably Codex's node wrapper + native binary + short-lived
  * helper children) often leave process-group bookkeeping noisy under the
  * owned-group runner. Compatibility only needs argv → exit → stdout/stderr.
- * No detached process group, no ProcessGroupUnclosedError.
+ * It must never present a leader close as process-group closure proof.
  */
 export async function runSimpleProcess(
   command: PreparedCommand,
-  options: Pick<RunProcessOptions, "signal" | "onSpawn" | "authorizeSpawn"> = {}
+  options: Pick<
+    RunProcessOptions,
+    "signal" | "onSpawn" | "authorizeSpawn" | "expectedExecutableIdentity" | "verifyExecutableIdentity"
+  > = {}
 ): Promise<CompletedProcess & { termination: NonNullable<CompletedProcess["termination"]> }> {
   if (options.signal?.aborted) throw abortError();
   await assertValidCwd(command.cwd);
@@ -441,16 +532,21 @@ export async function runSimpleProcess(
     closeConfirmed: false
   };
   const childEnv = buildChildEnv(command.env);
-  const executableRealpath = await resolveExecutableIdentity(command.executable, command.cwd, childEnv);
   if (options.signal?.aborted) throw abortError();
-  if (options.authorizeSpawn) {
-    let authorized = false;
-    try { authorized = await options.authorizeSpawn(); } catch { authorized = false; }
-    if (!authorized) throw new Error("provider spawn authorization denied");
-  }
+  const executableRealpath = await (options.verifyExecutableIdentity ?? assertExpectedExecutableIdentity)(
+    command.executable,
+    command.cwd,
+    childEnv,
+    options.expectedExecutableIdentity
+  );
+  if (options.signal?.aborted) throw abortError();
+  // Keep the compatibility runner on the same final-authority boundary as
+  // the owned runner; it still crosses a real provider spawn boundary.
+  await assertSpawnAuthorized(options.authorizeSpawn);
+  if (options.signal?.aborted) throw abortError();
 
   return await new Promise((resolve, reject) => {
-    const child = spawn(command.executable, command.argv, {
+    const child = spawn(executableRealpath, command.argv, {
       cwd: command.cwd,
       env: childEnv,
       shell: false,
@@ -523,8 +619,10 @@ export async function runSimpleProcess(
     const onStderr = (chunk: Buffer): void => appendWithCap(stderr, chunk, maxOutputBytes);
     const onError = (error: Error): void => settle({ error });
     const onClose = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
-      // Leader closed: that is enough for compatibility settlement.
-      finish(exitCode, signal, true);
+      // Leader closed: settle the compatibility helper, but do not claim the
+      // group's descendants are closed. Product execution uses runOwnedProcess
+      // through InvocationProcessHost instead.
+      finish(exitCode, signal, false);
     };
     const onAbort = (): void => startTermination();
 

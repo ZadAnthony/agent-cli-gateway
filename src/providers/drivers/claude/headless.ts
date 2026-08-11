@@ -11,9 +11,9 @@ import {
 import { PROVIDER_ADAPTER_ID } from "../../../jobs/runtimeRevisions.js";
 import type { OperationSpec } from "../../../jobs/types.js";
 import type { PreparedCommand, ProviderWarning } from "../../../types.js";
+import type { InvocationProcessHost } from "../../../process/invocationProcessHost.js";
 import { bindModel, verifyActualModel, type ModelBinding } from "../modelBinding.js";
 import {
-  throwDriverFailureWithConfirmedProcessClose,
   type DiscoveryContext,
   type DriverDiscoveryEvidence,
   type DriverEventSink,
@@ -83,7 +83,7 @@ export interface ClaudeProcessResult {
 }
 
 export interface ClaudeProcessExecutor {
-  run(command: PreparedCommand, signal: AbortSignal): Promise<ClaudeProcessResult>;
+  run(command: PreparedCommand, signal: AbortSignal, processHost?: InvocationProcessHost): Promise<ClaudeProcessResult>;
 }
 
 export type ClaudeHeadlessInputResolver = (
@@ -728,7 +728,7 @@ export function createClaudeHeadlessDriver(options: ClaudeHeadlessDriverOptions)
         warnings: persistence.warnings
       });
     },
-    async execute(invocation, sink: DriverEventSink, signal: AbortSignal): Promise<DriverRawResult> {
+    async execute(invocation, sink: DriverEventSink, signal: AbortSignal, processHost?: InvocationProcessHost): Promise<DriverRawResult> {
       const prepared = ownedInvocations.get(invocation as object);
       if (!prepared) {
         fail("protocol_incompatible", "Claude execute requires a single-use invocation from prepare");
@@ -737,7 +737,7 @@ export function createClaudeHeadlessDriver(options: ClaudeHeadlessDriverOptions)
       if (signal.aborted) fail("cancelled", "Claude execution was cancelled");
       let completed: ClaudeProcessResult;
       try {
-        completed = await executorRun(prepared.command, signal);
+        completed = await executorRun(prepared.command, signal, processHost);
       } catch (error) {
         if (error instanceof ClaudeDriverError) throw error;
         if (signal.aborted) fail("cancelled", "Claude execution was cancelled");
@@ -774,9 +774,6 @@ export function createClaudeHeadlessDriver(options: ClaudeHeadlessDriverOptions)
           ...(normalized.nativeSessionId !== undefined ? { nativeSessionId: normalized.nativeSessionId } : {})
         };
       } catch (error) {
-        if (completed.terminationConfirmed === true) {
-          throwDriverFailureWithConfirmedProcessClose(error);
-        }
         throw error;
       }
     },

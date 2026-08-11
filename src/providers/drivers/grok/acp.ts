@@ -1,5 +1,5 @@
 import { fingerprint } from "../../../discovery/fingerprint.js";
-import { PROVIDER_ADAPTER_ID } from "../../../jobs/runtimeRevisions.js";
+import { GATEWAY_PACKAGE_VERSION, PROVIDER_ADAPTER_ID } from "../../../jobs/runtimeRevisions.js";
 import type { OperationSpec } from "../../../jobs/types.js";
 import { evaluateDriverPolicy } from "../../../policy/evaluate.js";
 import type { NormalizedExecutionPolicy } from "../../../policy/types.js";
@@ -14,6 +14,7 @@ import {
 import { assertJsonValue } from "../../../protocol/jsonValues.js";
 import { knownSecrets, redactKnownSecrets, type KnownSecretSet } from "../../../security/redact.js";
 import type { PreparedCommand, ProviderWarning } from "../../../types.js";
+import type { InvocationProcessHost } from "../../../process/invocationProcessHost.js";
 import {
   compatibilityEvidenceHashes,
   discoveryEvidenceFromMatch,
@@ -148,9 +149,12 @@ export interface GrokAcpClientContext {
   command: PreparedCommand;
   signal: AbortSignal;
   requestTimeoutMs: number;
+  processHost?: InvocationProcessHost;
 }
 
-export type GrokAcpClientFactory = (context: GrokAcpClientContext) => GrokAcpClient;
+export type GrokAcpClientFactory = (
+  context: GrokAcpClientContext
+) => GrokAcpClient | Promise<GrokAcpClient>;
 
 export interface GrokJsonRpcClientFactoryOptions {
   initializeTimeoutMs?: number;
@@ -498,8 +502,8 @@ function normalizeError(error: unknown, signal: AbortSignal): GrokDriverError {
 }
 
 export function createGrokJsonRpcClientFactory(options: GrokJsonRpcClientFactoryOptions = {}): GrokAcpClientFactory {
-  return context => {
-    const client = new JsonRpcProcessClient({
+  return async context => {
+    const client = await JsonRpcProcessClient.create({
       executable: context.executable,
       argv: ["agent", "stdio"],
       cwd: context.cwd,
@@ -513,7 +517,9 @@ export function createGrokJsonRpcClientFactory(options: GrokJsonRpcClientFactory
       maxOutboundBytes: options.maxOutboundBytes,
       terminationGraceMs: options.terminationGraceMs,
       groupCloseTimeoutMs: options.groupCloseTimeoutMs,
-      wireFormat: "jsonrpc2"
+      wireFormat: "jsonrpc2",
+      signal: context.signal,
+      ...(context.processHost ? { processHost: context.processHost } : {})
     });
     let closed = false;
     return {
@@ -613,13 +619,27 @@ export function createGrokAcpDriver(options: CreateGrokAcpDriverOptions): Provid
       }));
       return invocation;
     },
-    async execute(invocation, sink: DriverEventSink, signal: AbortSignal): Promise<DriverRawResult> {
+    async execute(
+      invocation,
+      sink: DriverEventSink,
+      signal: AbortSignal,
+      processHost?: InvocationProcessHost
+    ): Promise<DriverRawResult> {
       const state = states.get(invocation as object);
       if (!state || invocation.command !== state.command) return fail("capability_drift", "Grok ACP invocation is not owned");
       states.delete(invocation as object);
       if (signal.aborted) return fail("cancelled", "Grok ACP call was cancelled before client creation");
       let client: GrokAcpClient;
-      try { client = clientFactory({ executable, cwd: state.command.cwd, command: state.command, signal, requestTimeoutMs }); }
+      try {
+        client = await clientFactory({
+          executable,
+          cwd: state.command.cwd,
+          command: state.command,
+          signal,
+          requestTimeoutMs,
+          ...(processHost ? { processHost } : {})
+        });
+      }
       catch { return fail("provider_failure", "Grok ACP client could not be created"); }
 
       const events: DriverEvent[] = [];
@@ -713,7 +733,7 @@ export function createGrokAcpDriver(options: CreateGrokAcpDriverOptions): Provid
         });
         const initializeParams = {
           protocolVersion: GROK_ACP_PROTOCOL_VERSION,
-          clientInfo: { name: "agent-cli-gateway", version: "0.1.0" },
+          clientInfo: { name: "agent-cli-gateway", version: GATEWAY_PACKAGE_VERSION },
           clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }
         };
         exactFields(initializeParams, topLevelProtocolFields(GROK_ACP_PROTOCOL_FIELDS.initializeInput), "Grok ACP initialize params");

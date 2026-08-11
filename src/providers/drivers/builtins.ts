@@ -8,7 +8,8 @@ import { fingerprint } from "../../discovery/fingerprint.js";
 import type { DiscoverySnapshot } from "../../discovery/types.js";
 import { PROVIDER_ADAPTER_REVISION } from "../../jobs/runtimeRevisions.js";
 import type { OperationSpec } from "../../jobs/types.js";
-import { runOwnedProcess, runSimpleProcess } from "../../process/runner.js";
+import { runOwnedProcess } from "../../process/runner.js";
+import type { InvocationProcessHost } from "../../process/invocationProcessHost.js";
 import type { CompletedProcess, PreparedCommand, ProviderId, ProviderWarning } from "../../types.js";
 import {
   DriverRuntimeError,
@@ -90,18 +91,14 @@ import {
   type GrokSessionInput
 } from "./grok/headless.js";
 import {
-  GROK_COMPAT_X_SEARCH_NEGATIVE_EVIDENCE_SHA256,
-  GROK_COMPAT_X_SEARCH_POSITIVE_EVIDENCE_SHA256,
   argvForGrokCompatXSearch,
   assertGrokCompatXSearchHasSources,
-  assertGrokCompatXSearchResultWithinTrace,
   assertGrokCompatXSearchRuntime,
   bindGrokCompatXSearch,
   buildGrokCompatXSearchPrompt,
   ensureGrokCompatXSearchExecutionCwd,
   normalizeGrokCompatXSearchTerminal,
   parseGrokCompatXSearchTerminal,
-  verifyGrokCompatXSearchTrace,
   type GrokCompatXSearchBinding
 } from "./grok/compatXSearch.js";
 import {
@@ -195,17 +192,17 @@ export interface BuiltInExecutionDriverOptions {
 
 export interface BuiltInExecutionDriverTestRuntime {
   /** Test-only process seam. Product assembly never accepts caller executors. */
-  processExecutor: (command: PreparedCommand, signal: AbortSignal) => Promise<ReturnType<typeof processResult>>;
+  processExecutor: (
+    command: PreparedCommand,
+    signal: AbortSignal,
+    processHost?: InvocationProcessHost
+  ) => Promise<ReturnType<typeof processResult>>;
   /** Test-only pure-control seam for Codex account/model requests. */
   codexControlExecutor?: CodexControlExecutor;
   /** Test-only one-process Codex app-server turn seam. */
   codexAppServerTurnExecutor?: CodexAppServerTurnExecutor;
-  /** Test-only trace root. Product execution always uses the provider-owned default. */
-  grokXSearchTraceRoot?: string;
   /** Test-only exact-search cwd. Product execution uses a Gateway-owned isolated context. */
   grokXSearchExecutionCwd?: string;
-  /** Test-only wall-clock seam for exact-search timeout accounting. */
-  now?: () => number;
 }
 
 function bound(spec: OperationSpec): BoundSpec {
@@ -275,8 +272,18 @@ function processResult(completed: CompletedProcess, signal: AbortSignal) {
   };
 }
 
-async function execute(command: PreparedCommand, signal: AbortSignal): Promise<ReturnType<typeof processResult>> {
-  return processResult(await runOwnedProcess(command, { signal }), signal);
+async function execute(
+  command: PreparedCommand,
+  signal: AbortSignal,
+  processHost?: InvocationProcessHost
+): Promise<ReturnType<typeof processResult>> {
+  if (!processHost) {
+    throw new DriverRuntimeError(
+      "capability_unavailable",
+      "a production provider process requires an invocation process host"
+    );
+  }
+  return processResult(await runOwnedProcess(command, processHost.processOptions(signal)), signal);
 }
 
 function claudeEvidence(config: NormalizedGatewayConfig): ClaudeAcceptedBuildEvidence {
@@ -458,7 +465,7 @@ function assembleBuiltInExecutionDrivers(
     executable: config.providers.claude.binary,
     timeoutMs: config.timeouts.requestMs,
     maxOutputBytes: config.output.maxBytes,
-    executor: { run: processExecutor as (command: PreparedCommand, signal: AbortSignal) => Promise<ClaudeProcessResult> },
+    executor: { run: processExecutor as (command: PreparedCommand, signal: AbortSignal, host?: InvocationProcessHost) => Promise<ClaudeProcessResult> },
     sessionBindingResolver: async (spec, context) => claudeSession(spec, context),
     inputResolver: async (spec, context): Promise<ClaudeHeadlessInput> => {
       const data = bound(spec).executionBinding;
@@ -497,7 +504,7 @@ function assembleBuiltInExecutionDrivers(
     executable: config.providers.codex.binary,
     timeoutMs: config.timeouts.requestMs,
     maxOutputBytes: config.output.maxBytes,
-    executor: { run: processExecutor as (command: PreparedCommand, signal: AbortSignal) => Promise<CodexProcessResult> },
+    executor: { run: processExecutor as (command: PreparedCommand, signal: AbortSignal, host?: InvocationProcessHost) => Promise<CodexProcessResult> },
     controlExecutor,
     appServerTurnExecutor,
     modelCatalogResolver: async () => currentDiscovery()?.providers.codex.models.map(model => model.id) ?? [],
@@ -563,7 +570,7 @@ function assembleBuiltInExecutionDrivers(
     executable: config.providers.grok.binary,
     timeoutMs: config.timeouts.requestMs,
     maxOutputBytes: config.output.maxBytes,
-    executor: { run: processExecutor as (command: PreparedCommand, signal: AbortSignal) => Promise<GrokProcessResult> },
+    executor: { run: processExecutor as (command: PreparedCommand, signal: AbortSignal, host?: InvocationProcessHost) => Promise<GrokProcessResult> },
     sessionBindingResolver: async spec => grokSession(spec),
     modelBindingResolver: async spec => {
       const data = bound(spec).executionBinding;
@@ -605,7 +612,7 @@ function assembleBuiltInExecutionDrivers(
     executable: config.providers.agy.binary,
     timeoutMs: config.timeouts.requestMs,
     maxOutputBytes: config.output.maxBytes,
-    executor: { run: processExecutor as (command: PreparedCommand, signal: AbortSignal) => Promise<AgyProcessResult> },
+    executor: { run: processExecutor as (command: PreparedCommand, signal: AbortSignal, host?: InvocationProcessHost) => Promise<AgyProcessResult> },
     sessionBindingResolver: async spec => agySession(spec),
     modelSelectionResolver: async spec => {
       const data = bound(spec).executionBinding;
@@ -656,9 +663,7 @@ export function createBuiltInExecutionDriversForTest(
       currentDiscovery: options.currentDiscovery,
       processExecutor: runtime.processExecutor,
       codexAppServerTurnExecutor: runtime.codexAppServerTurnExecutor,
-      grokXSearchTraceRoot: runtime.grokXSearchTraceRoot,
-      grokXSearchExecutionCwd: runtime.grokXSearchExecutionCwd ?? process.cwd(),
-      now: runtime.now
+      grokXSearchExecutionCwd: runtime.grokXSearchExecutionCwd ?? process.cwd()
     });
   }
   return assembleBuiltInExecutionDrivers(options, runtime);
@@ -673,7 +678,8 @@ export interface CompatibilityDriverOptions {
   codexAppServerTurnExecutor?: CodexAppServerTurnExecutor;
   processExecutor?: (
     command: PreparedCommand,
-    signal: AbortSignal
+    signal: AbortSignal,
+    processHost?: InvocationProcessHost
   ) => Promise<{
     exitCode: number | null;
     signal: NodeJS.Signals | null;
@@ -684,9 +690,7 @@ export interface CompatibilityDriverOptions {
     outputOverflow?: boolean;
     terminationConfirmed?: boolean;
   }>;
-  grokXSearchTraceRoot?: string;
   grokXSearchExecutionCwd?: string;
-  now?: () => number;
 }
 
 interface BoundExecution {
@@ -1046,7 +1050,7 @@ function discoverCompat(
   const match = matchDiscoveryEvidence(context.matchMode ?? "compatibility", live, evidence);
   // In compatibility product mode, treat binary presence as enough even when
   // platform string in evidence is built dynamically to the current process.
-  if (!match.matched && live.binaryPresent && live.sha256) {
+  if (!match.matched && live.binaryPresent) {
     return {
       provider,
       driverId,
@@ -1104,16 +1108,16 @@ export function argvFor(
   switch (provider) {
     case "grok": {
       // Headless print path; session + reasoning map to documented Grok Build flags.
-      // Enforce the normalized read-only policy with native tool removal and an
-      // MCP deny rule. Grok may still initialize ambient MCP servers, but the
-      // model cannot call them or expand into subagents/shell/file edits.
+      // Enforce the normalized read-only policy by removing native mutation
+      // tools while retaining provider-native search. Ambient MCP servers may
+      // initialize, but the model cannot call them or spawn subagents/shell edits.
       const argv = ["-p", prompt, "--output-format", "streaming-json"];
       if (options.memory !== "native") argv.push("--no-memory");
       if ((options.sideEffect ?? "read_only") === "read_only") {
         argv.push(
           "--no-subagents",
           "--disallowed-tools",
-          "Agent,search_tool,use_tool,run_terminal_cmd,search_replace",
+          "Agent,run_terminal_cmd,search_replace",
           "--deny",
           "MCPTool(*)"
         );
@@ -1580,13 +1584,16 @@ function createSimpleDriver(
   const executable = options.config.providers[provider].binary;
   const timeoutMs = options.config.timeouts.requestMs;
   const maxOutputBytes = options.config.output.maxBytes;
-  const run = options.processExecutor ?? (async (command, signal) => {
-    // Grok can launch MCP and terminal descendants. Own its process group so a
-    // timeout/cancellation is not considered settled until that group closes.
-    // Other compatibility providers retain their existing leader-only behavior.
-    const completed = provider === "grok"
-      ? await runOwnedProcess(command, { signal })
-      : await runSimpleProcess(command, { signal });
+  const run = options.processExecutor ?? (async (command, signal, processHost) => {
+    if (!processHost) {
+      throw new DriverRuntimeError(
+        "capability_unavailable",
+        "a production provider process requires an invocation process host"
+      );
+    }
+    // Compatibility still owns the complete process group. A provider leader
+    // close is never durable closure proof for Claude, Codex, Grok, or Agy.
+    const completed = await runOwnedProcess(command, processHost.processOptions(signal));
     return {
       exitCode: completed.exitCode,
       signal: completed.signal,
@@ -1708,7 +1715,11 @@ function createSimpleDriver(
               logFile: agyLogFile ?? null
             }),
         cwd: grokXSearchExecutionCwd ?? spec.executionCwd,
-        timeoutMs: media ? Math.max(timeoutMs, 300_000) : timeoutMs,
+        // InvocationRuntime verifies this command against the frozen request
+        // limits. Media operations do not get an implicit longer timeout:
+        // changing it here would make a persisted invocation drift before it
+        // can be authorized to spawn.
+        timeoutMs,
         maxOutputBytes,
         stdin: codexTurn ? "pipe" : "ignore",
         expectedOutputFormat: codexTurn
@@ -1733,17 +1744,23 @@ function createSimpleDriver(
       prepared.set(invocation, command);
       return invocation;
     },
-    async execute(invocation: PreparedInvocation, sink: DriverEventSink, signal: AbortSignal): Promise<DriverRawResult> {
+    async execute(
+      invocation: PreparedInvocation,
+      sink: DriverEventSink,
+      signal: AbortSignal,
+      processHost?: InvocationProcessHost
+    ): Promise<DriverRawResult> {
       const command = prepared.get(invocation as object);
       if (!command || invocation.command !== command) {
         throw new Error("capability_drift: invocation is not owned by the compatibility driver");
       }
       prepared.delete(invocation as object);
       const runtimeIdentity = command.grokXSearchWarnings?.find(
-        warning => warning.code === "grok_x_search_runtime_identity_drift"
+        warning => warning.code === "grok_x_search_runtime_identity_drift" ||
+          warning.code === "grok_x_search_runtime_identity_unavailable"
       )?.details;
-      // Leader process has closed (simple runner). Preserve typed post-run
-      // failures without claiming full provider-tree closure.
+      // The selected runner has returned after its configured process-close
+      // boundary. Preserve typed post-run failures with that closure evidence.
       const failClosed = (
         failure: string | Error,
         stage: "provider_process" | "output_parse" | "session_binding" | "model_verification",
@@ -1754,7 +1771,7 @@ function createSimpleDriver(
           const detail = failure.message.startsWith(prefix)
             ? failure.message.slice(prefix.length)
             : failure.message;
-          throwDriverFailureWithConfirmedProcessClose(new DriverRuntimeError(
+          throw new DriverRuntimeError(
             failure.code,
             detail,
             Object.freeze({
@@ -1763,7 +1780,7 @@ function createSimpleDriver(
               ...(reason ? { reason } : {}),
               ...(runtimeIdentity ? { identity: runtimeIdentity } : {})
             })
-          ));
+          );
         }
         const message = failure instanceof Error ? failure.message : failure;
         const separator = message.indexOf(":");
@@ -1781,13 +1798,13 @@ function createSimpleDriver(
             code: { value: "provider_failure", enumerable: false },
             details: { value: Object.freeze({ stage, ...(reason ? { reason } : {}) }), enumerable: false }
           });
-          throwDriverFailureWithConfirmedProcessClose(error);
+          throw error;
         }
         const code = allowedCodes.has(candidate as DriverRuntimeErrorCode)
           ? candidate as DriverRuntimeErrorCode
           : "provider_failure";
         const detail = separator > 0 ? message.slice(separator + 1).trim() : message;
-        throwDriverFailureWithConfirmedProcessClose(new DriverRuntimeError(
+        throw new DriverRuntimeError(
           code,
           detail || "compatibility provider execution failed",
           Object.freeze({
@@ -1795,7 +1812,7 @@ function createSimpleDriver(
             ...(reason ? { reason } : {}),
             ...(runtimeIdentity ? { identity: runtimeIdentity } : {})
           })
-        ));
+        );
       };
       if (command.codexTurn) {
         const executor = options.codexAppServerTurnExecutor;
@@ -1811,7 +1828,8 @@ function createSimpleDriver(
           cwd: command.cwd,
           requestTimeoutMs: command.timeoutMs,
           maxOutputBytes: command.maxOutputBytes ?? maxOutputBytes,
-          signal
+          signal,
+          ...(processHost ? { processHost } : {})
         });
         // A resolved turn executor is the close certificate for its native
         // process. Preserve that proof if downstream event persistence or
@@ -1858,7 +1876,7 @@ function createSimpleDriver(
       ): Promise<SimpleCompletedProcess> => {
         let attemptCompleted: SimpleCompletedProcess;
         try {
-          attemptCompleted = await run(attemptCommand, signal);
+          attemptCompleted = await run(attemptCommand, signal, processHost);
         } catch (error) {
           readAndClearAgyCaptureLog(attemptCommand.agyLogFile);
           if (runtimeIdentity) {
@@ -1899,14 +1917,9 @@ function createSimpleDriver(
         }
         return attemptCompleted;
       };
-      const now = options.now ?? Date.now;
-      const executionStartedAtMs = now();
       const completed = await runAttempt(command);
       const operationId = command.operationId;
       if (command.grokXSearch) {
-        let activeCommand = command;
-        let activeCompleted = completed;
-        let retriedMissingNativeCall = false;
         const assertSuccessfulExit = (attemptCompleted: SimpleCompletedProcess): void => {
           if (attemptCompleted.exitCode === 0) return;
           const detail = (attemptCompleted.stderr || attemptCompleted.stdout || "").trim().slice(0, 2_000);
@@ -1917,88 +1930,41 @@ function createSimpleDriver(
             "nonzero_exit"
           );
         };
-        const normalizeAttempt = (
-          attemptCommand: typeof command,
-          attemptCompleted: SimpleCompletedProcess
-        ) => {
-          const binding = attemptCommand.grokXSearch!;
-          const trace = verifyGrokCompatXSearchTrace(
-            binding,
-            attemptCommand.cwd,
-            binding.sessionId,
-            options.grokXSearchTraceRoot
-          );
+        const normalizeAttempt = (attemptCompleted: SimpleCompletedProcess) => {
+          const binding = command.grokXSearch!;
           const terminal = parseGrokCompatXSearchTerminal(attemptCompleted.stdout, binding);
           const parsed = normalizeGrokCompatXSearchTerminal(terminal, binding);
-          assertGrokCompatXSearchResultWithinTrace(parsed.result, binding, trace);
           assertGrokCompatXSearchHasSources(parsed.result);
-          return parsed.result;
+          return parsed;
         };
-        let normalized;
-        assertSuccessfulExit(activeCompleted);
-        try {
-          normalized = normalizeAttempt(activeCommand, activeCompleted);
-        } catch (error) {
-          const retryable = error instanceof DriverRuntimeError &&
-            error.details?.reason === "native_call_count_mismatch";
-          const remainingMs = command.timeoutMs - (now() - executionStartedAtMs);
-          if (!retryable || remainingMs <= 0) {
-            failClosed(
-              error instanceof Error ? error : new Error("protocol_incompatible: invalid Grok X-search evidence"),
-              "output_parse"
-            );
-          }
-          const retryBinding = bindGrokCompatXSearch(
-            {
-              query: command.grokXSearch.query,
-              limit: command.grokXSearch.limit
-            },
-            randomUUID()
-          );
-          activeCommand = {
-            ...command,
-            argv: argvForGrokCompatXSearch(retryBinding),
-            timeoutMs: remainingMs,
-            startedAtMs: now(),
-            grokXSearch: retryBinding
-          };
-          retriedMissingNativeCall = true;
-          activeCompleted = await runAttempt(activeCommand);
-          assertSuccessfulExit(activeCompleted);
+        assertSuccessfulExit(completed);
+        const normalized = (() => {
           try {
-            normalized = normalizeAttempt(activeCommand, activeCompleted);
-          } catch (retryError) {
-            failClosed(
-              retryError instanceof Error
-                ? retryError
-                : new Error("protocol_incompatible: invalid Grok X-search evidence"),
+            return normalizeAttempt(completed);
+          } catch (error) {
+            return failClosed(
+              error instanceof Error
+                ? error
+                : new Error("protocol_incompatible: invalid Grok X-search output"),
               "output_parse"
             );
           }
-        }
-        const text = JSON.stringify(normalized);
+        })();
+        const text = JSON.stringify(normalized.result);
         const publicResult: ProviderPublicResult = Object.freeze({
           provider,
           driverId,
           operationId,
           text,
-          structured: normalized,
-          nativeSessionId: activeCommand.grokXSearch!.sessionId,
+          structured: normalized.result,
+          ...(normalized.terminalSessionId
+            ? { nativeSessionId: normalized.terminalSessionId }
+            : {}),
           warnings: Object.freeze([
             ...(command.grokXSearchWarnings ?? []),
-            ...(retriedMissingNativeCall
-              ? [{
-                  code: "grok_x_search_native_retry",
-                  message: "Retried once within the original request timeout after the first trace contained no native X-search call."
-                }]
-              : []),
             {
               code: "grok_x_search_experimental",
-              message: "Experimental native X search verified against a bounded same-parameter query-bound backend fan-out; the CLI trace does not expose per-result tool provenance."
-            },
-            {
-              code: "grok_x_search_live_evidence",
-              message: `Accepted positive=${GROK_COMPAT_X_SEARCH_POSITIVE_EVIDENCE_SHA256} negative=${GROK_COMPAT_X_SEARCH_NEGATIVE_EVIDENCE_SHA256}.`
+              message: "Experimental native X search validates the requested query, result limit, and returned X status URLs at the Gateway boundary."
             }
           ])
         });
@@ -2006,11 +1972,15 @@ function createSimpleDriver(
           value: Object.freeze({
             operationId,
             text,
-            structured: normalized,
-            nativeSessionId: activeCommand.grokXSearch!.sessionId
+            structured: normalized.result,
+            ...(normalized.terminalSessionId
+              ? { nativeSessionId: normalized.terminalSessionId }
+              : {})
           }),
           events: Object.freeze([]),
-          nativeSessionId: activeCommand.grokXSearch!.sessionId
+          ...(normalized.terminalSessionId
+            ? { nativeSessionId: normalized.terminalSessionId }
+            : {})
         });
         results.set(raw, publicResult);
         return raw;

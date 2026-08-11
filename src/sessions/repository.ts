@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 
@@ -109,7 +109,9 @@ function assertAllowed(sensitivity: CreatePersistentSessionInput["sensitivity"])
   }
 }
 
-function nativeId(session: PersistentSession): string | undefined {
+function nativeId(
+  session: Pick<PersistentSession, "provider" | "nativeSessionId" | "nativeConversationId">
+): string | undefined {
   return session.provider === "codex" || session.provider === "agy"
     ? session.nativeConversationId
     : session.nativeSessionId;
@@ -119,6 +121,58 @@ function assertContinuable(session: PersistentSession): void {
   if (session.state !== "active" || !session.nativeIdentityVerified || !nativeId(session)) {
     throw new SessionError("session_continuation_unavailable");
   }
+}
+
+function sameSourceIdentity(current: PersistentSession, leased: PersistentSession): boolean {
+  return current.gatewaySessionId === leased.gatewaySessionId &&
+    current.provider === leased.provider &&
+    current.workspaceIdentity === leased.workspaceIdentity &&
+    current.providerFingerprint === leased.providerFingerprint &&
+    current.nativeSessionId === leased.nativeSessionId &&
+    current.nativeConversationId === leased.nativeConversationId;
+}
+
+function continuationLeaseName(source: Pick<PersistentSession, "provider" | "workspaceIdentity">): string {
+  return `session-continue:${source.provider}:${source.workspaceIdentity}`;
+}
+
+function continuationLeaseOwnerPrefix(source: Pick<PersistentSession, "gatewaySessionId">): string {
+  return `session:${createHash("sha256").update(source.gatewaySessionId).digest("hex")}:`;
+}
+
+function continuationLeaseOwner(source: Pick<PersistentSession, "gatewaySessionId">, nonce: string): string {
+  return `${continuationLeaseOwnerPrefix(source)}${nonce}`;
+}
+
+function isSourceBoundContinuationLease(lease: Lease, source: PersistentSession): boolean {
+  const prefix = continuationLeaseOwnerPrefix(source);
+  return lease.name === continuationLeaseName(source) &&
+    lease.owner.startsWith(prefix) &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(lease.owner.slice(prefix.length));
+}
+
+function forkChildCommitment(session: PersistentSession): string {
+  return JSON.stringify({
+    version: session.version,
+    gatewaySessionId: session.gatewaySessionId,
+    provider: session.provider,
+    driverId: session.driverId,
+    nativeSessionId: session.nativeSessionId ?? null,
+    nativeConversationId: session.nativeConversationId ?? null,
+    nativeIdentityVerified: session.nativeIdentityVerified,
+    workspaceIdentity: session.workspaceIdentity,
+    modelPolicy: session.modelPolicy,
+    requestedModel: session.requestedModel,
+    actualModel: session.actualModel,
+    effort: session.effort,
+    executionAccessProfile: session.executionAccessProfile,
+    policyRevision: session.policyRevision,
+    providerFingerprint: session.providerFingerprint,
+    origin: session.origin,
+    contextManifestId: session.contextManifestId ?? null,
+    state: session.state,
+    closedAt: session.closedAt ?? null
+  });
 }
 
 export class SessionRepository {
@@ -213,8 +267,8 @@ export class SessionRepository {
       if (!session) throw new SessionError("session_continuation_unavailable");
       assertContinuable(session);
       const lease = transaction.acquireLease(
-        `session-continue:${session.provider}:${session.workspaceIdentity}`,
-        owner,
+        continuationLeaseName(session),
+        continuationLeaseOwner(session, owner),
         ttlMs
       );
       if (!lease) throw new SessionError("session_busy");
@@ -260,15 +314,21 @@ export class SessionRepository {
   }
 
   commitContinuationNativeIdentity(
-    lease: Lease,
-    gatewaySessionId: string,
+    continuation: AcquiredSessionContinuation,
     identity: { nativeSessionId?: string; nativeConversationId?: string; verified: boolean }
   ): PersistentSession {
-    if (!TokenSchema.safeParse(gatewaySessionId).success) throw new SessionError("session_not_found");
     try {
       return this.store[SESSION_EVENT_STATE_ACCESS](({ database, transaction, nowIso }) => {
-        transaction.assertLease(lease);
-        return this.updateInDatabase(database, gatewaySessionId, nowIso, session => {
+        const leasedSource = StoredSessionSchema.parse(continuation.session);
+        transaction.assertLease(continuation.lease);
+        if (!isSourceBoundContinuationLease(continuation.lease, leasedSource)) {
+          throw new SessionError("session_continuation_unavailable", "continuation lease does not belong to the source session");
+        }
+        return this.updateInDatabase(database, leasedSource.gatewaySessionId, nowIso, session => {
+          assertContinuable(session);
+          if (!sameSourceIdentity(session, leasedSource)) {
+            throw new SessionError("session_continuation_unavailable", "continuation source session changed before commit");
+          }
           if ((identity.nativeSessionId && session.nativeSessionId &&
                identity.nativeSessionId !== session.nativeSessionId) ||
               (identity.nativeConversationId && session.nativeConversationId &&
@@ -287,6 +347,79 @@ export class SessionRepository {
             lastUsedAt: nowIso
           };
         });
+      });
+    } catch (error) {
+      if (error instanceof StateStoreError && error.code === "stale_lease") {
+        throw new SessionError("session_busy", "continuation lease is stale", undefined, { cause: error });
+      }
+      throw error;
+    }
+  }
+
+  commitFork(
+    continuation: AcquiredSessionContinuation,
+    target: CreatePersistentSessionInput
+  ): PersistentSession {
+    try {
+      return this.store[SESSION_EVENT_STATE_ACCESS](({ database, transaction, nowIso }) => {
+        const leasedSource = StoredSessionSchema.parse(continuation.session);
+        const parsedTarget = CreateSessionSchema.parse(target);
+        assertAllowed(parsedTarget.sensitivity);
+        const gatewaySessionId = parsedTarget.gatewaySessionId;
+        if (!gatewaySessionId) {
+          throw new SessionError("session_state_invalid", "fork child requires a deterministic Gateway session id");
+        }
+        transaction.assertLease(continuation.lease);
+        if (!isSourceBoundContinuationLease(continuation.lease, leasedSource)) {
+          throw new SessionError("session_continuation_unavailable", "fork lease does not belong to the source session");
+        }
+        const sourceRow = row(database, leasedSource.gatewaySessionId);
+        if (!sourceRow) throw new SessionError("session_continuation_unavailable");
+        const currentSource = parseRow(sourceRow);
+        assertContinuable(currentSource);
+        if (!sameSourceIdentity(currentSource, leasedSource)) {
+          throw new SessionError("session_continuation_unavailable", "fork source session changed before commit");
+        }
+        if (parsedTarget.provider !== currentSource.provider ||
+            !parsedTarget.nativeIdentityVerified ||
+            !nativeId(parsedTarget) ||
+            nativeId(parsedTarget) === nativeId(currentSource)) {
+          throw new SessionError("session_continuation_unavailable", "fork child identity is unavailable or invalid");
+        }
+        const { sensitivity: _sensitivity, ...targetIdentity } = parsedTarget;
+        const child = StoredSessionSchema.parse({
+          version: 1,
+          ...targetIdentity,
+          gatewaySessionId,
+          state: "active",
+          createdAt: nowIso,
+          lastUsedAt: nowIso
+        });
+        const existing = row(database, gatewaySessionId);
+        if (existing) {
+          const persisted = parseRow(existing);
+          if (forkChildCommitment(persisted) !== forkChildCommitment(child)) {
+            throw new SessionError("session_state_invalid", "fork child session id conflicts with a different identity");
+          }
+          return persisted;
+        }
+        try {
+          database.prepare(`
+            INSERT INTO sessions(
+              gateway_session_id, payload_json, updated_at, provider, workspace_identity, state, last_used_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            gatewaySessionId, JSON.stringify(child), nowIso, child.provider,
+            child.workspaceIdentity, child.state, child.lastUsedAt
+          );
+        } catch (error) {
+          if (!/constraint/i.test(error instanceof Error ? error.message : String(error))) throw error;
+          const persistedRow = row(database, gatewaySessionId);
+          const persisted = persistedRow ? parseRow(persistedRow) : undefined;
+          if (persisted && forkChildCommitment(persisted) === forkChildCommitment(child)) return persisted;
+          throw new SessionError("session_state_invalid", "fork child session id conflicts with a different identity", undefined, { cause: error });
+        }
+        return Object.freeze(structuredClone(child));
       });
     } catch (error) {
       if (error instanceof StateStoreError && error.code === "stale_lease") {

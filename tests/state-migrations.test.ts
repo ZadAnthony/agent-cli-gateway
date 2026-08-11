@@ -473,7 +473,7 @@ describe("StateStore migrations", () => {
     }
   });
 
-  it("backfills and prunes retention for every legacy standalone idempotency key", () => {
+  it("backfills retention metadata for every legacy standalone idempotency key", () => {
     const directory = createFixtureDirectory();
     const path = join(directory, "state.sqlite");
     const database = createV1(path);
@@ -484,21 +484,17 @@ describe("StateStore migrations", () => {
     database.prepare("INSERT INTO idempotency_keys VALUES ('standalone-key', 'standalone-request', 'standalone-job')").run();
     database.close();
 
-    let now = NOW;
-    const store = StateStore.open({ path, clock: () => new Date(now) });
+    const store = StateStore.open({ path, clock: () => new Date(NOW) });
     try {
       expect(inspectStateRows(path, "idempotency_keys")[0]).toMatchObject({
         created_at_ms: Date.parse(NOW),
         retain_until_ms: Date.parse("2026-08-10T00:00:00.000Z")
       });
-      now = "2026-08-11T00:00:00.000Z";
-      expect(store.pruneRouteConsumptionMarkers(10)).toBe(0);
-      expect(inspectStateRows(path, "idempotency_keys")).toEqual([]);
       expect(inspectStateRows(path, "jobs")).toHaveLength(1);
     } finally {
       store.close();
     }
-    StateStore.open({ path, clock: () => new Date(now) }).close();
+    StateStore.open({ path, clock: () => new Date(NOW) }).close();
   });
 
   it("propagates automatic migration canaries and leaves v1 unmodified", () => {

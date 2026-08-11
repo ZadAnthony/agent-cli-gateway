@@ -1,41 +1,19 @@
-import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { normalizeGatewayConfig } from "../src/config/schema.js";
 import { normalizeJobEvent } from "../src/events/normalize.js";
 import { EventRepository } from "../src/events/repository.js";
 import { JobRepository } from "../src/jobs/repository.js";
-import type { CommandRunner } from "../src/providers/base.js";
 import { SessionRepository } from "../src/sessions/repository.js";
 import { SessionService, type CreatePersistentSessionInput } from "../src/sessions/service.js";
-import { SessionStore } from "../src/sessions/store.js";
 import { StateStore } from "../src/state/store.js";
 import { createFixtureDirectory, inspectStateRows, openFixtureStateStore } from "../src/state/testing.js";
-import { callRequestTool } from "../src/tools/requestTools.js";
-import type { CompletedProcess, PreparedCommand } from "../src/types.js";
 
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
 const WORKSPACE = `sha256:${"a".repeat(64)}`;
 const FINGERPRINT = `sha256:${"f".repeat(64)}`;
-
-function completed(command: PreparedCommand, stdout = "ok"): CompletedProcess {
-  return {
-    command,
-    exitCode: 0,
-    signal: null,
-    stdout,
-    stderr: "",
-    stdoutTruncated: false,
-    stderrTruncated: false,
-    durationMs: 1,
-    timedOut: false
-  };
-}
 
 function session(overrides: Partial<CreatePersistentSessionInput> = {}): CreatePersistentSessionInput {
   return {
@@ -175,71 +153,6 @@ describe("Task 11 important event regressions", () => {
 });
 
 describe("Task 11 important session regressions", () => {
-  it("persists a successful fresh Antigravity run as unverified Gateway-created state", async () => {
-    const fixture = openFixtureStateStore();
-    const artifactBaseDir = await mkdtemp(join(tmpdir(), "task11-agy-fresh-"));
-    try {
-      const service = new SessionService(new SessionRepository(fixture.store));
-      const sessionStore = new SessionStore(service);
-      const result = await callRequestTool("agy_request", { prompt: "fresh" }, {
-        artifactBaseDir,
-        runner: async command => completed(command),
-        sessionStore
-      });
-      expect(result.isError).toBeUndefined();
-      const latest = service.repository.findLatest(
-        "agy",
-        `sha256:${createHash("sha256").update(process.cwd(), "utf8").digest("hex")}`
-      );
-      expect(latest).toMatchObject({
-        provider: "agy",
-        origin: "gateway_created",
-        nativeIdentityVerified: false
-      });
-      expect(() => service.requireContinuable(latest!.gatewaySessionId))
-        .toThrowError(expect.objectContaining({ code: "session_continuation_unavailable" }));
-    } finally {
-      await rm(artifactBaseDir, { recursive: true, force: true });
-      fixture.close();
-    }
-  });
-
-  it("persists caller-supplied Claude ids as known native and rejects output identity mismatch", async () => {
-    const fixture = openFixtureStateStore();
-    const artifactBaseDir = await mkdtemp(join(tmpdir(), "task11-claude-known-"));
-    try {
-      const service = new SessionService(new SessionRepository(fixture.store));
-      const sessionStore = new SessionStore(service);
-      const runner: CommandRunner = async command => completed(command, "plain result");
-      const known = await callRequestTool("claude_request", {
-        prompt: "resume", sessionId: "caller-native"
-      }, { artifactBaseDir, runner, sessionStore });
-      expect(known.isError).toBeUndefined();
-      const persisted = service.repository.findLatest(
-        "claude",
-        `sha256:${createHash("sha256").update(process.cwd(), "utf8").digest("hex")}`
-      );
-      expect(persisted).toMatchObject({
-        nativeSessionId: "caller-native",
-        nativeIdentityVerified: true,
-        origin: "known_native"
-      });
-
-      const mismatch = await callRequestTool("claude_request", {
-        prompt: "resume", sessionId: "caller-native", outputFormat: "json"
-      }, {
-        artifactBaseDir,
-        runner: async command => completed(command, JSON.stringify({ session_id: "different-native", result: "x" })),
-        sessionStore
-      });
-      expect(mismatch.isError).toBe(true);
-      expect(inspectStateRows(fixture.databasePath, "sessions")).toHaveLength(1);
-    } finally {
-      await rm(artifactBaseDir, { recursive: true, force: true });
-      fixture.close();
-    }
-  });
-
   it("accepts only the normalized execution access-profile allowlist", () => {
     const fixture = openFixtureStateStore();
     try {

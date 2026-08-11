@@ -29,6 +29,10 @@ export function defaultConfigPath(
   return join(xdgConfigHome, "agent-cli-gateway", "config.json");
 }
 
+/**
+ * Preserve the v0.1 XDG data location so an in-place upgrade continues to
+ * open the existing state database and its job/session history.
+ */
 export function defaultStateDirectory(env: NodeJS.ProcessEnv = process.env): string {
   const dataHome = env.XDG_DATA_HOME ? expandHomePath(env.XDG_DATA_HOME) : join(homedir(), ".local", "share");
   return join(dataHome, "agent-cli-gateway", "state");

@@ -5,13 +5,13 @@
 Run the check from the same environment that starts your MCP client:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz' doctor
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz' doctor
 ```
 
 For machine-readable output:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz' doctor --json
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz' doctor --json
 ```
 
 Each provider is reported independently. One missing or logged-out CLI should
@@ -24,7 +24,7 @@ separate checks.
 - Install Node.js 22.13.0 or newer.
 - Prefer the pinned GitHub Release asset `npx` MCP configuration from README.
 - For a global installation, run
-  `npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz'`.
+  `npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz'`.
 - If installed globally, confirm the npm global bin directory is on the MCP
   client's `PATH`.
 
@@ -43,13 +43,36 @@ or login environment from an interactive shell.
 The Gateway deliberately forwards a limited environment rather than copying
 every shell variable into provider processes.
 
+## A provider CLI was upgraded while the Gateway is running
+
+For a changed configured executable, `PATH` target, or symlink target, send a
+new request: the resident Gateway observes the executable before routing and
+refreshes that provider automatically. It does not need a restart merely to
+adopt a compatible CLI upgrade.
+
+Finish the CLI upgrade before submitting work. The Gateway checks the provider
+entrypoint but does not lock or copy the externally managed installation. If an
+installer changes the entrypoint or adjacent package files concurrently with
+the final worker-authority check or OS exec, the in-flight request may use the
+already-resolved generation, observe the replacement, or fail with a normal
+OS/provider compatibility error. Retry after the upgrade completes; the next
+new request observes the installed entrypoint.
+
+This does **not** reload the configuration file or import a `PATH` change made
+to a different shell after the MCP client started; restart the MCP client for
+those changes. If the refreshed CLI is incompatible, the new request returns a
+typed availability error. Queued jobs keep their original binding and can end
+as `incompatible` before a provider process is started; submit a new request
+after resolving the CLI/driver issue rather than expecting the queued job to
+be rebound.
+
 ## A provider is unavailable
 
 Check `doctor --json` for the first failed readiness stage:
 
 - `binary`: install the CLI or correct its configured path;
 - `authentication`: use the provider's own login command;
-- `catalog` or `model`: remove an invalid explicit model or refresh the CLI;
+- `catalog` or `model`: remove an invalid model passed on the invocation or refresh the CLI;
 - `policy`: adjust only the narrow policy that the requested operation needs;
 - `requestEligibility`: follow the attached remediation.
 
@@ -57,7 +80,7 @@ Check `doctor --json` for the first failed readiness stage:
 run. It does not mean other providers are unavailable, and the Gateway does not
 silently switch a manually selected provider.
 
-When no exact model is configured, `requestedModel: "unknown"` may coexist with
+When an invocation does not request an exact model, `requestedModel: "unknown"` may coexist with
 `requestEligibility: "eligible"` because the provider's default model is still
 usable.
 
@@ -119,15 +142,21 @@ Supported one-shot media operation names are:
 ## `grok_x_search` is not listed
 
 X search is Experimental and off by default. Enable the exact normalized
-operation id `grok.x_search` in `tools.enabled`; the facade name
+operation id `grok.x_search` in `tools.experimental`; the facade name
 `grok_x_search` is not a valid opt-in id.
 
-A call can still return `capability_unavailable` when runtime identity or the
-required native trace cannot be verified. A successful result must prove
-a bounded fan-out of one to three native `x_search` calls from one model action.
-Every call must preserve the same query and effective Latest mode, with the same
-positive limit no greater than requested. Additional or divergent calls fail
-closed, and normalized results must contain schema-valid X status URLs.
+`grok.x_search` is currently unavailable in strict product mode because it has
+no independent accepted strict X-search evidence; the Grok CLI `0.2.106`
+compatibility qualification baseline does not make it strict-capable. A
+compatibility call can still return `capability_unavailable` when
+isolated-context preparation fails. In compatibility mode, runtime version/SHA
+drift is a warning rather than a normal success gate. Each request uses a fresh
+Gateway-issued session and validates the bound query and limit, non-empty
+structured X status URLs, zero process exit, and the configured timeout/output
+cap at the Gateway boundary. It does not require a provider-private trace,
+native fan-out, or trace-derived result capacity; the retained trace parser is
+maintainer-only and cannot trigger a retry. This is high-availability boundary
+validation, not end-to-end native provenance.
 
 ## A durable job does not resume after restart
 
@@ -143,11 +172,12 @@ driver evidence.
 Inspect `job_status` and `job_result`. `job_events` is available on the optional
 full MCP surface.
 
-## Local state or artifacts use the wrong directory
+## Local state uses the wrong directory
 
-Set `stateBaseDir` and `artifactBaseDir` to user-writable locations. The Gateway
-does not currently delete data automatically by age. Stop all Gateway
-processes before manually removing those directories.
+Set `stateBaseDir` to a user-writable location. The Gateway does not currently
+delete data automatically by age. Stop all Gateway processes before manually
+removing that directory. `artifactBaseDir` is not a current configuration
+setting and should be removed from older configuration files.
 
 Provider CLIs and provider services keep data under their own policies; deleting
 Gateway files does not delete provider-side data.

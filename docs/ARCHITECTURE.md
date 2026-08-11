@@ -22,7 +22,7 @@ MCP client
           -> strict: exact-fingerprinted accepted baseline
           -> compatibility: current-CLI adapter with explicit fail-closed proofs
           -> local CLI process
-            -> structurally allowlisted public result + artifacts + session metadata
+            -> structurally allowlisted public result + session metadata
 ```
 
 Default installs use compatibility mode; strict mode requires the accepted
@@ -91,22 +91,29 @@ Ready providers can add typed provider tools:
 - `agy_resume_conversation`
 
 The exact list depends on discovered provider readiness. `grok_x_search` is
-Experimental. Exact normalized `grok.x_search` opt-in is
-required for registration. The compatibility driver then pins the accepted
-Grok CLI identity as a warning baseline, emits a closed schema and isolated
-session, and verifies the persisted provider trace before normalization.
-Strict mode retains exact identity binding. The canonical caller cwd remains
-part of the request identity, while the provider process runs from a private
-Gateway-owned context directory. The operation fails closed if that directory
-is equal to or nested within the canonical caller workspace. This separation
-is not an OS sandbox and cannot exclude global or provider-defined ancestor
-context. A bounded fan-out of one to three same-parameter native `x_search`
-backend calls may appear; any excessive fan-out, mismatched query/limit/mode,
-other tool call, missing trace, or non-X status source fails closed. Only a
-trace with zero native calls may trigger one fresh-session retry, and only
-while the original timeout has positive time remaining. A successful retry
-adds `grok_x_search_native_retry` to the public warnings. The operation remains
-Experimental rather than Stable.
+Experimental. Exact normalized `grok.x_search` opt-in is required for
+registration. The compatibility driver emits version/SHA identity drift as a
+warning. The Grok CLI `0.2.106` X-search qualification baseline is
+compatibility-only; strict product X search is currently unavailable because no
+independent accepted strict X-search evidence exists. For each X-search request,
+the driver mints a fresh Gateway-issued session, uses a closed structured-output
+schema, and validates the bound query and limit plus non-empty unique HTTPS X
+status URLs. The canonical caller cwd remains part of request identity, while
+the provider process runs from a private Gateway-owned context directory. The
+operation fails closed if that directory is equal to or nested within the
+canonical caller workspace. This separation is not an OS sandbox and cannot
+exclude global or provider-defined ancestor context. A zero process exit within
+the configured timeout and output cap is required.
+
+The normal compatibility path does not pin a provider `--model` or require a
+provider-private trace, native fan-out, or trace-derived result capacity for
+success. A retained trace parser is maintainer-only; its availability or
+contents do not affect normal success or trigger a retry. This is
+high-availability boundary validation, not end-to-end native provenance. The
+operation remains Experimental rather than Stable.
+X search uses provider-default-model execution. Sessionless direct structured
+output does not manufacture a native continuation identity; only an echoed,
+matching bound session id is persisted as verified.
 
 Tool registration is driven by normalized operation descriptors. A provider
 compatibility facade exists only while its normalized operation is registered.
@@ -154,7 +161,7 @@ Rules:
 - Close or null stdin unless the transport requires stdin.
 - Enforce wall-clock timeout and output byte caps.
 - Return bounded, normalized public projections; never persist raw stdout,
-  stderr, argv, environment, cwd, or provider envelopes in Gateway artifacts.
+  stderr, argv, environment, cwd, or provider envelopes in Gateway durable state.
 - Keep provider execution locks quarantined unless resolution or trusted
   typed process-close evidence proves all owned processes have closed.
 
@@ -204,20 +211,6 @@ conversation leases, restart-safe sessions, and monotonic bounded event
 cursors. Two independent stdio processes can share one database without
 duplicating idempotent provider execution. Ambiguous post-spawn ownership ends
 as `orphan_process_unknown` and keeps locks quarantined.
-
-### Artifact Store
-
-Default artifact root:
-
-```text
-~/.local/share/agent-cli-gateway/runs/YYYY-MM-DD/<requestId>/
-  manifest.json
-  normalized-result.json
-  artifacts/
-```
-
-The exact files depend on the normalized public result. Raw prompts, commands,
-stdout, stderr, private protocol fields, and unknown envelopes are excluded.
 
 ## Error Taxonomy
 

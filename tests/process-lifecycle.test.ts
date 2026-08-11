@@ -8,11 +8,13 @@ import { describe, expect, it, vi } from "vitest";
 import { JobRepository } from "../src/jobs/repository.js";
 import { JobWorker } from "../src/jobs/worker.js";
 import { defaultGatewayConfig } from "../src/config/schema.js";
+import { ExecutionService, type ExecutionCreateRequest } from "../src/execution/service.js";
+import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
+import { driverEnforcementMatrix } from "../src/policy/enforcementMatrix.js";
 import { runOwnedProcess } from "../src/process/runner.js";
+import { createGatewayRouterAuthority } from "../src/routing/planStore.js";
+import type { RouterPlanInput } from "../src/routing/types.js";
 import { openFixtureStateStore } from "../src/state/testing.js";
-import { callJobTool } from "../src/tools/jobTools.js";
-import { callRequestTool } from "../src/tools/requestTools.js";
-import type { CompletedProcess, PreparedCommand } from "../src/types.js";
 
 async function waitForFile(path: string, timeoutMs = 2_000): Promise<string> {
   const deadline = Date.now() + timeoutMs;
@@ -45,12 +47,79 @@ async function within<T>(promise: Promise<T>, timeoutMs = 1_000): Promise<T> {
   }
 }
 
-async function canonicalJob(repository: JobRepository, suffix: string) {
-  const result = await callJobTool("job_start", {
-    toolName: "codex_exec", arguments: { prompt: suffix }, idempotencyKey: `lifecycle-${suffix}`
-  }, { jobRepository: repository, config: defaultGatewayConfig() });
-  if (result.isError || result.content[0]?.type !== "text") throw new Error("canonical job creation failed");
-  return repository.get(String((JSON.parse(result.content[0].text) as { jobId: string }).jobId))!;
+const lifecycleConfig = defaultGatewayConfig();
+const lifecyclePolicy = normalizeExecutionPolicy({
+  gatewayPersistenceMode: "durable",
+  sideEffect: "read_only",
+  memory: "disabled"
+}, { provider: "codex" });
+
+function lifecycleRouting(input: ExecutionCreateRequest, requestHash: string): RouterPlanInput {
+  return {
+    requestHash,
+    catalogRevision: "lifecycle-catalog",
+    policyRevision: "lifecycle-policy",
+    requestedPlanStorage: "process_local",
+    candidates: [{
+      provider: "codex",
+      operationId: "codex.request",
+      driverId: "codex.exec_review",
+      availability: "available",
+      maturity: "stable",
+      driverMaturity: "stable",
+      disposition: "exposed",
+      registered: true,
+      authentication: "ready",
+      requestedModelEligibility: "eligible",
+      inputModalities: ["text"],
+      operationRequirements: { sideEffect: "read_only", workspaceScope: "workspace", networkDomains: [], tools: [] },
+      policyDescriptor: driverEnforcementMatrix["codex.exec_review"].descriptor,
+      nativeFallbackControl: "verified_absent",
+      actualModelVerification: true,
+      uniqueCapabilityFit: 1,
+      taskAffinity: 1,
+      quality: 0.5,
+      speed: 0.5
+    }],
+    policy: input.policy,
+    requiredInputModalities: ["text"],
+    modelPolicy: input.modelPolicy,
+    preference: "balanced",
+    originProvider: "codex",
+    offloadPolicy: "allow_primary",
+    allowedProviders: ["codex"],
+    deniedProviders: [],
+    experimentalOperationOptIns: []
+  };
+}
+
+function canonicalJob(repository: JobRepository, suffix: string) {
+  const authority = createGatewayRouterAuthority({
+    routerRevision: "lifecycle-router",
+    providerOrder: lifecycleConfig.routing.providerOrder,
+    costClasses: lifecycleConfig.routing.costClasses
+  });
+  const service = new ExecutionService({
+    repository,
+    config: lifecycleConfig,
+    ...authority,
+    routing: lifecycleRouting,
+    driverBinding: () => ({
+      descriptorHash: "lifecycle-descriptor",
+      discoveryRevision: "lifecycle-discovery",
+      evidenceHashes: ["lifecycle-evidence"]
+    })
+  });
+  return service.createJob({
+    requestId: `lifecycle-${suffix}`,
+    publicOperation: "job_start",
+    responseMode: "async",
+    route: { mode: "manual", provider: "codex", operationId: "codex.request" },
+    arguments: { prompt: suffix },
+    policy: lifecyclePolicy,
+    modelPolicy: "provider_default",
+    idempotencyKey: `lifecycle-${suffix}`
+  }).job;
 }
 
 describe("owned process lifecycle", () => {
@@ -170,67 +239,6 @@ describe("owned process lifecycle", () => {
       killGroup(pid);
       fixture.close();
       await rm(directory, { recursive: true, force: true });
-    }
-  });
-
-  it("uses CompletedProcess close evidence to confirm production-shaped cancellation despite a tool error", async () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const repository = new JobRepository(fixture.store);
-      const job = await canonicalJob(repository, "completed-process-close-evidence");
-      const claim = repository.claimQueued(job.jobId, "dispatcher-completed-process-close-evidence");
-      if (!claim) throw new Error("job was not claimable");
-      const worker = new JobWorker(repository, {
-        ownerId: "worker-completed-process-close-evidence",
-        execute: async context => {
-          const toolResult = await callRequestTool(
-            context.operation.requestToolName,
-            context.operation.arguments,
-            {
-              config: defaultGatewayConfig(),
-              runner: async (command: PreparedCommand): Promise<CompletedProcess> => {
-                expect(await context.authorizeProviderSpawn()).toBe(true);
-                context.recordSpawnedProcess({
-                  pid: 4242,
-                  pgid: 4242,
-                  executableRealpath: process.execPath,
-                  startIdentity: "synthetic-already-closed-process"
-                });
-                repository.requestCancellation(job.jobId, claim.fence);
-                return {
-                  command,
-                  exitCode: 2,
-                  signal: null,
-                  stdout: "",
-                  stderr: "synthetic provider failure",
-                  stdoutTruncated: false,
-                  stderrTruncated: false,
-                  durationMs: 1,
-                  timedOut: false,
-                  termination: {
-                    nativeInterruptAttempted: false,
-                    termSent: false,
-                    killSent: false,
-                    closeConfirmed: true
-                  }
-                };
-              },
-              onProcessSettled: run => {
-                if (run.termination?.closeConfirmed === true) context.recordProcessCloseConfirmed();
-              }
-            }
-          );
-          if (toolResult.isError) throw new Error("provider request failed");
-          return toolResult;
-        }
-      });
-
-      const result = await within(worker.run(job.jobId, claim.fence));
-
-      expect(result).toMatchObject({ state: "cancelled", terminationConfirmed: true });
-      expect(repository.locksFor(job.jobId)).toEqual([]);
-    } finally {
-      fixture.close();
     }
   });
 

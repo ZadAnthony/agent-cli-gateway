@@ -14,7 +14,7 @@ export interface InitConfigResult {
 }
 
 function publicConfigTemplate(): Record<string, unknown> {
-  return { version: 1 };
+  return { version: 2 };
 }
 
 export async function writeDefaultConfig(options: InitConfigOptions = {}): Promise<InitConfigResult> {

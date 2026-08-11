@@ -1,6 +1,15 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
 
 import { buildChildEnv } from "../process/env.js";
+import {
+  assertExpectedExecutableIdentity,
+  captureProcessStartIdentity,
+  resolveExecutableIdentity,
+  type ExecutableIdentityVerifier
+} from "../process/runner.js";
+import type { InvocationProcessHost } from "../process/invocationProcessHost.js";
+import type { ProcessIdentity } from "../jobs/types.js";
 import { BoundedLineFramer, ProtocolError } from "./framing.js";
 import { assertJsonValue } from "./jsonValues.js";
 
@@ -42,6 +51,18 @@ export interface JsonRpcProcessClientOptions {
   groupCloseTimeoutMs?: number;
   onProcessGroupSignal?: (signal: "SIGTERM" | "SIGKILL") => Promise<void> | void;
   wireFormat?: "jsonrpc2" | "headerless_jsonrpc2";
+  /** The durable invocation signal must be checked after identity resolution and before spawn. */
+  signal?: AbortSignal;
+  /** @internal Resolver seam for an unhosted JSON-RPC client. */
+  executableIdentityResolver?: (
+    executable: string,
+    cwd: string,
+    env: NodeJS.ProcessEnv
+  ) => Promise<string>;
+  /** @internal Deterministic seam for testing an asynchronous identity proof. */
+  executableIdentityVerifier?: ExecutableIdentityVerifier;
+  /** Product callers must create through JsonRpcProcessClient.create when supplied. */
+  processHost?: InvocationProcessHost;
 }
 
 export interface JsonRpcRequestOptions {
@@ -91,6 +112,29 @@ function isolateObserver(invoke: () => Promise<void> | void): void {
   } catch { /* synchronous observer errors are isolated too */ }
 }
 
+function throwIfSpawnAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    throw new ProtocolError("cancelled", "JSON-RPC process spawn was cancelled");
+  }
+}
+
+/**
+ * A group probe can prove closure only with ESRCH. Permission failures are
+ * deliberately treated as still alive so a hosted invocation keeps its locks
+ * quarantined rather than mistaking a leader exit for all-process closure.
+ */
+export function ownedProcessGroupAlive(
+  pgid: number,
+  probe: (target: number, signal: 0) => void = (target, signal) => process.kill(target, signal)
+): boolean {
+  try {
+    probe(-pgid, 0);
+    return true;
+  } catch (error) {
+    return !(error instanceof Error && "code" in error && error.code === "ESRCH");
+  }
+}
+
 export class JsonRpcProcessClient {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly framer: BoundedLineFramer;
@@ -121,8 +165,70 @@ export class JsonRpcProcessClient {
   private resolveClose!: () => void;
   private terminationPromise: Promise<void> | undefined;
   private cleanupError: ProtocolError | undefined;
+  private processHost: InvocationProcessHost | undefined;
+  private processIdentity: ProcessIdentity | undefined;
+  private processCloseReported = false;
+
+  /**
+   * The only JSON-RPC construction path permitted to own a provider process.
+   * A hosted client fully verifies executable identity before its one durable
+   * authorization. That authorization is the final awaited gate before spawn;
+   * registration follows immediately after a PID exists, before protocol input.
+   */
+  static async create(options: JsonRpcProcessClientOptions): Promise<JsonRpcProcessClient> {
+    const host = options.processHost;
+    const environment = buildChildEnv(options.env);
+    if (!host) {
+      const executableRealpath = await (options.executableIdentityResolver ?? resolveExecutableIdentity)(
+        options.executable,
+        options.cwd,
+        environment
+      );
+      throwIfSpawnAborted(options.signal);
+      return new JsonRpcProcessClient({ ...options, executable: executableRealpath });
+    }
+    let executableRealpath: string;
+    try {
+      executableRealpath = await (options.executableIdentityVerifier ?? assertExpectedExecutableIdentity)(
+        options.executable,
+        options.cwd,
+        environment,
+        host.expectedExecutableIdentity
+      );
+    } catch (error) {
+      // Preserve the runner's capability_drift token so the durable worker
+      // records a never-started binding failure rather than a provider error.
+      throw error;
+    }
+    throwIfSpawnAborted(options.signal);
+    // Hashing the executable may await filesystem I/O. Do not consume durable
+    // spawn authority until the complete identity proof succeeds, then leave
+    // no await between that successful check and the synchronous spawn below.
+    let authorized = false;
+    try { authorized = await host.authorizeSpawn(); } catch { authorized = false; }
+    if (!authorized) {
+      throw new ProtocolError("provider_failure", "provider spawn authorization denied");
+    }
+    throwIfSpawnAborted(options.signal);
+    const client = new JsonRpcProcessClient({
+      ...options,
+      executable: executableRealpath,
+      processHost: undefined
+    });
+    if (client.child.pid === undefined) return client;
+    try {
+      client.registerProcessHost(host, executableRealpath);
+    } catch (error) {
+      try { await client.close(); } catch { /* the host records unknown closure below */ }
+      throw error;
+    }
+    return client;
+  }
 
   constructor(options: JsonRpcProcessClientOptions) {
+    if (options.processHost) {
+      throw new TypeError("JsonRpcProcessClient with a process host must use JsonRpcProcessClient.create");
+    }
     this.initializeTimeoutMs = bounded(options.initializeTimeoutMs, DEFAULT_INITIALIZE_TIMEOUT_MS, "initializeTimeoutMs");
     this.requestTimeoutMs = bounded(options.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS, "requestTimeoutMs");
     this.maxFrameBytes = bounded(options.maxFrameBytes, DEFAULT_MAX_FRAME_BYTES, "maxFrameBytes");
@@ -147,6 +253,7 @@ export class JsonRpcProcessClient {
       maxBufferedBytes: bounded(options.maxStdoutBytes, DEFAULT_MAX_STDOUT_BYTES, "maxStdoutBytes")
     });
     this.closePromise = new Promise(resolve => { this.resolveClose = resolve; });
+    this.processHost = undefined;
     this.child = spawn(options.executable, [...options.argv], {
       cwd: options.cwd,
       env: buildChildEnv(options.env),
@@ -169,6 +276,33 @@ export class JsonRpcProcessClient {
       cause: error.message
     })));
     this.child.on("close", (code, signal) => this.handleClose(code, signal));
+  }
+
+  private registerProcessHost(host: InvocationProcessHost, executableRealpath: string): void {
+    if (this.processHost || this.processIdentity || this.child.pid === undefined) {
+      throw new ProtocolError("provider_failure", "JSON-RPC process host registration is invalid");
+    }
+    const identity: ProcessIdentity = {
+      pid: this.child.pid,
+      pgid: this.child.pid,
+      executableRealpath,
+      startIdentity: captureProcessStartIdentity(this.child.pid),
+      spawnedAt: new Date().toISOString(),
+      workerNonce: randomUUID()
+    };
+    // `processHost` is intentionally assigned before durable registration. If
+    // registration loses authority, cleanup still reports a conservative
+    // closure outcome for the process that already crossed spawn.
+    this.processHost = host;
+    this.processIdentity = identity;
+    host.recordSpawn(identity);
+  }
+
+  private reportProcessClose(allClosed: boolean): void {
+    if (!this.processHost || !this.processIdentity || this.processCloseReported) return;
+    this.processCloseReported = true;
+    try { this.processHost.recordProcessClose(this.processIdentity, allClosed); }
+    catch { /* host has already conservatively retained closure_unknown */ }
   }
 
   get stderr(): string {
@@ -416,7 +550,13 @@ export class JsonRpcProcessClient {
     }
     if (this.fatalError) this.rejectAll(this.fatalError);
     this.resolveClose();
-    if (!this.closing && this.groupAlive()) void this.ensureTerminated();
+    if (!this.groupAlive()) {
+      // A leader close becomes durable closure proof only after the owned
+      // process-group probe is negative.
+      this.reportProcessClose(true);
+    } else if (!this.closing) {
+      void this.ensureTerminated();
+    }
   }
 
   private fail(error: ProtocolError): void {
@@ -442,19 +582,17 @@ export class JsonRpcProcessClient {
   private groupAlive(): boolean {
     if (this.child.pid === undefined) return false;
     if (process.platform === "win32") return !this.exited && this.child.exitCode === null && this.child.signalCode === null;
-    try {
-      process.kill(-this.child.pid, 0);
-      return true;
-    } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "EPERM") {
-        return !this.exited && this.child.exitCode === null && this.child.signalCode === null;
-      }
-      return false;
-    }
+    return ownedProcessGroupAlive(this.child.pid);
   }
 
-  private signalGroup(signal: "SIGTERM" | "SIGKILL"): void {
+  private async signalGroup(
+    stage: "sigterm" | "sigkill",
+    signal: "SIGTERM" | "SIGKILL"
+  ): Promise<void> {
     if (this.child.pid === undefined) return;
+    if (this.processHost && !await this.processHost.authorizeControlStage(stage)) {
+      throw new ProtocolError("provider_failure", `JSON-RPC process control authorization denied at ${stage}`);
+    }
     isolateObserver(() => this.onProcessGroupSignal?.(signal));
     try {
       if (process.platform === "win32") this.child.kill(signal);
@@ -481,22 +619,27 @@ export class JsonRpcProcessClient {
 
   private ensureTerminated(): Promise<void> {
     if (!this.terminationPromise) {
-      this.terminationPromise = this.terminateGroup().catch(error => {
-        this.cleanupError = error instanceof ProtocolError
-          ? error
-          : new ProtocolError("provider_failure", "JSON-RPC process cleanup failed", {
-            cause: error instanceof Error ? error.message : String(error)
-          });
-        throw this.cleanupError;
-      });
+      this.terminationPromise = this.terminateGroup()
+        .then(() => { this.reportProcessClose(true); })
+        .catch(error => {
+          this.cleanupError = error instanceof ProtocolError
+            ? error
+            : new ProtocolError("provider_failure", "JSON-RPC process cleanup failed", {
+              cause: error instanceof Error ? error.message : String(error)
+            });
+          this.reportProcessClose(false);
+          throw this.cleanupError;
+        });
       void this.terminationPromise.catch(() => { /* cleanupFailure remains observable and close rejects */ });
     }
     return this.terminationPromise;
   }
 
   private async terminateGroup(): Promise<void> {
-    if (this.groupAlive()) this.signalGroup("SIGTERM");
-    if (!(await this.waitForGroupClose(this.terminationGraceMs)) && this.groupAlive()) this.signalGroup("SIGKILL");
+    if (this.groupAlive()) await this.signalGroup("sigterm", "SIGTERM");
+    if (!(await this.waitForGroupClose(this.terminationGraceMs)) && this.groupAlive()) {
+      await this.signalGroup("sigkill", "SIGKILL");
+    }
     if (!(await this.waitForGroupClose(this.groupCloseTimeoutMs))) {
       throw new ProtocolError("provider_failure", "JSON-RPC process group did not close");
     }

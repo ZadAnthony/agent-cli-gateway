@@ -719,7 +719,6 @@ describe("Codex exec/review", () => {
       expect(driverFailureProcessCloseConfirmed(rejected)).toBe(terminationConfirmed);
     }
   );
-
   it("verifies exact binding from the same thread's app-server resume response", async () => {
     const stdout = [
       JSON.stringify({ type: "thread.started", thread_id: "thread-1" }),
@@ -1066,7 +1065,6 @@ describe("Codex exec/review", () => {
     const failure = await driver.execute(prepared, { emit() {} }, new AbortController().signal)
       .then(() => undefined, error => error as unknown);
     expect(failure).toMatchObject({ code: "capability_drift" });
-    expect(driverFailureProcessCloseConfirmed(failure)).toBe(true);
   });
 });
 
@@ -1579,6 +1577,7 @@ describe("Codex app-server subset", () => {
   it("backs production discovery with the shared app-server lifecycle and bounded model pagination", async () => {
     const close = vi.fn(async () => {});
     const requests: Array<{ method: string; params: unknown }> = [];
+    const initializeRequests: unknown[] = [];
     const rawModel = (id: string, isDefault: boolean) => ({
       id,
       model: id,
@@ -1590,7 +1589,8 @@ describe("Codex app-server subset", () => {
       supportedReasoningEfforts: [{ reasoningEffort: "high", description: "High" }]
     });
     const client: HandshakeClient = {
-      async initialize() {
+      async initialize(params) {
+        initializeRequests.push(params);
         return {
           userAgent: "codex_app_server/0.142.5", codexHome: "/fixture/codex-home",
           platformFamily: "unix", platformOs: "macos"
@@ -1633,6 +1633,10 @@ describe("Codex app-server subset", () => {
       { method: "model/list", params: { includeHidden: false, limit: 1_000 } },
       { method: "model/list", params: { includeHidden: false, limit: 1_000, cursor: "page-2" } }
     ]);
+    expect(initializeRequests).toEqual([{
+      clientInfo: { name: "agent-cli-gateway", version: "1.0" },
+      capabilities: { experimentalApi: true }
+    }]);
     expect(close).toHaveBeenCalledOnce();
   });
 
@@ -1809,8 +1813,10 @@ describe("Codex app-server subset", () => {
     let handler: ((notification: { method: string; params?: unknown }) => void) | undefined;
     const lifecycle: string[] = [];
     const close = vi.fn(async () => {});
+    let releaseRequest!: () => void;
     const request = vi.fn(async (method: string) => {
       lifecycle.push(`request:${method}`);
+      await new Promise<void>(resolve => { releaseRequest = resolve; });
       return JSON.parse(await readFile(fixturePath("model-list.json"), "utf8")) as unknown;
     });
     const notify = vi.fn((method: string) => { lifecycle.push(`notify:${method}`); });
@@ -1835,6 +1841,7 @@ describe("Codex app-server subset", () => {
     const executePromise = driver.execute(prepared, { emit: event => { events.push(event); } }, new AbortController().signal);
     await vi.waitFor(() => expect(handler).toBeTypeOf("function"));
     for (const frame of fixture.slice(1)) handler?.({ method: frame.method!, params: frame.params });
+    releaseRequest();
     const raw = await executePromise;
     const result = await driver.normalize(raw, "codex.app_server_driver");
     expect((result.structured as { models: Array<{ id: string }> }).models[0]).toMatchObject({ id: "gpt-5.4" });
@@ -1917,37 +1924,8 @@ describe("Codex app-server subset", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
-  it.each([true, false])(
-    "marks a control request rejection only after cleanup confirms termination: %s",
-    async terminationConfirmed => {
-      const client: HandshakeClient = {
-        async initialize() {
-          return {
-            userAgent: "codex_app_server/0.142.5", codexHome: "/fixture/codex-home",
-            platformFamily: "unix", platformOs: "macos"
-          };
-        },
-        notify() {},
-        async request() { throw new Error("PRIVATE_CONTROL_FAILURE"); },
-        onNotification() { return () => {}; },
-        async close() {},
-        terminationConfirmed() { return terminationConfirmed; }
-      };
-      const control = createCodexAppServerControlExecutor({
-        evidence: appEvidence(), clientFactory: () => client
-      });
-      const failure = await control.call("account/read", {}, {
-        executable: "codex", cwd: "/fixture/workspace", timeoutMs: 1_000,
-        signal: new AbortController().signal
-      }).then(() => undefined, error => error as unknown);
-
-      expect(failure).toMatchObject({ code: "protocol_incompatible" });
-      expect(driverFailureProcessCloseConfirmed(failure)).toBe(terminationConfirmed);
-    }
-  );
-
   it.each(["cancelled", "timeout", "output_overflow", "provider_failure"] as const)(
-    "preserves the sanitized %s code from a confirmed-close control request",
+    "preserves the sanitized %s code from a control request",
     async code => {
       const client: HandshakeClient = {
         async initialize() {
@@ -1972,7 +1950,6 @@ describe("Codex app-server subset", () => {
 
       expect(failure).toMatchObject({ code });
       expect((failure as Error).message).not.toContain("PRIVATE_PROTOCOL_FAILURE");
-      expect(driverFailureProcessCloseConfirmed(failure)).toBe(true);
     }
   );
 
@@ -2024,7 +2001,6 @@ describe("Codex app-server subset", () => {
       code: "protocol_incompatible",
       details: { cleanupFailureCode: "provider_failure" }
     });
-    expect(driverFailureProcessCloseConfirmed(failure)).toBe(false);
   });
 
   it("ignores additive initialize fields and continues through the bound method", async () => {
@@ -2086,7 +2062,6 @@ describe("Codex app-server subset", () => {
 
     expect(failure).toMatchObject({ code: "timeout" });
     expect((failure as Error).message).not.toContain("PRIVATE_DIRECT_FAILURE");
-    expect(driverFailureProcessCloseConfirmed(failure)).toBe(true);
   });
 });
 

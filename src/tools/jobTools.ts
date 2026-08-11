@@ -2,38 +2,17 @@ import { randomUUID } from "node:crypto";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
-import { defaultGatewayConfig } from "../config/schema.js";
 import { capabilitySideEffect } from "../capabilities/registry.js";
 import { CONTRACT_VERSION, toMcpToolResult } from "../contracts/index.js";
 import { EventRepository } from "../events/repository.js";
 import { EventError } from "../events/types.js";
-import { computeExecutionConfigRevision } from "../jobs/bootstrap.js";
 import { JobRepository } from "../jobs/repository.js";
-import { immutableRequestHash } from "../jobs/idempotency.js";
-import {
-  boundOperationDigest,
-  canonicalExecutionCwd,
-  canonicalOperationLocks,
-  cwdIdentityFor,
-  materializeOperationArguments
-} from "../jobs/operationBinding.js";
-import {
-  CATALOG_REVISION_SEED,
-  DEFAULT_JOB_ROUTER_REVISION,
-  OPERATION_SPEC_VERSION,
-  POLICY_REVISION_SEED,
-  runtimeBindingForDriver
-} from "../jobs/runtimeRevisions.js";
-import { JobError, type DurableJobRecord, type OperationSpec } from "../jobs/types.js";
+import type { DurableJobRecord } from "../jobs/types.js";
 import { PersistencePolicyError } from "../persistence/policy.js";
-import { driverEnforcementMatrix, type MatrixDriverId } from "../policy/enforcementMatrix.js";
 import { normalizeExecutionPolicy } from "../policy/normalize.js";
 import type { NormalizedExecutionPolicy } from "../policy/types.js";
 import { makeGatewayError } from "../process/errors.js";
 import { knownSecrets } from "../security/redact.js";
-import { candidateFactsHash } from "../routing/scoring.js";
-import type { RouterCandidateInput } from "../routing/types.js";
-import { CURRENT_SCHEMA_VERSION } from "../state/schema.js";
 import { stableExecutionOutputSchema } from "./agentTools.js";
 import {
   bindUnifiedContinuation,
@@ -62,22 +41,6 @@ const JobStartArgsSchema = z.object({
   arguments: z.record(z.unknown()).optional(),
   idempotencyKey: z.string().min(1).optional()
 }).strict();
-
-const defaultDriverIds: Record<RequestToolName, MatrixDriverId> = {
-  claude_request: "claude.headless",
-  claude_structured_request: "claude.headless",
-  codex_exec: "codex.exec_review",
-  codex_review: "codex.exec_review",
-  codex_fork_session: "codex.exec_review",
-  codex_generate_image: "codex.exec_review",
-  grok_request: "grok.headless",
-  grok_x_search: "grok.headless",
-  grok_generate_image: "grok.headless",
-  grok_edit_image: "grok.headless",
-  grok_generate_video: "grok.headless",
-  agy_request: "agy.headless",
-  agy_resume_conversation: "agy.headless"
-};
 
 export interface JobToolOptions extends RequestToolOptions {
   jobRepository?: JobRepository;
@@ -112,6 +75,24 @@ const publicStoredResultSchema = {
         actualModel: { type: "string" },
         code: { type: "string" },
         message: { type: "string" },
+        retryable: { type: "boolean" },
+        guidance: { type: "string" },
+        details: {
+          type: "object",
+          properties: {
+            reason: {
+              type: "string",
+              enum: [
+                "legacy_binding_incomplete",
+                "verified_binding_unavailable",
+                "binding_manifest_mismatch",
+                "unknown"
+              ]
+            }
+          },
+          required: ["reason"],
+          additionalProperties: false
+        },
         artifact: {
           type: "object",
           properties: { manifestId: { type: "string" } },
@@ -130,6 +111,38 @@ const publicStoredResultSchema = {
     }
   ]
 } as const;
+
+const INCOMPATIBLE_JOB_REASONS = new Set([
+  "legacy_binding_incomplete",
+  "verified_binding_unavailable",
+  "binding_manifest_mismatch"
+]);
+
+function publicIncompatibleReason(result: unknown): string {
+  const outer = result && !Array.isArray(result) && typeof result === "object"
+    ? result as Record<string, unknown>
+    : undefined;
+  const source = outer?.structuredContent && !Array.isArray(outer.structuredContent) &&
+      typeof outer.structuredContent === "object"
+    ? outer.structuredContent as Record<string, unknown>
+    : outer;
+  const details = source?.details && !Array.isArray(source.details) && typeof source.details === "object"
+    ? source.details as Record<string, unknown>
+    : undefined;
+  const reason = details?.reason ?? source?.reason;
+  return typeof reason === "string" && INCOMPATIBLE_JOB_REASONS.has(reason) ? reason : "unknown";
+}
+
+function publicIncompatibleResult(result: unknown): Record<string, unknown> {
+  return {
+    ok: false,
+    code: "incompatible_job_version",
+    message: "This queued job is incompatible with the current verified execution generation.",
+    retryable: false,
+    details: { reason: publicIncompatibleReason(result) },
+    guidance: "Do not retry this job. Re-submit the request so Gateway can bind it to the current CLI and execution generation."
+  };
+}
 
 const eventPayloadSchema = {
   type: "object",
@@ -266,19 +279,9 @@ function jsonResult(payload: unknown, isError = false): CallToolResult {
   };
 }
 
-function digest(value: unknown): string {
-  return immutableRequestHash(value);
-}
-
 function executionPolicy(name: RequestToolName, options: JobToolOptions): NormalizedExecutionPolicy {
   const provider = providerForRequestTool(name)!;
   if (options.persistenceResolution?.policy) return options.persistenceResolution.policy;
-  if (!options.executionService && !options.resolveExecutionService) {
-    return normalizeExecutionPolicy({
-      gatewayPersistenceMode: options.config?.persistence.gatewayPersistenceMode ?? "durable",
-      requiresDurablePersistence: true
-    }, { provider });
-  }
   const operationId = operationIdForRequestTool(name)!;
   const sideEffect = capabilitySideEffect(operationId);
   return normalizeExecutionPolicy({
@@ -287,164 +290,6 @@ function executionPolicy(name: RequestToolName, options: JobToolOptions): Normal
     sideEffect,
     sideEffectPolicy: sideEffect === "external_write" ? "allow_external" : "allow_workspace"
   }, { provider });
-}
-
-function candidateFor(
-  name: RequestToolName,
-  operationId: string,
-  policy: NormalizedExecutionPolicy,
-  options: JobToolOptions
-): RouterCandidateInput {
-  const provider = providerForRequestTool(name)!;
-  const configuredDriver = options.persistenceResolution?.driverId;
-  const matrixDriver = defaultDriverIds[name];
-  const driverId = configuredDriver && configuredDriver in driverEnforcementMatrix
-    ? configuredDriver as MatrixDriverId
-    : matrixDriver;
-  const descriptor = driverEnforcementMatrix[driverId].descriptor;
-  return {
-    provider,
-    operationId,
-    driverId,
-    availability: "available",
-    maturity: "stable",
-    driverMaturity: "stable",
-    disposition: "exposed",
-    registered: true,
-    authentication: "ready",
-    requestedModelEligibility: "eligible",
-    inputModalities: ["text"],
-    operationRequirements: {
-      sideEffect: policy.sideEffect,
-      workspaceScope: policy.workspaceScope,
-      networkDomains: [],
-      tools: descriptor.supports.knownTools.includes("request") ? ["request"] : []
-    },
-    policyDescriptor: descriptor,
-    nativeFallbackControl: driverId === "agy.headless" ? "unknown" : "suppressed",
-    actualModelVerification: true,
-    uniqueCapabilityFit: 1,
-    taskAffinity: 1,
-    quality: 0.5,
-    speed: 0.5
-  };
-}
-
-function createBoundJob(
-  repository: JobRepository,
-  name: RequestToolName,
-  args: Record<string, unknown>,
-  idempotencyKey: string,
-  options: JobToolOptions
-) {
-  const operationId = operationIdForRequestTool(name)!;
-  const provider = providerForRequestTool(name)!;
-  const config = options.config ?? defaultGatewayConfig();
-  const policy = executionPolicy(name, options);
-  const executionCwd = canonicalExecutionCwd(provider, args);
-  const boundArgs = materializeOperationArguments(provider, args, executionCwd);
-  const cwdIdentity = cwdIdentityFor(executionCwd);
-  const candidate = candidateFor(name, operationId, policy, options);
-  const runtime = runtimeBindingForDriver(candidate.driverId);
-  const executionConfigRevision = computeExecutionConfigRevision(config);
-  const routerRevision = options.artifactRevisions?.router ?? DEFAULT_JOB_ROUTER_REVISION;
-  const policyRevision = options.artifactRevisions?.policy ?? POLICY_REVISION_SEED;
-  const catalogRevision = options.artifactRevisions?.catalog ?? CATALOG_REVISION_SEED;
-  const requestHash = digest({
-    operationId,
-    args: boundArgs,
-    policy,
-    executionCwd,
-    cwdIdentity,
-    executionConfigRevision,
-    runtime,
-    routeRevisions: { catalog: catalogRevision, router: routerRevision, policy: policyRevision }
-  });
-  const replay = repository.findIdempotent(idempotencyKey, requestHash);
-  if (replay) return replay;
-  const authority = repository.store.createRoutePlanAuthority({
-    routerRevision,
-    providerOrder: config.routing.providerOrder,
-    costClasses: config.routing.costClasses
-  });
-  const plan = authority.router.plan({
-    requestHash,
-    catalogRevision,
-    policyRevision,
-    requestedPlanStorage: "durable",
-    candidates: [candidate],
-    policy,
-    requiredInputModalities: ["text"],
-    modelPolicy: "provider_default",
-    preference: "balanced",
-    originProvider: provider,
-    offloadPolicy: "allow_primary",
-    allowedProviders: [provider],
-    deniedProviders: [],
-    experimentalOperationOptIns: [operationId]
-  });
-  const selected = plan.candidates[0];
-  if (!selected) throw new Error(plan.rejected[0]?.code ?? "capability_unavailable");
-  const routeDecisionId = randomUUID();
-  const payloadId = randomUUID();
-  const spec: OperationSpec = {
-    contractVersion: CONTRACT_VERSION,
-    stateSchemaVersion: CURRENT_SCHEMA_VERSION,
-    version: OPERATION_SPEC_VERSION,
-    ...runtime,
-    operationId,
-    provider,
-    driverId: selected.driverId,
-    catalogRevision: plan.revisions.catalog,
-    routerRevision: plan.revisions.router,
-    routeDecisionId,
-    contextManifestId: digest({ mode: "task_only", operationId, executionCwd, cwdIdentity }),
-    policyRevision: plan.revisions.policy,
-    executionConfigRevision,
-    executionCwd,
-    cwdIdentity,
-    payloadId,
-    argumentDigest: boundOperationDigest(provider, boundArgs, executionCwd, cwdIdentity)
-  };
-  try {
-    return repository.createBound({
-      routePlanStore: authority.routePlanStore,
-      command: {
-        routePlanId: plan.routePlanId,
-        candidateId: selected.candidateId,
-        requestHash,
-        expectedRevisions: plan.revisions,
-        currentCandidateFactsHash: candidateFactsHash(candidate)
-      },
-      decision: {
-        routeDecisionId,
-        modelPolicy: "provider_default",
-        requestedModel: null,
-        actualModel: null,
-        effort: null,
-        contextTransferMode: "task_only",
-        executionAccessProfile: {},
-        gatewayPersistence: "durable",
-        sideEffect: policy.sideEffect,
-        nativeFallbackControl: selected.driverId === "agy.headless" ? "unknown" : "suppressed",
-        maturity: "stable"
-      },
-      job: {
-        operationSpec: spec,
-        requestHash,
-        sensitivity: policy.sensitivity,
-        payload: { toolName: name, arguments: boundArgs },
-        idempotencyKey,
-        locks: canonicalOperationLocks(provider, boundArgs, cwdIdentity)
-      }
-    });
-  } catch (error) {
-    if (error instanceof JobError && error.code === "idempotency_conflict") {
-      const concurrentReplay = repository.findIdempotent(idempotencyKey, requestHash);
-      if (concurrentReplay) return concurrentReplay;
-    }
-    throw error;
-  }
 }
 
 function publicJob(job: DurableJobRecord): Record<string, unknown> {
@@ -466,6 +311,7 @@ function publicStoredResult(
   job: DurableJobRecord,
   repository: JobRepository
 ): Record<string, unknown> | null {
+  if (job.state === "incompatible") return publicIncompatibleResult(result);
   if (!result || Array.isArray(result) || typeof result !== "object") return null;
   const outer = result as Record<string, unknown>;
   const source = outer.structuredContent && !Array.isArray(outer.structuredContent) && typeof outer.structuredContent === "object"
@@ -598,7 +444,10 @@ export async function callJobTool(name: string, args: unknown, options: JobToolO
         }), true);
       }
       const executionService = options.resolveExecutionService?.() ?? options.executionService;
-      if (executionService) {
+      if (!executionService) {
+        return stableJobError(name, "The durable execution service is unavailable.");
+      }
+      {
         let boundContinuation;
         try {
           boundContinuation = bindUnifiedContinuation(
@@ -636,15 +485,6 @@ export async function callJobTool(name: string, args: unknown, options: JobToolO
           content: [{ type: "text", text: JSON.stringify(result) }]
         };
       }
-      if (stable) {
-        return stableJobError(name, "The durable execution service is unavailable.");
-      }
-      if (!repository) {
-        return jsonResult(makeGatewayError({ code: "capability_unavailable", provider, message: "Durable job state is unavailable." }), true);
-      }
-      return jsonResult(createBoundJob(
-        repository, loose.toolName, start.arguments ?? {}, start.idempotencyKey, options
-      ));
     }
 
     if (name === "job_list") {

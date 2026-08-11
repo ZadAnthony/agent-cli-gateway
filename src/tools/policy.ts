@@ -26,7 +26,13 @@ export function createToolPolicy(
   config: NormalizedGatewayConfig,
   registeredOperations?: ReadonlySet<string>
 ): ToolPolicy {
-  const enabled = new Set(config.tools.enabled);
+  const allowlist = new Set(config.tools.allowlist);
+  // A worker that was already queued under v1 must keep the old overloaded
+  // tools.enabled behavior. In particular, an operation id could authorize
+  // its corresponding facade as well as opt it into registration.
+  const legacyEnabled = config.version === 1
+    ? new Set(config.legacyV1ExecutionProjection.tools.enabled)
+    : undefined;
   const disabled = new Set(config.tools.disabled);
   const registered = new Set(registeredOperations ?? []);
   const disabledProviders = new Set(
@@ -44,15 +50,23 @@ export function createToolPolicy(
     const operationId = operationIdForRequestTool(toolName);
     if (provider && !isProviderEnabled(provider)) return false;
     if (operationId && !registered.has(operationId)) return false;
-    if (disabled.has(toolName) || (operationId ? disabled.has(operationId) : false)) return false;
-    const enabledOperation = operationIdsForRequestTool(toolName)
-      .some(candidate => registered.has(candidate) && enabled.has(candidate));
-    if (enabled.size > 0 && !enabled.has(toolName) && !enabledOperation) return false;
+    // v2 deliberately keeps disabled at the MCP facade boundary. Operation
+    // registration is controlled only by tools.experimental, while an already
+    // queued v1 payload keeps its historical overloaded operation-id denial.
+    if (disabled.has(toolName) ||
+        (config.version === 1 && operationId !== undefined && disabled.has(operationId))) return false;
+    if (legacyEnabled) {
+      const enabledOperation = operationIdsForRequestTool(toolName)
+        .some(candidate => registered.has(candidate) && legacyEnabled.has(candidate));
+      if (legacyEnabled.size > 0 && !legacyEnabled.has(toolName) && !enabledOperation) return false;
+    } else if (allowlist.size > 0 && !allowlist.has(toolName)) {
+      return false;
+    }
     return true;
   }
 
   function isOperationEnabled(operationId: string): boolean {
-    return registered.has(operationId) && !disabled.has(operationId);
+    return registered.has(operationId) && (config.version !== 1 || !disabled.has(operationId));
   }
 
   return {

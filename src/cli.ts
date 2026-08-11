@@ -12,9 +12,13 @@ import { loadGatewayConfig, type LoadGatewayConfigOptions, type LoadedGatewayCon
 import type { NormalizedGatewayConfig } from "./config/schema.js";
 import { doctorText, runDoctor, type DoctorReport, type DoctorResult } from "./doctor.js";
 import { JobRepository } from "./jobs/repository.js";
-import { computeJobPolicyRevision, parseInternalWorkerBootstrap } from "./jobs/bootstrap.js";
-import { JobWorker } from "./jobs/worker.js";
-import { createGatewayServer, providerOptionsById, type GatewayServer } from "./server.js";
+import {
+  computeJobPolicyRevision,
+  LegacyV2ArtifactBootstrapIncompatibleError,
+  parseInternalWorkerBootstrap
+} from "./jobs/bootstrap.js";
+import { runInternalDurableWorker } from "./execution/internalWorkerRuntime.js";
+import { createGatewayServer, type GatewayServer } from "./server.js";
 import { StateStore } from "./state/store.js";
 import { CONTRACT_VERSION, type ProviderId } from "./contracts/index.js";
 import { callAgentTool } from "./tools/agentTools.js";
@@ -124,27 +128,20 @@ export function providerScopedConfig(
       ...(providerId === provider && effort ? { effort } : {})
     };
   }
+  if (operation === "grok.x_search") {
+    const { model: _model, effort: _effort, ...providerDefaultGrok } = providers.grok;
+    providers.grok = providerDefaultGrok;
+  }
   return {
     ...config,
     providers,
     ...(operation === "grok.x_search" ? {
       tools: {
         ...config.tools,
-        enabled: [...new Set([...config.tools.enabled, operation])]
+        experimental: [...new Set([...config.tools.experimental, operation])]
       }
     } : {})
   };
-}
-
-export function configuredRequestedModels(
-  config: NormalizedGatewayConfig
-): Partial<Record<ProviderId, string>> {
-  return Object.fromEntries(
-    (["claude", "codex", "grok", "agy"] as const).flatMap(provider => {
-      const model = config.providers[provider].model;
-      return model === undefined ? [] : [[provider, model]];
-    })
-  ) as Partial<Record<ProviderId, string>>;
 }
 
 const CLI_REQUEST_TOOLS: Record<CliOperation, RequestToolName> = {
@@ -278,8 +275,7 @@ const defaultDependencies: CliDependencies = {
       return await runDoctor({
         ...options,
         jobRepository: new JobRepository(store),
-        liveProbe: true,
-        requestedModels: configuredRequestedModels(options.config)
+        liveProbe: true
       });
     } finally {
       store.close();
@@ -288,7 +284,25 @@ const defaultDependencies: CliDependencies = {
   startMcp: async ({ config }) => startMcpRuntime(config),
   runOneShot,
   runInternalJobWorker: async ({ jobId, fence }, env) => {
-    const bootstrap = parseInternalWorkerBootstrap(env);
+    let bootstrap;
+    try {
+      bootstrap = parseInternalWorkerBootstrap(env);
+    } catch (error) {
+      if (!(error instanceof LegacyV2ArtifactBootstrapIncompatibleError)) throw error;
+      const store = StateStore.open({
+        path: error.statePath,
+        backupDirectory: join(dirname(error.statePath), "backups")
+      });
+      try {
+        const repository = new JobRepository(store);
+        const ownerId = `worker:${process.pid}:${randomUUID()}`;
+        repository.exchangeForWorkerLease(jobId, fence, ownerId);
+        repository.incompatible(jobId, fence, ownerId);
+        return 0;
+      } finally {
+        store.close();
+      }
+    }
     const loaded = bootstrap ?? await loadGatewayConfig({ env });
     const locatedStatePath = bootstrap?.statePath;
     const policyRevision = bootstrap?.policyRevision ?? computeJobPolicyRevision(loaded.config);
@@ -299,40 +313,14 @@ const defaultDependencies: CliDependencies = {
         : join(loaded.config.stateBaseDir, "backups")
     });
     try {
-      const repository = new JobRepository(store);
-      const worker = new JobWorker(repository, {
-        ownerId: `worker:${process.pid}:${randomUUID()}`,
-        policyRevision,
+      await runInternalDurableWorker({
+        jobId,
+        fence,
         config: loaded.config,
-        execute: async context => {
-          const providerOptions = providerOptionsById(loaded.config);
-          providerOptions[context.operation.spec.provider] = {
-            ...providerOptions[context.operation.spec.provider],
-            cwd: context.operation.spec.executionCwd
-          };
-          const result = await callRequestTool(context.operation.requestToolName, context.operation.arguments, {
-            config: loaded.config,
-            artifactBaseDir: loaded.config.artifactBaseDir,
-            providerOptionsById: providerOptions,
-            signal: context.signal,
-            artifactRevisions: {
-              driver: context.operation.spec.driverRevision,
-              ...context.operation.revisions
-            },
-            processOptions: {
-              onSpawn: context.recordSpawnedProcess,
-              authorizeSpawn: context.authorizeProviderSpawn,
-              authorizeControlStage: context.authorizeProcessControl
-            },
-            onProcessSettled: run => {
-              if (run.termination?.closeConfirmed === true) context.recordProcessCloseConfirmed();
-            }
-          });
-          if (result.isError) throw new Error("provider request failed");
-          return result;
-        }
+        policyRevision,
+        repository: new JobRepository(store),
+        ownerId: `worker:${process.pid}:${randomUUID()}`
       });
-      await worker.run(jobId, fence);
       return 0;
     } finally {
       store.close();
@@ -483,10 +471,6 @@ function runtimeErrorReport(path: string, loaded: boolean, message: string): Doc
       error: message
     },
     executionMode: "compatibility",
-    artifacts: {
-      path: "",
-      writable: false
-    },
     providers: [],
     nextSteps: [message],
     warnings: [message]
@@ -509,28 +493,6 @@ export async function main(
   try {
     if (!command) {
       return await runMcp(io, deps);
-    }
-
-    // Maintainer/CI capital — lazy-loaded so product install packages need not ship acceptance trees.
-    if (command === "surface-snapshot") {
-      if (argv.length !== 2 || argv[1] !== "--json") {
-        throw optionError("surface-snapshot requires exactly --json");
-      }
-      const { buildNativeSurfaceMatrix, canonicalSurfaceSnapshot } = await import("./surface/matrix.js");
-      io.stdout(canonicalSurfaceSnapshot(buildNativeSurfaceMatrix()));
-      return 0;
-    }
-
-    if (command === "surface-verify") {
-      if (argv.length !== 1) throw optionError("surface-verify does not accept options");
-      const { verifyRepositorySurface } = await import("./surface/verify.js");
-      const result = await verifyRepositorySurface();
-      if (!result.ok) {
-        io.stderr(`${JSON.stringify(result, null, 2)}\n`);
-        return 2;
-      }
-      io.stdout("native surface verification passed\n");
-      return 0;
     }
 
     if (command === "doctor") {
@@ -622,6 +584,10 @@ export async function main(
         if (operation !== undefined && MEDIA_OPERATIONS.has(operation) &&
             (optionValue(argv, "--model") !== undefined || optionValue(argv, "--effort") !== undefined)) {
           throw optionError("media operations use the provider media skill and do not accept --model or --effort");
+        }
+        if (operation === "grok.x_search" &&
+            (optionValue(argv, "--model") !== undefined || optionValue(argv, "--effort") !== undefined)) {
+          throw optionError("grok.x_search uses the provider default and does not accept --model or --effort");
         }
         const prompt = await readRunPrompt(io);
         if (!prompt) throw optionError("run requires a non-empty prompt on stdin");

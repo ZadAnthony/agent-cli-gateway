@@ -1,12 +1,7 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import Ajv from "ajv";
 
-import {
-  ArtifactStore,
-  type ArtifactRun,
-  type NormalizedArtifactManifest
-} from "../artifacts/store.js";
 import {
   CapabilityRegistry,
   capabilitySideEffect,
@@ -23,20 +18,14 @@ import { PROVIDER_ADAPTER_REVISION } from "../jobs/runtimeRevisions.js";
 import {
   PersistencePolicyError,
   assertSensitiveExecutionAllowed,
-  resolvePersistencePolicy,
   type PersistenceResolutionInput
 } from "../persistence/policy.js";
 import { sensitiveExecutionGateReason } from "../policy/evaluate.js";
 import { normalizeExecutionPolicy } from "../policy/normalize.js";
-import { runProcess, type RunProcessOptions } from "../process/runner.js";
-import type { CommandRunner, ProviderAdapterOptions } from "../providers/base.js";
-import { getProvider } from "../providers/registry.js";
 import { knownSecrets, redactKnownSecrets, type KnownSecretSet } from "../security/redact.js";
-import { sanitizeProviderEnvelope } from "../security/sanitize.js";
-import type { ProviderAdapterOptionsById } from "../server.js";
-import type { ContinueLease, SessionStore } from "../sessions/store.js";
+import type { SessionStore } from "../sessions/store.js";
 import { SessionError, type SessionService } from "../sessions/service.js";
-import type { CompletedProcess, PreparedCommand, ProviderId, ProviderWarning } from "../types.js";
+import type { ProviderId } from "../types.js";
 import { createToolPolicy, type ToolPolicy } from "./policy.js";
 
 export type RequestToolName =
@@ -75,15 +64,7 @@ export interface RequestToolDefinition {
 }
 
 export interface RequestToolOptions {
-  providerOptions?: ProviderAdapterOptions;
-  providerOptionsById?: ProviderAdapterOptionsById;
-  runner?: CommandRunner;
-  artifactBaseDir?: string;
   sessionStore?: SessionStore;
-  resolveProviderFingerprint?: (provider: ProviderId) => string;
-  signal?: AbortSignal;
-  processOptions?: Omit<RunProcessOptions, "signal">;
-  onProcessSettled?: (run: CompletedProcess) => void;
   config?: NormalizedGatewayConfig;
   toolPolicy?: ToolPolicy;
   knownSecrets?: readonly string[];
@@ -97,8 +78,6 @@ export interface RequestToolOptions {
   executionService?: Pick<ExecutionService, "execute">;
   resolveExecutionService?: () => Pick<ExecutionService, "execute"> | undefined;
 }
-
-const RESPONSE_PREVIEW_BYTES = 16 * 1024;
 
 const DEFAULT_DRIVER_IDS: Record<RequestToolName, string> = {
   claude_request: "claude.headless",
@@ -279,7 +258,7 @@ export const requestToolDefinitions: RequestToolDefinition[] = [
     provider: "grok",
     prepare: "xSearch",
     title: "Grok X Search",
-    description: "Run Experimental native Grok X search with exact opt-in, binary pinning, and query-bound trace verification.",
+    description: "Run Experimental bounded Grok X search with exact opt-in and structured X-source validation.",
     inputSchema: {
       type: "object",
       properties: {
@@ -581,16 +560,6 @@ export function requestToolRegistrationError(
   return undefined;
 }
 
-function providerOptionsFor(
-  provider: ProviderId,
-  options: { providerOptions?: ProviderAdapterOptions; providerOptionsById?: ProviderAdapterOptionsById }
-): ProviderAdapterOptions {
-  return {
-    ...(options.providerOptions ?? {}),
-    ...(options.providerOptionsById?.[provider] ?? {})
-  };
-}
-
 const EMPTY_SECRETS = knownSecrets([]);
 
 function jsonResult(payload: unknown, isError = false, secrets: KnownSecretSet = EMPTY_SECRETS): CallToolResult {
@@ -607,232 +576,15 @@ function jsonResult(payload: unknown, isError = false, secrets: KnownSecretSet =
   };
 }
 
-function parseJsonOutput(stdout: string): unknown {
-  const trimmed = stdout.trim();
-  if (!trimmed) return null;
-
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    const start = trimmed.indexOf("{");
-    const end = trimmed.lastIndexOf("}");
-    if (start >= 0 && end > start) {
-      return JSON.parse(trimmed.slice(start, end + 1));
-    }
-    throw new Error("stdout did not contain parseable JSON");
-  }
-}
-
-function parseJsonlOutput(stdout: string): unknown[] {
-  const records: unknown[] = [];
-  for (const line of stdout.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || !trimmed.startsWith("{")) continue;
-    records.push(JSON.parse(trimmed));
-  }
-  return records;
-}
-
-function parseStructured(command: PreparedCommand, run: CompletedProcess): unknown | undefined {
-  if (command.expectedOutputFormat === "json") {
-    return parseJsonOutput(run.stdout);
-  }
-
-  if (command.expectedOutputFormat === "jsonl" || command.expectedOutputFormat === "stream-json" || command.expectedOutputFormat === "streaming-json") {
-    return parseJsonlOutput(run.stdout);
-  }
-
-  return undefined;
-}
-
-function textPreview(text: string, maxBytes: number = RESPONSE_PREVIEW_BYTES): { text: string; truncated: boolean; bytes: number } {
-  const bytes = Buffer.byteLength(text, "utf8");
-  if (bytes <= maxBytes) {
-    return { text, truncated: false, bytes };
-  }
-
-  return {
-    text: Buffer.from(text, "utf8").subarray(0, maxBytes).toString("utf8"),
-    truncated: true,
-    bytes
-  };
-}
-
-function unwrapStructuredOutput(
-  provider: ProviderId,
-  structured: unknown
-): { structured: unknown; sessionSource?: Record<string, unknown> } {
-  if (provider !== "grok" || !isRecord(structured) || !("structuredOutput" in structured)) {
-    return { structured, ...(firstStructuredRecord(structured) ? { sessionSource: firstStructuredRecord(structured) } : {}) };
-  }
-
-  return {
-    structured: structured.structuredOutput,
-    sessionSource: structured
-  };
-}
-
-const STRUCTURED_PUBLIC_FIELDS: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze({
-  "agy.request": new Set(["text"]),
-  "agy.resume_session": new Set(["text"]),
-  "claude.request": new Set(["text", "result"]),
-  "claude.structured_request": new Set(["text", "result"]),
-  "codex.fork_session": new Set(["text", "type", "message", "status"]),
-  "codex.generate_image": new Set(["path", "kind"]),
-  "codex.request": new Set(["text", "type", "message", "status"]),
-  "codex.review": new Set(["review", "text", "type", "message", "status"]),
-  "grok.request": new Set(["answer", "text"]),
-  "grok.generate_image": new Set(["path", "kind"]),
-  "grok.edit_image": new Set(["path", "kind"]),
-  "grok.generate_video": new Set(["path", "kind"])
-});
-const PRIVATE_OUTPUT_FIELDS = new Set([
-  "analysis", "auth", "authToken", "chainOfThought", "command", "credentials", "environment",
-  "privateReasoning", "rawStructuredEnvelope", "reasoning", "stderr", "stdout", "thought", "token"
-]);
-const SAFE_SCHEMA_FIELDS = new Set([
-  "$schema", "type", "additionalProperties", "properties", "required", "items", "enum", "const",
-  "minimum", "maximum", "minLength", "maxLength", "format", "description", "title", "minItems", "maxItems"
-]);
 const AjvConstructor = Ajv as unknown as new (options: { allErrors: boolean; strict: boolean }) => {
   compile(schema: object): (input: unknown) => boolean;
 };
 const publicSchemaValidator = new AjvConstructor({ allErrors: true, strict: false });
 
-function publicScalar(value: unknown): value is string | number | boolean | null {
-  return value === null || typeof value === "string" || typeof value === "boolean" ||
-    (typeof value === "number" && Number.isFinite(value));
-}
-
-function projectPublicRecord(input: unknown, fields: ReadonlySet<string>): Record<string, unknown> {
-  if (!isRecord(input)) throw new Error("provider output is not an operation-public object");
-  const output: Record<string, unknown> = {};
-  for (const field of fields) {
-    if (!Object.hasOwn(input, field)) continue;
-    const descriptor = Object.getOwnPropertyDescriptor(input, field);
-    if (!descriptor || !("value" in descriptor) || !publicScalar(descriptor.value)) {
-      throw new Error(`provider output field ${field} is not public scalar data`);
-    }
-    output[field] = descriptor.value;
-  }
-  return output;
-}
-
-function projectXSearch(input: unknown): Record<string, unknown> {
-  if (!isRecord(input) || typeof input.query !== "string" || typeof input.canSearchX !== "boolean" ||
-      !Array.isArray(input.results)) {
-    throw new Error("x-search output does not match its public schema");
-  }
-  const results = input.results.map(item => {
-    const projected = projectPublicRecord(item, new Set(["author", "text", "url", "timestamp"]));
-    if (typeof projected.text !== "string") throw new Error("x-search result text is missing");
-    return projected;
-  });
-  return {
-    query: input.query,
-    canSearchX: input.canSearchX,
-    results,
-    ...(typeof input.notes === "string" ? { notes: input.notes } : {})
-  };
-}
-
-function assertClosedPublicSchema(schema: unknown, path = "$"): asserts schema is Record<string, unknown> {
-  if (!isRecord(schema) || Object.keys(schema).some(key => !SAFE_SCHEMA_FIELDS.has(key))) {
-    throw new Error(`unsafe public output schema at ${path}`);
-  }
-  if (schema.type === "object" || schema.properties !== undefined) {
-    if (schema.type !== "object" || schema.additionalProperties !== false || !isRecord(schema.properties)) {
-      throw new Error(`public object schema must be closed at ${path}`);
-    }
-    for (const [key, child] of Object.entries(schema.properties)) {
-      if (PRIVATE_OUTPUT_FIELDS.has(key)) throw new Error(`private output field in schema at ${path}.${key}`);
-      assertClosedPublicSchema(child, `${path}.${key}`);
-    }
-    if (schema.required !== undefined && (!Array.isArray(schema.required) ||
-        schema.required.some(key => typeof key !== "string" || !Object.hasOwn(schema.properties as object, key)))) {
-      throw new Error(`invalid required fields at ${path}`);
-    }
-  }
-  if (schema.type === "array") {
-    if (schema.items === undefined) throw new Error(`public array schema requires items at ${path}`);
-    assertClosedPublicSchema(schema.items, `${path}[]`);
-  }
-}
-
-function requestPublicSchema(operationId: string, args: unknown): Record<string, unknown> | undefined {
-  if (!isRecord(args) || !["claude.request", "claude.structured_request", "grok.request"].includes(operationId) ||
-      typeof args.jsonSchema !== "string") return undefined;
-  const schema = JSON.parse(args.jsonSchema) as unknown;
-  assertClosedPublicSchema(schema);
-  if (schema.type !== "object") throw new Error("public structured output schema must describe an object");
-  return schema;
-}
-
-export function sanitizeStructuredOutput(
-  operationId: string,
-  input: unknown,
-  secrets: KnownSecretSet,
-  args: unknown
-): unknown {
-  const schema = requestPublicSchema(operationId, args);
-  let projected: unknown;
-  if (schema) {
-    const validate = publicSchemaValidator.compile(schema);
-    if (!validate(input)) throw new Error("provider output does not match the bound public schema");
-    projected = input;
-  } else {
-    projected = operationId === "grok.x_search"
-      ? projectXSearch(input)
-      : Array.isArray(input)
-        ? input.map(item => projectPublicRecord(item, STRUCTURED_PUBLIC_FIELDS[operationId] ?? new Set()))
-        : projectPublicRecord(input, STRUCTURED_PUBLIC_FIELDS[operationId] ?? new Set());
-  }
-  return redactKnownSecrets(projected, secrets);
-}
-
-function warningsFor(provider: ProviderId, args: unknown): ProviderWarning[] {
-  if (provider === "codex" && typeof args === "object" && args !== null && "fullAuto" in args) {
-    return [
-      {
-        code: "compat_field_ignored",
-        message: "fullAuto is accepted for compatibility but current Codex no longer emits --full-auto."
-      }
-    ];
-  }
-
-  return [];
-}
+export { sanitizeStructuredOutput } from "../execution/resultProjection.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function wantsContinueLatest(provider: ProviderId, args: unknown): boolean {
-  if (!isRecord(args)) return false;
-  if ((provider === "claude" || provider === "grok") && args.continueLatest === true) return true;
-  return provider === "agy" && args.continue === true;
-}
-
-function bindExactContinuation(provider: ProviderId, command: PreparedCommand, lease: ContinueLease): void {
-  if (provider !== "agy") return;
-  const nativeConversationId = lease.nativeConversationId;
-  if (!nativeConversationId) throw new SessionError("session_continuation_unavailable");
-  const continueIndex = command.argv.indexOf("--continue");
-  if (continueIndex < 0) throw new SessionError("session_continuation_unavailable");
-  command.argv.splice(continueIndex, 1, "--conversation", nativeConversationId);
-}
-
-function prepareCommand(definition: RequestToolDefinition, adapter: ReturnType<typeof getProvider>, args: unknown): PreparedCommand {
-  if (definition.prepare === "request") return adapter.prepareRequest(args ?? {});
-  if (definition.prepare === "structured" && adapter.prepareStructuredRequest) return adapter.prepareStructuredRequest(args ?? {});
-  if (definition.prepare === "review" && adapter.prepareReview) return adapter.prepareReview(args ?? {});
-  if (definition.prepare === "forkSession" && adapter.prepareForkSession) return adapter.prepareForkSession(args ?? {});
-  if (definition.prepare === "resumeConversation" && adapter.prepareResumeConversation) {
-    return adapter.prepareResumeConversation(args ?? {});
-  }
-  if (definition.prepare === "xSearch" && adapter.prepareXSearch) return adapter.prepareXSearch(args ?? {});
-
-  throw new Error(`Provider ${definition.provider} does not implement ${definition.name}`);
 }
 
 function requestPersistenceInput(
@@ -862,13 +614,6 @@ export function preflightRequestSensitivity(name: RequestToolName, options: Requ
   assertSensitiveExecutionAllowed(requestPersistenceInput(definition, options).policy);
 }
 
-function resolveRequestPersistence(
-  definition: RequestToolDefinition,
-  options: RequestToolOptions
-): ReturnType<typeof resolvePersistencePolicy> {
-  return resolvePersistencePolicy(requestPersistenceInput(definition, options));
-}
-
 export function requestPersistencePreflightFailure(
   provider: ProviderId,
   error: PersistencePolicyError
@@ -889,139 +634,12 @@ export function requestPersistencePreflightFailure(
   );
 }
 
-function firstStructuredRecord(structured: unknown): Record<string, unknown> | undefined {
-  if (isRecord(structured)) return structured;
-  if (Array.isArray(structured)) {
-    return structured.find(isRecord);
-  }
-  return undefined;
-}
-
-function artifactMetadata(paths: ArtifactRun): Record<string, string> {
-  return {
-    manifestId: paths.manifestId,
-    manifestPath: paths.manifestPath
-  };
-}
-
-function executionMetadata(run: CompletedProcess): Record<string, unknown> {
-  return {
-    exitCode: run.exitCode,
-    signal: run.signal,
-    timedOut: run.timedOut,
-    durationMs: run.durationMs,
-    expectedOutputFormat: run.command.expectedOutputFormat,
-    stdoutTruncated: run.stdoutTruncated,
-    stderrTruncated: run.stderrTruncated
-  };
-}
-
-function resultPayload(
-  operationId: string,
-  provider: ProviderId,
-  run: CompletedProcess,
-  warnings: ProviderWarning[],
-  paths: ArtifactRun,
-  secrets: KnownSecretSet,
-  args: unknown
-): { payload: Record<string, unknown>; sessionSource?: Record<string, unknown> } {
-  const parsedStructured = parseStructured(run.command, run);
-  const normalized = unwrapStructuredOutput(provider, parsedStructured);
-  const publicStructured = normalized.structured === undefined
-    ? undefined
-    : sanitizeStructuredOutput(operationId, normalized.structured, secrets, args);
-  const publicText = parsedStructured === undefined
-    ? sanitizeProviderEnvelope(operationId, {
-        [operationId === "codex.review" ? "review" : "text"]: textPreview(run.stdout).text
-      }, secrets)
-    : {};
-  const textField = operationId === "codex.review" ? publicText.review : publicText.text;
-  return { payload: {
-    provider,
-    ok: run.exitCode === 0 && !run.timedOut,
-    ...(typeof textField === "string" ? { text: textField } : {}),
-    ...(publicStructured === undefined ? {} : { structured: publicStructured }),
-    warnings,
-    metadata: {
-      execution: executionMetadata(run),
-      artifacts: artifactMetadata(paths)
-    }
-  }, ...(normalized.sessionSource ? { sessionSource: normalized.sessionSource } : {}) };
-}
-
-function parseFailurePayload(
-  provider: ProviderId,
-  run: CompletedProcess,
-  error: unknown,
-  paths: ArtifactRun
-): Record<string, unknown> {
-  return makeGatewayError({
-    code: "parse_failed",
-    provider,
-    message: "Provider output did not match the operation public schema.",
-    details: {
-      execution: executionMetadata(run),
-      artifacts: artifactMetadata(paths)
-    }
-  }) as unknown as Record<string, unknown>;
-}
-
-
-
-function digest(value: string): string {
-  return `sha256:${createHash("sha256").update(value, "utf8").digest("hex")}`;
-}
-
-function invocationManifest(
-  definition: RequestToolDefinition,
-  command: PreparedCommand,
-  run: CompletedProcess,
-  payload: Record<string, unknown>,
-  paths: ArtifactRun,
-  secrets: KnownSecretSet,
-  revisions: RequestToolOptions["artifactRevisions"]
-): NormalizedArtifactManifest {
-  const field = definition.operationId === "codex.review" ? "review" : "text";
-  const normalizedStructured = payload.structured;
-  const candidate = isRecord(normalizedStructured)
-    ? normalizedStructured
-    : command.expectedOutputFormat === "text" || command.expectedOutputFormat === "plain"
-    ? { [field]: typeof payload.text === "string" ? payload.text : "" }
-    : {};
-  const sanitized = sanitizeProviderEnvelope(definition.operationId, candidate, secrets);
-  const publicText = sanitized[field];
-  return {
-    version: 1,
-    manifestId: paths.manifestId,
-    invocation: {
-      provider: definition.provider,
-      operation: definition.operationId,
-      driverRevision: revisions?.driver ?? PROVIDER_ADAPTER_REVISION,
-      cwdIdentity: digest(command.cwd),
-      policyRevisions: {
-        catalog: revisions?.catalog ?? "catalog-unknown",
-        router: revisions?.router ?? "router-unknown",
-        policy: revisions?.policy ?? "policy-unknown"
-      },
-      argumentHashes: Object.fromEntries(command.argv.map((argument, index) => [`arg${index}`, digest(argument)]))
-    },
-    result: {
-      ok: typeof payload.ok === "boolean" ? payload.ok : run.exitCode === 0 && !run.timedOut,
-      ...(typeof publicText === "string" && publicText ? { text: publicText } : {}),
-      ...(payload.structured === undefined ? {} : {
-        structured: redactKnownSecrets(payload.structured, secrets)
-      })
-    }
-  };
-}
-
 export async function callRequestTool(
   name: string,
   args: unknown,
   options: RequestToolOptions = {}
 ): Promise<CallToolResult> {
   const optionSecrets = knownSecrets(options.knownSecrets ?? []);
-  let activeSecrets = optionSecrets;
   const definition = toolDefinitionsByName.get(name as RequestToolName);
   if (!definition) {
     return jsonResult(makeGatewayError({ code: "unsupported_field", message: `Unknown tool: ${name}` }), true, optionSecrets);
@@ -1059,7 +677,7 @@ export async function callRequestTool(
       ok: false,
       code: "capability_unavailable",
       phase: "runtime",
-      message: "Grok X search requires the exact unified driver and query-bound native trace verifier.",
+      message: "Grok X search requires the unified driver and structured X-source validator.",
       retryable: false,
       warnings: [],
       artifact: null
@@ -1124,9 +742,12 @@ export async function callRequestTool(
         : undefined;
       delete executionArguments.idempotencyKey;
       const media = definition.prepare === "media";
-      const configuredModel = media ? undefined : options.config?.providers[provider].model;
-      const configuredEffort = media ? undefined : options.config?.providers[provider].effort;
-      const argumentModel = isRecord(args) && typeof args.model === "string" ? args.model : undefined;
+      const providerDefaultOnly = media || definition.operationId === "grok.x_search";
+      const configuredModel = providerDefaultOnly ? undefined : options.config?.providers[provider].model;
+      const configuredEffort = providerDefaultOnly ? undefined : options.config?.providers[provider].effort;
+      const argumentModel = providerDefaultOnly
+        ? undefined
+        : isRecord(args) && typeof args.model === "string" ? args.model : undefined;
       const requestedModel = argumentModel ?? configuredModel;
       const boundContinuation = bindUnifiedContinuation(
         definition.operationId,
@@ -1179,119 +800,20 @@ export async function callRequestTool(
     }
   }
 
-  try {
-    const providerOptions = providerOptionsFor(provider, options);
-    const adapter = getProvider(provider, providerOptions);
-    const command = prepareCommand(definition, adapter, args);
-    const persistence = resolveRequestPersistence(definition, options);
-    command.argv.push(...persistence.additionalArgv);
-    const secrets = knownSecrets([
-      ...(options.knownSecrets ?? []),
-      ...Object.values(command.env ?? {}).filter((value): value is string => typeof value === "string" && value.length > 0)
-    ]);
-    activeSecrets = secrets;
-    if (options.config?.timeouts?.requestMs) {
-      command.timeoutMs = options.config.timeouts.requestMs;
-    }
-    const runner = options.runner ?? providerOptions.runner;
-    const continuationRequested = wantsContinueLatest(provider, args);
-    if (continuationRequested && !options.sessionStore) {
-      throw new SessionError("session_continuation_unavailable");
-    }
-    const lease = continuationRequested
-      ? options.sessionStore!.beginContinueLatest(provider, command.cwd)
-      : undefined;
-    const leaseAbort = new AbortController();
-    let leaseFailure: unknown;
-    let leaseRenewal: ReturnType<typeof setInterval> | undefined;
-    const throwIfLeaseLost = () => {
-      if (leaseFailure) throw leaseFailure;
-    };
-    try {
-      if (lease) bindExactContinuation(provider, command, lease);
-      if (lease?.renewAfterMs) {
-        leaseRenewal = setInterval(() => {
-          try {
-            options.sessionStore?.renewContinueLatest(lease.token);
-          } catch (error) {
-            leaseFailure = error;
-            leaseAbort.abort(error);
-          }
-        }, lease.renewAfterMs);
-        leaseRenewal.unref?.();
-      }
-      const artifactStore = new ArtifactStore({ baseDir: options.artifactBaseDir, knownSecrets: secrets.values });
-      const paths = await artifactStore.createRun();
-      throwIfLeaseLost();
-      const run = runner ? await runner(command) : await runProcess(command, {
-        ...options.processOptions,
-        signal: options.signal ? AbortSignal.any([options.signal, leaseAbort.signal]) : leaseAbort.signal
-      });
-      throwIfLeaseLost();
-      // Revalidate ownership at the process boundary even if a custom runner
-      // completes before the interval callback has had a chance to execute.
-      if (lease) options.sessionStore!.renewContinueLatest(lease.token);
-      options.onProcessSettled?.(run);
-      const warnings = warningsFor(provider, args);
-      let payload: Record<string, unknown>;
-      try {
-        const result = resultPayload(definition.operationId, provider, run, warnings, paths, secrets, args);
-        throwIfLeaseLost();
-        payload = result.payload;
-        const session = recordSession(
-          options.sessionStore,
-          definition,
-          command.cwd,
-          args,
-          result.sessionSource ?? firstStructuredRecord(payload.structured),
-          options,
-          lease
-        );
-        if (session) (payload.metadata as Record<string, unknown>).session = session;
-      } catch (error) {
-        if (error instanceof SessionError) throw error;
-        payload = parseFailurePayload(provider, run, error, paths);
-        await artifactStore.writeManifest(
-          paths,
-          invocationManifest(definition, command, run, payload, paths, secrets, options.artifactRevisions)
-        );
-        throwIfLeaseLost();
-        return jsonResult(payload, true, secrets);
-      }
-      await artifactStore.writeManifest(
-        paths,
-        invocationManifest(definition, command, run, payload, paths, secrets, options.artifactRevisions)
-      );
-      throwIfLeaseLost();
-      return jsonResult(payload, run.exitCode !== 0 || run.timedOut, secrets);
-    } finally {
-      if (leaseRenewal) clearInterval(leaseRenewal);
-      if (lease) {
-        options.sessionStore?.endContinueLatest(provider, lease.token);
-      }
-    }
-  } catch (error) {
-    if (error instanceof PersistencePolicyError) {
-      return requestPersistencePreflightFailure(provider, error);
-    }
-    if (error instanceof SessionError) {
-      const code = error.code === "session_busy" ? "provider_busy" : "session_continuation_unavailable";
-      return jsonResult(makeGatewayError({
-        code,
-        message: error.message,
-        provider
-      }), true, activeSecrets);
-    }
-    return jsonResult(
-      makeGatewayError({
-        code: "unsupported_field",
-        message: "Request preparation or execution failed.",
-        provider
-      }),
-      true,
-      activeSecrets
-    );
-  }
+  const unavailable: ExecutionCanonicalResult = {
+    contractVersion: "1.0",
+    requestId: randomUUID(),
+    operation: name,
+    provider,
+    ok: false,
+    code: "capability_unavailable",
+    phase: "runtime",
+    message: "The durable execution service is unavailable.",
+    retryable: false,
+    warnings: [],
+    artifact: null
+  };
+  return toCompactExecutionResult(unavailable);
 }
 
 function toCompactExecutionResult(payload: Awaited<ReturnType<Pick<ExecutionService, "execute">["execute"]>>): CallToolResult {
@@ -1300,68 +822,4 @@ function toCompactExecutionResult(payload: Awaited<ReturnType<Pick<ExecutionServ
     structuredContent: payload as unknown as Record<string, unknown>,
     content: [{ type: "text", text: JSON.stringify(payload) }]
   };
-}
-
-function recordSession(
-  sessionStore: SessionStore | undefined,
-  definition: RequestToolDefinition,
-  cwd: string,
-  args: unknown,
-  parsed: Record<string, unknown> | undefined,
-  options: RequestToolOptions,
-  continuation?: ContinueLease
-): unknown {
-  if (!sessionStore) return undefined;
-  const provider = definition.provider;
-  const persistence = options.persistenceResolution;
-  const requestedModel = options.config?.providers[provider].model ?? null;
-  const metadata = {
-    driverId: persistence?.driverId ?? DEFAULT_DRIVER_IDS[definition.name],
-    modelPolicy: requestedModel ? "exact" : "provider_default",
-    requestedModel,
-    actualModel: parsed && typeof parsed.model === "string" ? parsed.model : null,
-    effort: options.config?.providers[provider].effort ?? null,
-    executionAccessProfile: persistence ? {
-      workspaceScope: persistence.policy.workspaceScope,
-      memory: persistence.policy.memory,
-      sandboxStrength: persistence.policy.requiredSandboxStrength,
-      sideEffect: persistence.policy.sideEffect
-    } : {},
-    policyRevision: options.artifactRevisions?.policy ?? "policy-compat-v1",
-    providerFingerprint: persistence?.fingerprint ?? options.resolveProviderFingerprint?.(provider) ??
-      options.artifactRevisions?.driver ?? PROVIDER_ADAPTER_REVISION,
-    sensitivity: persistence?.policy.sensitivity ?? "internal"
-  };
-
-  if (provider === "agy") {
-    const callerConversation = isRecord(args) && typeof args.conversation === "string"
-      ? args.conversation
-      : undefined;
-    const agyConversation = callerConversation ?? continuation?.nativeConversationId;
-    return sessionStore.recordAgyConversation({
-      cwd,
-      ...(continuation?.gatewaySessionId ? { gatewaySessionId: continuation.gatewaySessionId } : {}),
-      ...(agyConversation ? { conversation: agyConversation } : {}),
-      ...(continuation?.token ? { continuationToken: continuation.token } : {}),
-      metadata
-    });
-  }
-
-  const callerNativeSessionId = isRecord(args) && typeof args.sessionId === "string"
-    ? args.sessionId
-    : continuation?.nativeSessionId;
-  if (!parsed && !callerNativeSessionId && !continuation?.nativeConversationId) return undefined;
-
-  return sessionStore.recordParsedNativeIds({
-    provider,
-    cwd,
-    ...(continuation?.gatewaySessionId ? { gatewaySessionId: continuation.gatewaySessionId } : {}),
-    ...(continuation?.token ? { continuationToken: continuation.token } : {}),
-    parsed: parsed ?? {},
-    ...(callerNativeSessionId ? { callerNativeSessionId } : {}),
-    ...(continuation?.nativeConversationId
-      ? { callerNativeConversationId: continuation.nativeConversationId }
-      : {}),
-    metadata
-  });
 }

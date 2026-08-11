@@ -347,7 +347,7 @@ describe("capability registry", () => {
   it("builds the catalog from discovery and normalized config", () => {
     const registry = CapabilityRegistry.catalog(
       fixtureSnapshot(),
-      normalizeGatewayConfig({ tools: { enabled: ["grok.x_search"], disabled: [] } })
+      normalizeGatewayConfig({ tools: { experimental: ["grok.x_search"], disabled: [] } })
     );
 
     expect(registry.registeredOperations()).toContain("grok.x_search");

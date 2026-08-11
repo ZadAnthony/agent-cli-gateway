@@ -10,6 +10,7 @@ import {
   assertGrokCompatXSearchHasSources,
   assertGrokCompatXSearchResultWithinTrace,
   assertGrokCompatXSearchRuntime,
+  argvForGrokCompatXSearch,
   bindGrokCompatXSearch,
   ensureGrokCompatXSearchExecutionCwd,
   parseGrokCompatXSearchOutput,
@@ -116,7 +117,7 @@ describe("compatibility Grok native X search", () => {
 
   it("treats runtime identity drift as observable degradation in compatibility mode", () => {
     const check = assertGrokCompatXSearchRuntime(
-      snapshot("grok 0.2.111 (future)", "a".repeat(64)),
+      snapshot("grok 0.2.118", "a".repeat(64)),
       "compatibility"
     );
 
@@ -127,7 +128,7 @@ describe("compatibility Grok native X search", () => {
           mode: "compatibility",
           expectedVersion: GROK_COMPAT_X_SEARCH_VERSION,
           expectedSha256: GROK_COMPAT_X_SEARCH_BINARY_SHA256,
-          actualVersion: "grok 0.2.111 (future)",
+          actualVersion: "grok 0.2.118",
           actualSha256: "a".repeat(64)
         }
       })
@@ -143,8 +144,23 @@ describe("compatibility Grok native X search", () => {
     );
   });
 
-  it("requires a discovered runtime identity in every mode", () => {
-    expect(() => assertGrokCompatXSearchRuntime(undefined, "compatibility"))
+  it("keeps an unavailable runtime identity diagnostic-only in compatibility mode", () => {
+    const check = assertGrokCompatXSearchRuntime(undefined, "compatibility");
+
+    expect(check.warnings).toEqual([
+      expect.objectContaining({
+        code: "grok_x_search_runtime_identity_unavailable",
+        details: {
+          mode: "compatibility",
+          expectedVersion: GROK_COMPAT_X_SEARCH_VERSION,
+          expectedSha256: GROK_COMPAT_X_SEARCH_BINARY_SHA256
+        }
+      })
+    ]);
+  });
+
+  it("requires a discovered runtime identity in strict mode", () => {
+    expect(() => assertGrokCompatXSearchRuntime(undefined, "strict"))
       .toThrow("requires a discovered CLI runtime identity");
   });
 
@@ -162,6 +178,19 @@ describe("compatibility Grok native X search", () => {
     });
     expect(check.warnings[0]?.message).not.toContain("x".repeat(100));
     expect(check.warnings[0]?.message).not.toContain("\n");
+    expect(check.warnings[0]?.message).not.toContain(GROK_COMPAT_X_SEARCH_VERSION);
+    expect(check.warnings[0]?.message).not.toContain(GROK_COMPAT_X_SEARCH_BINARY_SHA256);
+    expect(check.warnings[0]?.message).not.toContain("actual version");
+  });
+
+  it("does not pin a model or prescribe provider-private fan-out", () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+    const argv = argvForGrokCompatXSearch(binding);
+    const prompt = argv[argv.indexOf("-p") + 1];
+
+    expect(argv).not.toContain("--model");
+    expect(prompt).not.toContain("fan-out");
+    expect(argv).toEqual(expect.arrayContaining(["--tools", "x_search", "--session-id", sessionId]));
   });
 
   it("accepts only a query-bound native x_search trace and X status sources", async () => {
@@ -287,12 +316,38 @@ describe("compatibility Grok native X search", () => {
     }), binding);
 
     expect(parsed).toMatchObject({
-      terminalSessionId: sessionId,
       result: {
         query: "bitcoin",
         results: [{ url: "https://x.com/xai/status/123" }]
       }
     });
+    expect(parsed.terminalSessionId).toBeUndefined();
+  });
+
+  it.each([
+    {
+      label: "changes the requested query",
+      binding: bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId),
+      source: {
+        query: "ethereum",
+        results: [{ text: "market", url: "https://x.com/a/status/123" }]
+      },
+      message: "did not preserve the bound query"
+    },
+    {
+      label: "exceeds the requested result limit",
+      binding: bindGrokCompatXSearch({ query: "bitcoin", limit: 1 }, sessionId),
+      source: {
+        query: "bitcoin",
+        results: [
+          { text: "first", url: "https://x.com/a/status/123" },
+          { text: "second", url: "https://x.com/b/status/124" }
+        ]
+      },
+      message: "result count exceeded the bound limit"
+    }
+  ])("rejects structured output that $label", ({ binding, source, message }) => {
+    expect(() => parseGrokCompatXSearchOutput(JSON.stringify(source), binding)).toThrow(message);
   });
 
   it("accepts the documented current Grok JSON envelope without pinning benign metadata", () => {
@@ -376,6 +431,23 @@ describe("compatibility Grok native X search", () => {
     }), binding)).toThrow("terminal session id");
   });
 
+  it("rejects legacy streaming output whose terminal session is not the bound session", () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+    const output = [
+      JSON.stringify({ type: "thought", data: "searching" }),
+      JSON.stringify({
+        type: "end",
+        sessionId: "11111111-1111-4111-8111-111111111111",
+        structuredOutput: {
+          query: "bitcoin",
+          results: [{ text: "market", url: "https://x.com/a/status/123" }]
+        }
+      })
+    ].join("\n");
+
+    expect(() => parseGrokCompatXSearchOutput(output, binding)).toThrow("terminal session id");
+  });
+
   it("rejects a current Grok JSON envelope whose text is not the closed business JSON", () => {
     const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
 
@@ -411,7 +483,7 @@ describe("compatibility Grok native X search", () => {
     );
     const root = await traceRoot([{ type: "assistant", content: "unsupported evidence" }]);
 
-    expect(() => verifyGrokCompatXSearchTrace(binding, process.cwd(), parsed.terminalSessionId, root))
+    expect(() => verifyGrokCompatXSearchTrace(binding, process.cwd(), sessionId, root))
       .toThrowError(expect.objectContaining({
         code: "capability_unavailable",
         details: { reason: "native_call_count_mismatch" }

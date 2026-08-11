@@ -1,11 +1,13 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { symlinkSync, unlinkSync } from "node:fs";
+import { chmod, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import { buildChildEnv } from "../src/process/env.js";
 import * as processRunner from "../src/process/runner.js";
-import { runProcess, runSimpleProcess } from "../src/process/runner.js";
+import { runProcess, runSimpleProcess, type RunProcessOptions } from "../src/process/runner.js";
 import type { PreparedCommand } from "../src/types.js";
 
 function nodeCommand(argv: string[], cwd: string, overrides: Partial<PreparedCommand> = {}) {
@@ -16,6 +18,29 @@ function nodeCommand(argv: string[], cwd: string, overrides: Partial<PreparedCom
     timeoutMs: 2_000,
     expectedOutputFormat: "text" as const,
     ...overrides
+  };
+}
+
+type SpawnBoundaryOptions = Pick<
+  RunProcessOptions,
+  "authorizeSpawn" | "expectedExecutableIdentity" | "verifyExecutableIdentity" | "onSpawn"
+>;
+type SpawnBoundaryRunner = (command: PreparedCommand, options: SpawnBoundaryOptions) => Promise<unknown>;
+
+const spawnBoundaryRunners: ReadonlyArray<readonly [string, SpawnBoundaryRunner]> = [
+  ["owned", (command, options) => runProcess(command, options)],
+  ["compatibility", (command, options) => runSimpleProcess(command, options)]
+];
+
+async function currentNodeIdentity() {
+  const canonicalPath = await realpath(process.execPath);
+  const metadata = await stat(canonicalPath);
+  const contents = await readFile(canonicalPath);
+  return {
+    realpath: canonicalPath,
+    size: metadata.size,
+    mtimeMs: metadata.mtimeMs,
+    sha256: createHash("sha256").update(contents).digest("hex")
   };
 }
 
@@ -114,7 +139,7 @@ describe("runSimpleProcess", () => {
       ], directory));
       childPid = (JSON.parse(await waitForFile(ready)) as { childPid: number }).childPid;
       expect(result.exitCode).toBe(0);
-      expect(result.termination.closeConfirmed).toBe(true);
+      expect(result.termination.closeConfirmed).toBe(false);
       expect(result.timedOut).toBe(false);
       // The looping grandchild is not owned by the simple runner.
       expect(processAlive(childPid)).toBe(true);
@@ -136,7 +161,7 @@ describe("runSimpleProcess", () => {
         exitCode: 0,
         stdout: "ok\n",
         timedOut: false,
-        termination: { closeConfirmed: true }
+        termination: { closeConfirmed: false }
       });
     } finally {
       await rm(directory, { recursive: true, force: true });
@@ -776,4 +801,108 @@ describe("runProcess", () => {
       await rm(cwd, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform === "win32").each([
+    ["owned", runProcess],
+    ["compatibility", runSimpleProcess]
+  ])("spawns the checked canonical executable after a %s symlink switch", async (_kind, execute) => {
+    const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-canonical-spawn-"));
+    const binaryA = join(directory, "fixture-a");
+    const binaryB = join(directory, "fixture-b");
+    const executable = join(directory, "fixture-provider");
+    let switched = false;
+    const spawned: string[] = [];
+    try {
+      await writeFile(binaryA, "#!/bin/sh\nprintf 'A'\n", { mode: 0o755 });
+      await writeFile(binaryB, "#!/bin/sh\nprintf 'B'\n", { mode: 0o755 });
+      await chmod(binaryA, 0o755);
+      await chmod(binaryB, 0o755);
+      await symlink(binaryA, executable);
+      const canonicalA = await realpath(binaryA);
+      const metadata = await stat(binaryA);
+      const contents = await readFile(binaryA);
+      const expectedIdentity = {
+        get realpath(): string {
+          if (!switched) {
+            switched = true;
+            unlinkSync(executable);
+            symlinkSync(binaryB, executable);
+          }
+          return canonicalA;
+        },
+        size: metadata.size,
+        mtimeMs: metadata.mtimeMs,
+        sha256: createHash("sha256").update(contents).digest("hex")
+      };
+      const result = await execute({
+        executable,
+        argv: [],
+        cwd: directory,
+        timeoutMs: 1_000,
+        expectedOutputFormat: "text"
+      }, {
+        expectedExecutableIdentity: expectedIdentity,
+        onSpawn: identity => { spawned.push(identity.executableRealpath); }
+      });
+
+      expect(switched).toBe(true);
+      expect(result.stdout).toBe("A");
+      expect(spawned).toEqual([canonicalA]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("spawn authorization after executable identity proof", () => {
+  it.each(spawnBoundaryRunners)(
+    "does not consume authority when a %s executable identity has drifted",
+    async (_kind, execute) => {
+      const authorizeSpawn = vi.fn(async () => true);
+      const onSpawn = vi.fn();
+      const expected = await currentNodeIdentity();
+
+      await expect(execute(nodeCommand(["-e", "process.exit(0)"], process.cwd()), {
+        expectedExecutableIdentity: { ...expected, sha256: "0".repeat(64) },
+        authorizeSpawn,
+        onSpawn
+      })).rejects.toMatchObject({ name: "ProcessCapabilityDriftError" });
+
+      expect(authorizeSpawn).not.toHaveBeenCalled();
+      expect(onSpawn).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(spawnBoundaryRunners)(
+    "does not spawn a %s process when authority is lost during awaited identity hashing",
+    async (_kind, execute) => {
+      const expected = await currentNodeIdentity();
+      let allowHash!: () => void;
+      const hashGate = new Promise<void>(resolve => { allowHash = resolve; });
+      let identityProofStarted!: () => void;
+      const identityProof = new Promise<void>(resolve => { identityProofStarted = resolve; });
+      let authorized = true;
+      const authorizeSpawn = vi.fn(async () => authorized);
+      const onSpawn = vi.fn();
+      const verifyExecutableIdentity: NonNullable<RunProcessOptions["verifyExecutableIdentity"]> = async (...args) => {
+        identityProofStarted();
+        await hashGate;
+        return await processRunner.assertExpectedExecutableIdentity(...args);
+      };
+
+      const running = execute(nodeCommand(["-e", "process.exit(0)"], process.cwd()), {
+        expectedExecutableIdentity: expected,
+        verifyExecutableIdentity,
+        authorizeSpawn,
+        onSpawn
+      });
+      await identityProof;
+      authorized = false;
+      allowHash();
+
+      await expect(running).rejects.toThrow("provider spawn authorization denied");
+      expect(authorizeSpawn).toHaveBeenCalledTimes(1);
+      expect(onSpawn).not.toHaveBeenCalled();
+    }
+  );
 });

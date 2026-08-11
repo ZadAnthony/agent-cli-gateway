@@ -12,6 +12,7 @@ import { NormalizedExecutionPolicySchema } from "../policy/normalize.js";
 import type { DriverPolicyDescriptor } from "../policy/types.js";
 import type { Router } from "../routing/router.js";
 import type { RouterCandidateInput, RouterPlanInput } from "../routing/types.js";
+import type { DiscoveryDriverGeneration } from "../execution/freshnessGeneration.js";
 import { controlError, controlSuccess } from "./result.js";
 
 const PROVIDERS = ["claude", "codex", "grok", "agy"] as const satisfies readonly ProviderId[];
@@ -43,6 +44,13 @@ export interface ControlToolServices {
   discovery: DiscoveryManager;
   capabilities: CapabilityRegistry;
   router: Router;
+  /** Optional resident-Gateway owner for one atomic discovery/catalog generation. */
+  freshness?: {
+    acquire(providers: readonly ProviderId[]): Promise<DiscoveryDriverGeneration>;
+    refresh(): Promise<DiscoveryDriverGeneration>;
+  };
+  /** Keeps a route plan on the generation acquired for that exact request. */
+  planRoute?(input: RouterPlanInput, generation?: DiscoveryDriverGeneration): ReturnType<Router["plan"]>;
   status(): GatewayStatus;
   requestId?(): string;
 }
@@ -295,8 +303,25 @@ const valueSchemas: Record<ControlToolName, Record<string, unknown>> = {
     diagnostics: strictObject({
       ready: { type: "boolean" },
       eligibleProviders: { type: "array", items: providerIdJsonSchema },
+      verifiedExecutionDriverCount: { type: "integer", minimum: 0 },
+      verifiedExecutionProviders: { type: "array", items: providerIdJsonSchema },
+      availability: { type: "string", enum: ["available", "unavailable"] },
+      unavailabilityReason: {
+        type: "string",
+        enum: ["execution_generation_unavailable", "no_verified_execution_driver"]
+      },
+      lastRefreshFailure: strictObject({
+        code: { type: "string", const: "catalog_unavailable" },
+        reason: {
+          type: "string",
+          enum: ["refresh_deadline_exceeded", "catalog_publication_failed", "discovery_probe_failed"]
+        }
+      }, ["code", "reason"]),
       matrixRevision: { type: "string", minLength: 1 }
-    }, ["ready", "eligibleProviders", "matrixRevision"])
+    }, [
+      "ready", "eligibleProviders", "verifiedExecutionDriverCount", "verifiedExecutionProviders",
+      "availability", "matrixRevision"
+    ])
   }, ["version", "transport", "stateStore", "revisions"]),
   provider_catalog: strictObject({
     revision: { type: "string", minLength: 1 },
@@ -549,6 +574,31 @@ function invalidInputResult(name: string, id: string, error: z.ZodError): CallTo
   });
 }
 
+function refreshFailureReason(error: unknown): "refresh_deadline_exceeded" | "catalog_publication_failed" | "discovery_probe_failed" {
+  const details = error && typeof error === "object" && !Array.isArray(error)
+    ? (error as { details?: unknown }).details
+    : undefined;
+  const reason = details && typeof details === "object" && !Array.isArray(details)
+    ? (details as { reason?: unknown }).reason
+    : undefined;
+  if (reason === "refresh_deadline_exceeded" || reason === "catalog_publication_failed" ||
+      reason === "discovery_probe_failed") return reason;
+  const message = error instanceof Error ? error.message.toLowerCase() : "";
+  if (message.includes("deadline") || message.includes("timeout") || message.includes("timed out")) {
+    return "refresh_deadline_exceeded";
+  }
+  if (
+    message.includes("publish") ||
+    message.includes("publication") ||
+    message.includes("cache write") ||
+    message.includes("cache replace") ||
+    message.includes("cache did not retain")
+  ) {
+    return "catalog_publication_failed";
+  }
+  return "discovery_probe_failed";
+}
+
 export function controlToolDefinitions(): Tool[] {
   return definitions.map(definition => structuredClone(definition));
 }
@@ -581,7 +631,17 @@ export async function callControlTool(
 
   try {
     if (name === "gateway_status") return controlSuccess(name, id, services.status());
-    const snapshot = currentSnapshot(services);
+    if (name === "discovery_refresh" && services.freshness) {
+      const refreshed = await services.freshness.refresh();
+      return controlSuccess(name, id, {
+        revision: refreshed.snapshot.revision,
+        observedAt: refreshed.snapshot.observedAt
+      });
+    }
+    const generation = name === "route_plan" && routeArguments && services.freshness
+      ? await services.freshness.acquire(routeArguments.allowedProviders)
+      : undefined;
+    const snapshot = generation?.snapshot ?? currentSnapshot(services);
     if (name === "provider_catalog") return controlSuccess(name, id, providerCatalog(snapshot));
     if (name === "model_catalog") return controlSuccess(name, id, modelCatalog(snapshot));
     if (name === "capability_catalog") {
@@ -602,18 +662,25 @@ export async function callControlTool(
     }
     if (name === "route_plan") {
       if (!routeArguments) throw new Error("validated route arguments are unavailable");
-      return controlSuccess(name, id, services.router.plan(routeInput(routeArguments, services, snapshot)));
+      const input = routeInput(routeArguments, services, snapshot);
+      return controlSuccess(name, id, services.planRoute
+        ? services.planRoute(input, generation)
+        : services.router.plan(input));
     }
     const refreshed = await services.discovery.refresh();
     return controlSuccess(name, id, { revision: refreshed.revision, observedAt: refreshed.observedAt });
   } catch (error) {
+    const refreshing = name === "discovery_refresh";
     return controlError({
       operation: name,
       requestId: id,
-      code: name === "discovery_refresh" ? "catalog_unavailable" : "capability_unavailable",
-      phase: name === "discovery_refresh" ? "discovery" : name === "route_plan" ? "routing" : "control",
-      message: error instanceof Error ? error.message : String(error),
-      retryable: name === "discovery_refresh"
+      code: refreshing ? "catalog_unavailable" : "capability_unavailable",
+      phase: refreshing ? "discovery" : name === "route_plan" ? "routing" : "control",
+      message: refreshing
+        ? "The verified execution catalog could not be refreshed. The last published generation remains active."
+        : error instanceof Error ? error.message : String(error),
+      retryable: refreshing,
+      ...(refreshing ? { details: { reason: refreshFailureReason(error) } } : {})
     });
   }
 }

@@ -3,6 +3,7 @@ import type { OperationSpec } from "../../../jobs/types.js";
 import { evaluateDriverPolicy } from "../../../policy/evaluate.js";
 import type { NormalizedExecutionPolicy } from "../../../policy/types.js";
 import type { PreparedCommand, ProviderWarning } from "../../../types.js";
+import type { InvocationProcessHost } from "../../../process/invocationProcessHost.js";
 import {
   compatibilityEvidenceHashes,
   discoveryEvidenceFromMatch,
@@ -10,7 +11,6 @@ import {
 } from "../registry.js";
 import { bindModel, verifyActualModel, type ModelBinding } from "../modelBinding.js";
 import {
-  throwDriverFailureWithConfirmedProcessClose,
   type DiscoveryContext,
   type DriverDiscoveryEvidence,
   type DriverEventSink,
@@ -50,7 +50,7 @@ export interface GrokProcessResult {
 }
 
 export interface GrokProcessExecutor {
-  run(command: PreparedCommand, signal: AbortSignal): Promise<GrokProcessResult>;
+  run(command: PreparedCommand, signal: AbortSignal, processHost?: InvocationProcessHost): Promise<GrokProcessResult>;
 }
 
 export type GrokSessionInput =
@@ -472,13 +472,13 @@ export function createGrokHeadlessDriver(options: CreateGrokHeadlessDriverOption
       }));
       return invocation;
     },
-    async execute(invocation, sink: DriverEventSink, signal: AbortSignal): Promise<DriverRawResult> {
+    async execute(invocation, sink: DriverEventSink, signal: AbortSignal, processHost?: InvocationProcessHost): Promise<DriverRawResult> {
       const state = states.get(invocation as object);
       if (!state || invocation.command !== state.command) return fail("capability_drift", "Grok headless invocation is not owned");
       states.delete(invocation as object);
       if (signal.aborted) return fail("cancelled", "Grok execution was cancelled before start");
       let completed: GrokProcessResult;
-      try { completed = await executor.run(state.command, signal); }
+      try { completed = await executor.run(state.command, signal, processHost); }
       catch {
         if (signal.aborted) return fail("cancelled", "Grok execution was cancelled");
         return fail("provider_failure", "Grok process execution failed");
@@ -525,7 +525,7 @@ export function createGrokHeadlessDriver(options: CreateGrokHeadlessDriverOption
         }));
         return raw;
       } catch (error) {
-        throwDriverFailureWithConfirmedProcessClose(error);
+        throw error;
       }
     },
     async normalize(raw, operationId) {

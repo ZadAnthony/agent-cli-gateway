@@ -47,7 +47,7 @@ const capabilities: ProviderCapabilities = {
   warnings: [
     {
       code: "grok_x_search_experimental",
-      message: "Grok X search is Experimental and requires exact opt-in plus the accepted CLI binary and query-bound native trace."
+      message: "Grok X search is Experimental and requires exact opt-in plus bounded request and structured X-source validation."
     }
   ]
 };

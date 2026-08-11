@@ -1,6 +1,10 @@
+import { createRequire } from "node:module";
+
+const packageMetadata = createRequire(import.meta.url)("../../package.json") as { version: string };
+
 export const OPERATION_SPEC_VERSION = 2 as const;
-export const GATEWAY_PACKAGE_VERSION = "0.1.0" as const;
-export const WORKER_PACKAGE_VERSION = "0.1.0" as const;
+export const GATEWAY_PACKAGE_VERSION = packageMetadata.version;
+export const WORKER_PACKAGE_VERSION = GATEWAY_PACKAGE_VERSION;
 export const PROVIDER_ADAPTER_ID = "gateway.provider-cli" as const;
 export const PROVIDER_ADAPTER_REVISION = "adapter-v1" as const;
 export const CATALOG_REVISION_SEED = "catalog-v1" as const;

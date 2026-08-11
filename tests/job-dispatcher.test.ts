@@ -1,12 +1,13 @@
 import { EventEmitter } from "node:events";
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
-import { main, type CliDependencies } from "../src/cli.js";
-import { normalizeGatewayConfig } from "../src/config/schema.js";
+import { main, providerScopedConfig, type CliDependencies } from "../src/cli.js";
+import { normalizeGatewayConfig, normalizeQueuedV1GatewayConfig } from "../src/config/schema.js";
 import { MemoryDiscoveryCache } from "../src/discovery/cache.js";
 import { runDoctor } from "../src/doctor.js";
 import { detachedWorkerSpawner, JobDispatcher } from "../src/jobs/dispatcher.js";
@@ -14,16 +15,17 @@ import {
   computeJobPolicyRevision,
   computeExecutionConfigRevision,
   createInternalWorkerBootstrapEnv,
+  executionConfigProjection,
   INTERNAL_WORKER_CONFIG_ENV,
   INTERNAL_WORKER_CONFIG_FINGERPRINT_ENV,
   INTERNAL_WORKER_STATE_PATH_ENV,
+  LegacyV2ArtifactBootstrapIncompatibleError,
   parseInternalWorkerBootstrap
 } from "../src/jobs/bootstrap.js";
+import { canonicalJson } from "../src/jobs/idempotency.js";
 import { JobRepository } from "../src/jobs/repository.js";
-import { JobWorker } from "../src/jobs/worker.js";
 import type { WorkerSpawnRequest } from "../src/jobs/types.js";
 import { openFixtureStateStore } from "../src/state/testing.js";
-import { callJobTool } from "../src/tools/jobTools.js";
 
 function operation(suffix: string) {
   return {
@@ -54,127 +56,31 @@ async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs 
 }
 
 describe("JobDispatcher", () => {
-  it("fingerprints the complete secret-free execution config", () => {
+  it("fingerprints every retained v2 execution setting", () => {
     const base = normalizeGatewayConfig({
-      version: 1,
-      providers: { codex: { binary: "/runtime/codex-a", model: "model-a", enabled: true } },
-      transport: { kind: "loopback_http", bearerToken: "secret-a" }
+      version: 2,
+      executionMode: "strict",
+      stateBaseDir: "/runtime/state",
+      providers: { codex: { binary: "/runtime/codex-a", enabled: true } }
     });
     const changes = [
-      normalizeGatewayConfig({ version: 1, providers: { codex: { binary: "/runtime/codex-b", model: "model-a", enabled: true } } }),
-      normalizeGatewayConfig({ version: 1, providers: { codex: { binary: "/runtime/codex-a", model: "model-b", enabled: true } } }),
-      normalizeGatewayConfig({ version: 1, providers: { codex: { binary: "/runtime/codex-a", model: "model-a", enabled: false } } }),
-      normalizeGatewayConfig({ version: 1, providers: { codex: { binary: "/runtime/codex-a", model: "model-a", enabled: true, driver: "alternate-driver" } } }),
-      normalizeGatewayConfig({ version: 1, providers: { codex: { binary: "/runtime/codex-a", model: "model-a", enabled: true, effort: "high" } } }),
-      normalizeGatewayConfig({ version: 1, providers: { codex: { binary: "/runtime/codex-a", model: "model-a", enabled: true } }, tools: { disabled: ["codex_exec"] } }),
-      normalizeGatewayConfig({ version: 1, providers: { codex: { binary: "/runtime/codex-a", model: "model-a", enabled: true } }, routing: { providerOrder: ["codex", "claude", "grok", "agy"] } }),
-      normalizeGatewayConfig({ version: 1, providers: { codex: { binary: "/runtime/codex-a", model: "model-a", enabled: true } }, context: { budgetBytes: base.context.budgetBytes + 1 } }),
-      normalizeGatewayConfig({ version: 1, providers: { codex: { binary: "/runtime/codex-a", model: "model-a", enabled: true } }, access: { memory: "session_only" } }),
-      normalizeGatewayConfig({ version: 1, providers: { codex: { binary: "/runtime/codex-a", model: "model-a", enabled: true } }, network: { agentToolEgress: "deny" } }),
-      normalizeGatewayConfig({ version: 1, providers: { codex: { binary: "/runtime/codex-a", model: "model-a", enabled: true } }, sideEffects: { policy: "allow_workspace" } }),
-      normalizeGatewayConfig({ version: 1, providers: { codex: { binary: "/runtime/codex-a", model: "model-a", enabled: true } }, concurrency: { maxConcurrentJobs: base.concurrency.maxConcurrentJobs + 1 } }),
-      normalizeGatewayConfig({ version: 1, providers: { codex: { binary: "/runtime/codex-a", model: "model-a", enabled: true } }, timeouts: { requestMs: base.timeouts.requestMs + 1 } }),
-      normalizeGatewayConfig({ version: 1, providers: { codex: { binary: "/runtime/codex-a", model: "model-a", enabled: true } }, output: { maxBytes: base.output.maxBytes + 1 } }),
-      normalizeGatewayConfig({ version: 1, providers: { codex: { binary: "/runtime/codex-a", model: "model-a", enabled: true } }, persistence: { gatewayPersistenceMode: "durable" } }),
-      normalizeGatewayConfig({ version: 1, artifactBaseDir: "/runtime/alternate-artifacts", providers: { codex: { binary: "/runtime/codex-a", model: "model-a", enabled: true } } })
+      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", providers: { codex: { binary: "/runtime/codex-b", enabled: true } } }),
+      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", providers: { codex: { binary: "/runtime/codex-a", enabled: false } } }),
+      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", tools: { experimental: ["grok.x_search"] } }),
+      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", tools: { allowlist: ["gateway_status"] } }),
+      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", tools: { disabled: ["job_cancel"] } }),
+      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", tools: { surface: "full" } }),
+      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", routing: { providerOrder: ["codex", "claude", "grok", "agy"] } }),
+      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", routing: { costClasses: { codex: "premium" } } }),
+      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", sideEffects: { hostPrivilegedRouting: "trusted_workspace" } }),
+      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", timeouts: { requestMs: base.timeouts.requestMs + 1 } }),
+      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", output: { maxBytes: base.output.maxBytes + 1 } }),
+      normalizeGatewayConfig({ version: 2, executionMode: "compatibility", stateBaseDir: "/runtime/state" }),
+      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/alternate-state" })
     ];
 
     const revision = computeExecutionConfigRevision(base);
     expect(changes.map(computeExecutionConfigRevision)).not.toContain(revision);
-    expect(computeExecutionConfigRevision(normalizeGatewayConfig({
-      version: 1,
-      providers: { codex: { binary: "/runtime/codex-a", model: "model-a", enabled: true } },
-      transport: { kind: "loopback_http", bearerToken: "secret-b" }
-    }))).toBe(revision);
-  });
-
-  it("marks a queued job incompatible when restart changes only the configured provider binary", async () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const configA = normalizeGatewayConfig({ providers: { codex: { binary: "/runtime/codex-a" } } });
-      const configB = normalizeGatewayConfig({ providers: { codex: { binary: "/runtime/codex-b" } } });
-      expect(computeJobPolicyRevision(configA)).toBe(computeJobPolicyRevision(configB));
-      const repository = new JobRepository(fixture.store);
-      const started = await callJobTool("job_start", {
-        toolName: "codex_exec",
-        arguments: { prompt: "must not spawn either configured binary" },
-        idempotencyKey: "restart-config-drift"
-      }, { jobRepository: repository, config: configA });
-      if (started.isError || started.content[0]?.type !== "text") throw new Error("job creation failed");
-      const jobId = String((JSON.parse(started.content[0].text) as { jobId: string }).jobId);
-      const execute = vi.fn(async () => ({ impossible: true }));
-      const dispatcher = new JobDispatcher(repository, async request => {
-        await new JobWorker(repository, {
-          ownerId: "worker-config-b", config: configB, execute
-        }).run(request.jobId, request.fence);
-      }, { ownerId: "dispatcher-config-b", config: configB });
-
-      await dispatcher.scanOnce();
-
-      expect(repository.get(jobId)).toMatchObject({ state: "incompatible" });
-      expect(repository.get(jobId)?.spawnIntentAt).toBeUndefined();
-      expect(execute).not.toHaveBeenCalled();
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("forces a non-Codex provider to the persisted execution cwd after ambient cwd drift", async () => {
-    const fixture = openFixtureStateStore();
-    const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-worker-cwd-"));
-    const creationCwd = join(directory, "creation");
-    const workerCwd = join(directory, "worker");
-    const marker = join(directory, "provider-cwd.txt");
-    const binary = join(directory, "fake-grok");
-    const originalCwd = process.cwd();
-    try {
-      await Promise.all([mkdir(creationCwd), mkdir(workerCwd)]);
-      await writeFile(binary, `#!/usr/bin/env node\nrequire('fs').writeFileSync(${JSON.stringify(marker)},process.cwd());process.stdout.write('fake output');\n`, "utf8");
-      await chmod(binary, 0o700);
-      fixture.setNow(new Date().toISOString());
-      const config = normalizeGatewayConfig({
-        version: 1,
-        artifactBaseDir: join(directory, "artifacts"),
-        providers: { grok: { binary } }
-      });
-      const repository = new JobRepository(fixture.store, { dispatchLeaseMs: 60_000 });
-      process.chdir(creationCwd);
-      const started = await callJobTool("job_start", {
-        toolName: "grok_request",
-        arguments: { prompt: "persisted cwd" },
-        idempotencyKey: "persisted-non-codex-cwd"
-      }, {
-        jobRepository: repository,
-        config,
-        artifactRevisions: {
-          driver: "grok.headless-v1",
-          catalog: "catalog-cwd",
-          router: "router-cwd",
-          policy: computeJobPolicyRevision(config)
-        }
-      });
-      if (started.isError || started.content[0]?.type !== "text") throw new Error("job creation failed");
-      const jobId = String((JSON.parse(started.content[0].text) as { jobId: string }).jobId);
-      process.chdir(workerCwd);
-      const dispatcher = new JobDispatcher(repository, async request => {
-        const stderr: string[] = [];
-        const code = await main(request.argv, {
-          stdout: () => undefined,
-          stderr: value => stderr.push(value),
-          env: request.env
-        });
-        expect({ code, stderr }).toEqual({ code: 0, stderr: [] });
-      }, { ownerId: "dispatcher-persisted-cwd", config });
-
-      await dispatcher.scanOnce();
-
-      expect(repository.get(jobId)).toMatchObject({ state: "succeeded" });
-      expect(await readFile(marker, "utf8")).toBe(await realpath(creationCwd));
-    } finally {
-      process.chdir(originalCwd);
-      fixture.close();
-      await rm(directory, { recursive: true, force: true });
-    }
   });
 
   it("projects only the safe child environment into a real detached worker", async () => {
@@ -423,9 +329,8 @@ describe("JobDispatcher", () => {
       const job = repository.create(operation("state-locator"));
       const wrongConfigPath = `${fixture.directory}/ambient-config.json`;
       await writeFile(wrongConfigPath, JSON.stringify({
-        version: 1,
-        stateBaseDir: `${fixture.directory}/wrong-state`,
-        artifactBaseDir: `${fixture.directory}/wrong-artifacts`
+        version: 2,
+        stateBaseDir: `${fixture.directory}/wrong-state`
       }), "utf8");
       let childCode: number | undefined;
       const childStderr: string[] = [];
@@ -455,23 +360,20 @@ describe("JobDispatcher", () => {
 
   it("projects a strict non-secret worker bootstrap and rejects partial or tampered reserved env", () => {
     const config = normalizeGatewayConfig({
-      version: 1,
-      artifactBaseDir: "/tmp/parent-artifacts",
+      version: 2,
       stateBaseDir: "/tmp/parent-state",
-      providers: { codex: { binary: "/tmp/fake-codex" } },
-      transport: { kind: "loopback_http", bearerToken: "must-not-cross-worker-boundary" }
+      providers: { codex: { binary: "/tmp/fake-codex" } }
     });
     const policyRevision = computeJobPolicyRevision(config);
     const env = createInternalWorkerBootstrapEnv(config, policyRevision, "/tmp/parent-state/state.sqlite");
 
-    expect(env[INTERNAL_WORKER_CONFIG_ENV]).not.toContain("must-not-cross-worker-boundary");
+    expect(env[INTERNAL_WORKER_CONFIG_ENV]).not.toContain("loopback_http");
     expect(parseInternalWorkerBootstrap(env)).toMatchObject({
       statePath: "/tmp/parent-state/state.sqlite",
       policyRevision,
       config: {
-        artifactBaseDir: "/tmp/parent-artifacts",
         providers: { codex: { binary: "/tmp/fake-codex" } },
-        transport: { kind: "stdio" }
+        version: 2
       }
     });
     expect(() => parseInternalWorkerBootstrap({
@@ -491,103 +393,192 @@ describe("JobDispatcher", () => {
     })).toThrow("Internal worker bootstrap exceeds size limit");
   });
 
-  it("executes a bound job with the immutable parent bootstrap and rejects policy drift before provider spawn", async () => {
+  it("does not serialize CLI-scoped model or effort into a v2 worker bootstrap", () => {
+    const scoped = providerScopedConfig(
+      normalizeGatewayConfig({ version: 2, providers: { codex: { binary: "/tmp/fake-codex" } } }),
+      "codex",
+      "gpt-5.6-sol",
+      "high"
+    );
+    const policyRevision = computeJobPolicyRevision(scoped);
+    const env = createInternalWorkerBootstrapEnv(scoped, policyRevision, "/tmp/scoped-state.sqlite");
+
+    expect(JSON.parse(env[INTERNAL_WORKER_CONFIG_ENV])).toMatchObject({
+      config: { version: 2, providers: { codex: { binary: "/tmp/fake-codex", enabled: true } } }
+    });
+    expect(env[INTERNAL_WORKER_CONFIG_ENV]).not.toContain("gpt-5.6-sol");
+    expect(parseInternalWorkerBootstrap(env)?.config.providers.codex).toEqual({
+      enabled: true,
+      binary: "/tmp/fake-codex"
+    });
+  });
+
+  it("terminalizes a canonical historical v2 artifact bootstrap before provider startup", async () => {
     const fixture = openFixtureStateStore();
-    const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-bound-bootstrap-"));
-    const parentArtifacts = join(directory, "parent-artifacts");
-    const wrongArtifacts = join(directory, "wrong-artifacts");
-    const parentMarker = join(directory, "parent-provider.log");
-    const wrongMarker = join(directory, "wrong-provider.log");
-    const parentBinary = join(directory, "parent-codex");
-    const wrongBinary = join(directory, "wrong-codex");
-    const script = (marker: string, output: string) => `#!/usr/bin/env node\nrequire('fs').appendFileSync(${JSON.stringify(marker)},'spawn\\n');process.stdout.write(${JSON.stringify(output)});\n`;
     try {
       fixture.setNow(new Date().toISOString());
-      await writeFile(parentBinary, script(parentMarker, "parent fake output"), "utf8");
-      await writeFile(wrongBinary, script(wrongMarker, "wrong ambient output"), "utf8");
-      await chmod(parentBinary, 0o700);
-      await chmod(wrongBinary, 0o700);
-      const ambientConfigPath = join(directory, "ambient-config.json");
-      await writeFile(ambientConfigPath, JSON.stringify({
-        version: 1,
-        artifactBaseDir: wrongArtifacts,
-        stateBaseDir: join(directory, "wrong-state"),
-        providers: { codex: { binary: wrongBinary } }
-      }), "utf8");
-      const config = normalizeGatewayConfig({
-        version: 1,
-        artifactBaseDir: parentArtifacts,
-        stateBaseDir: join(directory, "configured-parent-state"),
-        providers: { codex: { binary: parentBinary } },
-        transport: { kind: "loopback_http", bearerToken: "bootstrap-secret-canary" }
-      });
-      const policyRevision = computeJobPolicyRevision(config);
-      const repository = new JobRepository(fixture.store, { dispatchLeaseMs: 60_000 });
-      const create = async (suffix: string, persistedPolicyRevision: string) => {
-        const result = await callJobTool("job_start", {
-          toolName: "codex_exec",
-          arguments: { prompt: suffix },
-          idempotencyKey: `bootstrap-${suffix}`
-        }, {
-          jobRepository: repository,
-          config,
-          artifactBaseDir: config.artifactBaseDir,
-          artifactRevisions: {
-            driver: "adapter-v0",
-            catalog: "catalog-bootstrap",
-            router: "router-bootstrap",
-            policy: persistedPolicyRevision
-          }
-        });
-        if (result.isError || result.content[0]?.type !== "text") throw new Error("bound job creation failed");
-        return repository.get(String((JSON.parse(result.content[0].text) as { jobId: string }).jobId))!;
+      const repository = new JobRepository(fixture.store);
+      const job = repository.create(operation("legacy-v2-artifact-bootstrap"));
+      const claim = repository.claimQueued(job.jobId, "dispatcher-legacy-v2-artifact");
+      const current = normalizeGatewayConfig({ version: 2, stateBaseDir: fixture.directory });
+      const policyRevision = computeJobPolicyRevision(current);
+      const config = {
+        ...executionConfigProjection(current),
+        artifactBaseDir: "/tmp/legacy-v2-artifacts"
       };
-      const execute = await create("execute", policyRevision);
-      let capturedEnv: NodeJS.ProcessEnv | undefined;
-      const spawn = async (request: WorkerSpawnRequest) => {
-        capturedEnv = request.env;
-        const stderr: string[] = [];
-        const code = await main(request.argv, {
-          stdout: () => undefined,
-          stderr: text => stderr.push(text),
-          env: { AGENT_CLI_GATEWAY_CONFIG: ambientConfigPath, ...request.env }
-        });
-        expect({ code, stderr }).toEqual({ code: 0, stderr: [] });
-      };
-      const dispatcher = new JobDispatcher(repository, spawn, {
-        ownerId: "dispatcher-bound-bootstrap",
+      const serialized = canonicalJson({
+        version: 1,
+        statePath: fixture.databasePath,
+        policyRevision,
         config
       });
-
-      await dispatcher.scanOnce();
-
-      expect(repository.get(execute.jobId)).toMatchObject({ state: "succeeded" });
-      expect(await readFile(parentMarker, "utf8")).toBe("spawn\n");
-      await expect(readFile(wrongMarker, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
-      expect(await readdir(parentArtifacts)).not.toEqual([]);
-      await expect(readdir(wrongArtifacts)).rejects.toMatchObject({ code: "ENOENT" });
-      expect(capturedEnv?.[INTERNAL_WORKER_CONFIG_ENV]).not.toContain("bootstrap-secret-canary");
-
-      const tamperedEnv = {
-        ...capturedEnv,
-        [INTERNAL_WORKER_CONFIG_FINGERPRINT_ENV]: "sha256:" + "0".repeat(64)
+      const env = {
+        [INTERNAL_WORKER_STATE_PATH_ENV]: fixture.databasePath,
+        [INTERNAL_WORKER_CONFIG_ENV]: serialized,
+        [INTERNAL_WORKER_CONFIG_FINGERPRINT_ENV]: `sha256:${createHash("sha256").update(serialized, "utf8").digest("hex")}`
       };
-      const tamperedStderr: string[] = [];
-      expect(await main(
-        ["internal-job-worker", "--job-id", "tampered", "--fence", "1"],
-        { stdout: () => undefined, stderr: text => tamperedStderr.push(text), env: tamperedEnv }
-      )).toBe(2);
-      expect(tamperedStderr.join("")).toContain("Invalid internal worker bootstrap fingerprint");
 
-      const mismatch = await create("policy-mismatch", "policy-wrong");
-      await dispatcher.scanOnce();
-      expect(repository.get(mismatch.jobId)).toMatchObject({ state: "incompatible" });
-      expect(repository.get(mismatch.jobId)?.spawnIntentAt).toBeUndefined();
-      expect(await readFile(parentMarker, "utf8")).toBe("spawn\n");
+      expect(() => parseInternalWorkerBootstrap(env)).toThrow(LegacyV2ArtifactBootstrapIncompatibleError);
+      const code = await main(
+        ["internal-job-worker", "--job-id", job.jobId, "--fence", String(claim.fence)],
+        { stdout: () => undefined, stderr: () => undefined, env }
+      );
+
+      expect(code).toBe(0);
+      expect(repository.get(job.jobId)).toMatchObject({ state: "incompatible" });
     } finally {
       fixture.close();
-      await rm(directory, { recursive: true, force: true });
     }
+  });
+
+  it("preserves a queued v1 bootstrap instead of applying v2 tool semantics", () => {
+    // This is the exact config projection produced by the pre-v2 worker
+    // bootstrap. It deliberately has no executionMode and always uses stdio.
+    const historicalConfig = {
+      version: 1,
+      artifactBaseDir: "/tmp/legacy-v1-artifacts",
+      stateBaseDir: "/tmp/legacy-v1-state",
+      providers: {
+        claude: { enabled: true, binary: "claude" },
+        codex: { enabled: true, binary: "codex" },
+        grok: { enabled: true, binary: "grok", driver: "grok.headless", model: "legacy-model", effort: "high" },
+        agy: { enabled: true, binary: "agy" }
+      },
+      tools: { enabled: ["grok.x_search", "provider_health"], disabled: [], surface: "default" },
+      routing: {
+        primaryProvider: "grok",
+        offloadPolicy: "cost_aware",
+        providerOrder: ["claude", "codex", "grok", "agy"],
+        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
+      },
+      context: { mode: "scoped", budgetBytes: 1_024 },
+      access: {
+        workspaceScope: "workspace",
+        ambientConfig: "native",
+        memory: "disabled",
+        toolAllowlist: [],
+        toolDenylist: [],
+        requiredSandboxStrength: "none",
+        writableRoots: []
+      },
+      network: {
+        gatewayDiscoveryEgress: "local_only",
+        providerControlEgress: "allow",
+        modelEgress: "require",
+        agentToolEgress: "allow"
+      },
+      sideEffects: { policy: "read_only", hostPrivilegedRouting: "trusted_workspace" },
+      persistence: { gatewayPersistenceMode: "auto" },
+      concurrency: { maxConcurrentJobs: 4, maxConcurrentPerProvider: 1 },
+      timeouts: { healthMs: 30_000, requestMs: 180_000, idleMs: 30_000 },
+      output: { maxBytes: 1_048_576 },
+      transport: { kind: "stdio" }
+    };
+    const queued = normalizeQueuedV1GatewayConfig(historicalConfig);
+    const policyRevision = computeJobPolicyRevision(queued);
+    const statePath = "/tmp/legacy-v1-state.sqlite";
+    const serialized = canonicalJson({ version: 1, statePath, policyRevision, config: historicalConfig });
+    const env = {
+      [INTERNAL_WORKER_STATE_PATH_ENV]: statePath,
+      [INTERNAL_WORKER_CONFIG_ENV]: serialized,
+      [INTERNAL_WORKER_CONFIG_FINGERPRINT_ENV]: `sha256:${createHash("sha256").update(serialized, "utf8").digest("hex")}`
+    };
+
+    expect(parseInternalWorkerBootstrap(env)).toMatchObject({
+      config: {
+        version: 1,
+        providers: { grok: { model: "legacy-model", effort: "high" } },
+        tools: {
+          experimental: ["grok.x_search", "provider_health"],
+          allowlist: ["grok.x_search", "provider_health"]
+        }
+      }
+    });
+  });
+
+  it("accepts the historical default-primary v1 policy hash while keeping its serialized projection sparse", () => {
+    // Captured pre-v2 shape: primaryProvider was absent in the serialized
+    // execution projection but represented as null in the policy revision.
+    const historicalConfig = {
+      version: 1,
+      artifactBaseDir: "/tmp/legacy-default-primary-artifacts",
+      stateBaseDir: "/tmp/legacy-default-primary-state",
+      providers: {
+        claude: { enabled: true, binary: "claude" },
+        codex: { enabled: true, binary: "codex" },
+        grok: { enabled: true, binary: "grok" },
+        agy: { enabled: true, binary: "agy" }
+      },
+      tools: { enabled: [], disabled: [], surface: "default" },
+      routing: {
+        offloadPolicy: "disabled",
+        providerOrder: ["claude", "codex", "grok", "agy"],
+        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
+      },
+      context: { mode: "auto", budgetBytes: 262_144 },
+      access: {
+        workspaceScope: "workspace",
+        ambientConfig: "native",
+        memory: "disabled",
+        toolAllowlist: [],
+        toolDenylist: [],
+        requiredSandboxStrength: "none",
+        writableRoots: []
+      },
+      network: {
+        gatewayDiscoveryEgress: "local_only",
+        providerControlEgress: "allow",
+        modelEgress: "require",
+        agentToolEgress: "allow"
+      },
+      sideEffects: { policy: "read_only", hostPrivilegedRouting: "trusted_workspace" },
+      persistence: { gatewayPersistenceMode: "auto" },
+      concurrency: { maxConcurrentJobs: 4, maxConcurrentPerProvider: 1 },
+      timeouts: { healthMs: 30_000, requestMs: 180_000, idleMs: 30_000 },
+      output: { maxBytes: 1_048_576 },
+      transport: { kind: "stdio" }
+    };
+    const historicalPolicyRevision = "38675583c4f58065684896f7ef9925d04f85c56f84f24c9ec6076cab38702f5e";
+    const queued = normalizeQueuedV1GatewayConfig(historicalConfig);
+    const statePath = "/tmp/legacy-default-primary-state.sqlite";
+    const serialized = canonicalJson({
+      version: 1,
+      statePath,
+      policyRevision: historicalPolicyRevision,
+      config: historicalConfig
+    });
+    const env = {
+      [INTERNAL_WORKER_STATE_PATH_ENV]: statePath,
+      [INTERNAL_WORKER_CONFIG_ENV]: serialized,
+      [INTERNAL_WORKER_CONFIG_FINGERPRINT_ENV]: `sha256:${createHash("sha256").update(serialized, "utf8").digest("hex")}`
+    };
+
+    expect(queued.legacyV1ExecutionProjection.routing).not.toHaveProperty("primaryProvider");
+    expect(computeJobPolicyRevision(queued)).toBe(historicalPolicyRevision);
+    expect(parseInternalWorkerBootstrap(env)).toMatchObject({
+      policyRevision: historicalPolicyRevision,
+      config: { version: 1, legacyV1ExecutionProjection: { routing: { offloadPolicy: "disabled" } } }
+    });
   });
 
   it("rejects a relative internal state locator before opening durable state", async () => {
@@ -621,9 +612,8 @@ describe("JobDispatcher", () => {
       const claim = repository.claimQueued(job.jobId, "dispatcher-default-state");
       const configPath = `${fixture.directory}/default-config.json`;
       await writeFile(configPath, JSON.stringify({
-        version: 1,
-        stateBaseDir: fixture.directory,
-        artifactBaseDir: `${fixture.directory}/artifacts`
+        version: 2,
+        stateBaseDir: fixture.directory
       }), "utf8");
 
       const stderr: string[] = [];

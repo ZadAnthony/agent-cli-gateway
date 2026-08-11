@@ -1,10 +1,19 @@
-import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { symlinkSync, unlinkSync } from "node:fs";
+import { chmod, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
+import { describe, expect, it, vi } from "vitest";
+
+import { InvocationProcessHost } from "../../src/process/invocationProcessHost.js";
+import { assertExpectedExecutableIdentity } from "../../src/process/runner.js";
 import {
   JSON_RPC_CANCEL_REQUEST_ID_FIELD,
   JSON_RPC_CANCEL_REQUEST_METHOD,
   JSON_RPC_INITIALIZE_METHOD,
-  JsonRpcProcessClient
+  JsonRpcProcessClient,
+  ownedProcessGroupAlive
 } from "../../src/protocol/jsonRpcProcess.js";
 
 const serverPrelude = String.raw`
@@ -27,6 +36,25 @@ function fixture(source: string, overrides: Partial<ConstructorParameters<typeof
   });
 }
 
+async function hostedFixture(
+  source: string,
+  processHost: InvocationProcessHost,
+  overrides: Partial<ConstructorParameters<typeof JsonRpcProcessClient>[0]> = {}
+) {
+  return await JsonRpcProcessClient.create({
+    executable: process.execPath,
+    argv: ["-e", `${serverPrelude}\n${source}`],
+    cwd: process.cwd(),
+    initializeTimeoutMs: 300,
+    requestTimeoutMs: 500,
+    maxFrameBytes: 4096,
+    maxStdoutBytes: 16_384,
+    maxStderrBytes: 4096,
+    ...overrides,
+    processHost
+  });
+}
+
 async function killFixtureProcess(pid: number): Promise<void> {
   try { process.kill(pid, "SIGKILL"); } catch { return; }
   const deadline = Date.now() + 1_000;
@@ -36,7 +64,260 @@ async function killFixtureProcess(pid: number): Promise<void> {
   }
 }
 
+async function currentNodeIdentity() {
+  const canonicalPath = await realpath(process.execPath);
+  const metadata = await stat(canonicalPath);
+  const contents = await readFile(canonicalPath);
+  return {
+    realpath: canonicalPath,
+    size: metadata.size,
+    mtimeMs: metadata.mtimeMs,
+    sha256: createHash("sha256").update(contents).digest("hex")
+  };
+}
+
 describe("JsonRpcProcessClient", () => {
+  it("does not spawn JSON-RPC when invocation authority denies it", async () => {
+    const authorizeSpawn = vi.fn(async () => false);
+    const onSpawn = vi.fn();
+    const host = new InvocationProcessHost({
+      authorizeSpawn,
+      authorizeControlStage: async () => true,
+      onSpawn
+    });
+
+    await expect(hostedFixture("setInterval(() => {}, 1000);", host)).rejects
+      .toThrow("provider spawn authorization denied");
+    expect(authorizeSpawn).toHaveBeenCalledTimes(1);
+    expect(onSpawn).not.toHaveBeenCalled();
+    expect(host.disposition()).toBe("never_started");
+  });
+
+  it("does not consume hosted authority when executable identity has drifted", async () => {
+    const expected = await currentNodeIdentity();
+    const authorizeSpawn = vi.fn(async () => true);
+    const onSpawn = vi.fn();
+    const host = new InvocationProcessHost({
+      authorizeSpawn,
+      authorizeControlStage: async () => true,
+      onSpawn
+    }, { ...expected, sha256: "0".repeat(64) });
+
+    await expect(JsonRpcProcessClient.create({
+      executable: process.execPath,
+      argv: ["-e", "process.exit(0)"],
+      cwd: process.cwd(),
+      processHost: host
+    })).rejects.toMatchObject({ name: "ProcessCapabilityDriftError" });
+
+    expect(authorizeSpawn).not.toHaveBeenCalled();
+    expect(onSpawn).not.toHaveBeenCalled();
+    expect(host.disposition()).toBe("never_started");
+  });
+
+  it("does not spawn JSON-RPC when authority is lost during awaited identity hashing", async () => {
+    const expected = await currentNodeIdentity();
+    let allowHash!: () => void;
+    const hashGate = new Promise<void>(resolve => { allowHash = resolve; });
+    let identityProofStarted!: () => void;
+    const identityProof = new Promise<void>(resolve => { identityProofStarted = resolve; });
+    let authorized = true;
+    const authorizeSpawn = vi.fn(async () => authorized);
+    const onSpawn = vi.fn();
+    const host = new InvocationProcessHost({
+      authorizeSpawn,
+      authorizeControlStage: async () => true,
+      onSpawn
+    }, expected);
+
+    const creating = JsonRpcProcessClient.create({
+      executable: process.execPath,
+      argv: ["-e", "process.exit(0)"],
+      cwd: process.cwd(),
+      processHost: host,
+      executableIdentityVerifier: async (...args) => {
+        identityProofStarted();
+        await hashGate;
+        return await assertExpectedExecutableIdentity(...args);
+      }
+    });
+    await identityProof;
+    authorized = false;
+    allowHash();
+
+    await expect(creating).rejects.toThrow("provider spawn authorization denied");
+    expect(authorizeSpawn).toHaveBeenCalledTimes(1);
+    expect(onSpawn).not.toHaveBeenCalled();
+    expect(host.disposition()).toBe("never_started");
+  });
+
+  it.skipIf(process.platform === "win32")("spawns the checked canonical executable after a symlink switch", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-json-rpc-canonical-spawn-"));
+    const binaryA = join(directory, "fixture-a");
+    const binaryB = join(directory, "fixture-b");
+    const executable = join(directory, "fixture-provider");
+    const fixture = (label: string) => `#!/usr/bin/env node
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", line => {
+  const message = JSON.parse(line);
+  if (message.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { label: ${JSON.stringify(label)} } }) + "\\n");
+  }
+});
+`;
+    let switched = false;
+    const spawned: string[] = [];
+    try {
+      await writeFile(binaryA, fixture("A"), { mode: 0o755 });
+      await writeFile(binaryB, fixture("B"), { mode: 0o755 });
+      await chmod(binaryA, 0o755);
+      await chmod(binaryB, 0o755);
+      await symlink(binaryA, executable);
+      const canonicalA = await realpath(binaryA);
+      const metadata = await stat(binaryA);
+      const contents = await readFile(binaryA);
+      const expectedIdentity = {
+        get realpath(): string {
+          if (!switched) {
+            switched = true;
+            unlinkSync(executable);
+            symlinkSync(binaryB, executable);
+          }
+          return canonicalA;
+        },
+        size: metadata.size,
+        mtimeMs: metadata.mtimeMs,
+        sha256: createHash("sha256").update(contents).digest("hex")
+      };
+      const host = new InvocationProcessHost({
+        authorizeSpawn: async () => true,
+        authorizeControlStage: async () => true,
+        onSpawn: identity => { spawned.push(identity.executableRealpath); }
+      }, expectedIdentity);
+      const client = await JsonRpcProcessClient.create({
+        executable,
+        argv: [],
+        cwd: directory,
+        processHost: host,
+        initializeTimeoutMs: 1_000
+      });
+      try {
+        await expect(client.initialize({})).resolves.toEqual({ label: "A" });
+        expect(switched).toBe(true);
+        expect(spawned).toEqual([canonicalA]);
+      } finally {
+        await client.close().catch(() => undefined);
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies identity before its sole hosted authority gate and cannot cross spawn after verification aborts", async () => {
+    const order: string[] = [];
+    const expected = await currentNodeIdentity();
+    const host = new InvocationProcessHost({
+      authorizeSpawn: async () => { order.push("authorize"); return true; },
+      authorizeControlStage: async () => true,
+      onSpawn: () => { order.push("spawn"); }
+    }, expected);
+    const client = await JsonRpcProcessClient.create({
+      executable: process.execPath,
+      argv: ["-e", "setInterval(() => {}, 1000)"],
+      cwd: process.cwd(),
+      processHost: host,
+      executableIdentityVerifier: async (...args) => {
+        order.push("verify");
+        return await assertExpectedExecutableIdentity(...args);
+      }
+    });
+    try {
+      expect(order).toEqual(["verify", "authorize", "spawn"]);
+    } finally {
+      await client.close();
+    }
+
+    let releaseVerification!: () => void;
+    const verification = new Promise<void>(resolve => { releaseVerification = resolve; });
+    let verifyStarted!: () => void;
+    const verificationStarted = new Promise<void>(resolve => { verifyStarted = resolve; });
+    const controller = new AbortController();
+    const authorizeSpawn = vi.fn(async () => true);
+    const onSpawn = vi.fn();
+    const abortedHost = new InvocationProcessHost({
+      authorizeSpawn,
+      authorizeControlStage: async () => true,
+      onSpawn
+    }, expected);
+    const aborted = JsonRpcProcessClient.create({
+      executable: process.execPath,
+      argv: ["-e", "throw new Error('must not spawn')"],
+      cwd: process.cwd(),
+      signal: controller.signal,
+      processHost: abortedHost,
+      executableIdentityVerifier: async (...args) => {
+        verifyStarted();
+        await verification;
+        return await assertExpectedExecutableIdentity(...args);
+      }
+    });
+    await verificationStarted;
+    controller.abort();
+    releaseVerification();
+    await expect(aborted).rejects.toThrow("spawn was cancelled");
+    expect(authorizeSpawn).not.toHaveBeenCalled();
+    expect(onSpawn).not.toHaveBeenCalled();
+    expect(abortedHost.disposition()).toBe("never_started");
+  });
+
+  it("treats EPERM group probes as unclosed and prevents another hosted spawn", async () => {
+    const eperm = Object.assign(new Error("permission denied"), { code: "EPERM" });
+    expect(ownedProcessGroupAlive(123, () => { throw eperm; })).toBe(true);
+
+    const authorizeSpawn = vi.fn(async () => true);
+    const host = new InvocationProcessHost({
+      authorizeSpawn,
+      authorizeControlStage: async () => true,
+      onSpawn: () => undefined
+    });
+    const identity = {
+      pid: 123,
+      pgid: 123,
+      executableRealpath: "/fixture/json-rpc",
+      startIdentity: "fixture-start"
+    };
+    host.recordSpawn(identity);
+    host.recordProcessClose(identity, !ownedProcessGroupAlive(123, () => { throw eperm; }));
+
+    expect(host.disposition()).toBe("closure_unknown");
+    await expect(host.authorizeSpawn()).resolves.toBe(false);
+    expect(authorizeSpawn).not.toHaveBeenCalled();
+  });
+
+  it("reports all_closed only after hosted JSON-RPC group cleanup", async () => {
+    const authorizeSpawn = vi.fn(async () => true);
+    const authorizeControlStage = vi.fn(async () => true);
+    const onSpawn = vi.fn();
+    const host = new InvocationProcessHost({ authorizeSpawn, authorizeControlStage, onSpawn });
+    const client = await hostedFixture(String.raw`
+setInterval(() => {}, 1000);
+rl.on("line", line => {
+  const message = JSON.parse(line);
+  if (message.method === "initialize") send({ jsonrpc: "2.0", id: message.id, result: {} });
+});`, host, { terminationGraceMs: 30, groupCloseTimeoutMs: 1_000 });
+    try {
+      await client.initialize({});
+      await client.close();
+      expect(host.disposition()).toBe("all_closed");
+      expect(authorizeSpawn).toHaveBeenCalledTimes(1);
+      expect(onSpawn).toHaveBeenCalledTimes(1);
+      expect(authorizeControlStage).toHaveBeenCalledWith("sigterm");
+    } finally {
+      await client.close().catch(() => undefined);
+    }
+  });
+
   it("supports Codex headerless JSON-RPC requests, responses, and initialized notification", async () => {
     const client = fixture(String.raw`
 let initialized = false;
@@ -401,6 +682,32 @@ rl.on("line", line => {
     try {
       await expect(client.close()).rejects.toThrow("process close was not confirmed");
       expect(client.cleanupFailure?.code).toBe("provider_failure");
+    } finally {
+      await killFixtureProcess(result.escapedPid);
+    }
+  });
+
+  posixIt("marks hosted JSON-RPC closure unknown when protocol group close cannot be proven", async () => {
+    const host = new InvocationProcessHost({
+      authorizeSpawn: async () => true,
+      authorizeControlStage: async () => true,
+      onSpawn() {}
+    });
+    const client = await hostedFixture(String.raw`
+const { spawn } = require("node:child_process");
+const escaped = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], {
+  detached: true,
+  stdio: ["ignore", process.stdout, process.stderr]
+});
+escaped.unref();
+rl.on("line", line => {
+  const message = JSON.parse(line);
+  if (message.method === "initialize") send({ jsonrpc: "2.0", id: message.id, result: { escapedPid: escaped.pid } });
+});`, host, { terminationGraceMs: 20, groupCloseTimeoutMs: 50 });
+    const result = await client.initialize({}) as { escapedPid: number };
+    try {
+      await expect(client.close()).rejects.toThrow("process close was not confirmed");
+      expect(host.disposition()).toBe("closure_unknown");
     } finally {
       await killFixtureProcess(result.escapedPid);
     }

@@ -381,7 +381,7 @@ describe("JobRepository durable state machine", () => {
     }
   });
 
-  it("completes public/internal durable jobs without constructing or waiting for PurgeService", async () => {
+  it("completes public/internal durable jobs without mutating retained legacy purge tables", async () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);

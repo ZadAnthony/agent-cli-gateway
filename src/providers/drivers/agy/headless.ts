@@ -5,13 +5,13 @@ import type { OperationSpec } from "../../../jobs/types.js";
 import { evaluateDriverPolicy } from "../../../policy/evaluate.js";
 import type { NormalizedExecutionPolicy } from "../../../policy/types.js";
 import type { PreparedCommand, ProviderModel, ProviderWarning } from "../../../types.js";
+import type { InvocationProcessHost } from "../../../process/invocationProcessHost.js";
 import {
   compatibilityEvidenceHashes,
   discoveryEvidenceFromMatch,
   matchDiscoveryEvidence
 } from "../registry.js";
 import {
-  throwDriverFailureWithConfirmedProcessClose,
   type DiscoveryContext,
   type DriverDiscoveryEvidence,
   type DriverEventSink,
@@ -50,7 +50,7 @@ export interface AgyProcessResult {
 }
 
 export interface AgyProcessExecutor {
-  run(command: PreparedCommand, signal: AbortSignal): Promise<AgyProcessResult>;
+  run(command: PreparedCommand, signal: AbortSignal, processHost?: InvocationProcessHost): Promise<AgyProcessResult>;
 }
 
 export type AgySessionInput =
@@ -592,7 +592,7 @@ export function createAgyHeadlessDriver(options: CreateAgyHeadlessDriverOptions)
       }));
       return invocation;
     },
-    async execute(invocation, sink: DriverEventSink, signal: AbortSignal): Promise<DriverRawResult> {
+    async execute(invocation, sink: DriverEventSink, signal: AbortSignal, processHost?: InvocationProcessHost): Promise<DriverRawResult> {
       const state = states.get(invocation as object);
       if (!state || invocation.command !== state.command) {
         return fail("capability_drift", "Antigravity invocation is not owned by this driver");
@@ -600,7 +600,7 @@ export function createAgyHeadlessDriver(options: CreateAgyHeadlessDriverOptions)
       states.delete(invocation as object);
       if (signal.aborted) return fail("cancelled", "Antigravity execution was cancelled before start");
       let completed: AgyProcessResult;
-      try { completed = await executor.run(state.command, signal); }
+      try { completed = await executor.run(state.command, signal, processHost); }
       catch {
         if (signal.aborted) return fail("cancelled", "Antigravity execution was cancelled");
         return fail("provider_failure", "Antigravity process execution failed");
@@ -638,7 +638,7 @@ export function createAgyHeadlessDriver(options: CreateAgyHeadlessDriverOptions)
         results.set(raw, publicResult);
         return raw;
       } catch (error) {
-        throwDriverFailureWithConfirmedProcessClose(error);
+        throw error;
       }
     },
     async normalize(raw, operationId) {

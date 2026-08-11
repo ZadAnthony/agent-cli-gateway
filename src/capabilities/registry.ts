@@ -69,8 +69,9 @@ const CATALOG_PROBES: Record<ProviderId, readonly string[]> = {
 const SPECIALIZED_PROBES: Readonly<Record<string, readonly string[]>> = {
   "codex.app_server_driver": ["app-server.initialize", "account/read", "model/list"],
   "grok.acp_driver": ["acp.initialize"],
-  // Exact binary identity and the query-bound native trace are enforced by the
-  // compatibility driver; discovery must at least have observed the binary.
+  // Normal execution validates the bound request and structured X sources.
+  // Discovery only needs to observe an executable Grok runtime; exact build
+  // identity remains diagnostic evidence.
   "grok.x_search": ["version"]
 };
 
@@ -186,7 +187,7 @@ export class CapabilityRegistry {
     return new CapabilityRegistry({
       snapshot,
       descriptors: capabilityDescriptors,
-      experimentalOptIns: new Set(config.tools.enabled)
+      experimentalOptIns: new Set(config.tools.experimental)
     });
   }
 

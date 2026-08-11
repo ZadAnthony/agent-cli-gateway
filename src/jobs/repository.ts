@@ -458,8 +458,20 @@ export class JobRepository {
     });
   }
 
-  incompatible(jobId: string, fence: number, owner: string): DurableJobRecord {
-    return this.terminal(jobId, fence, owner, "incompatible", { ok: false, code: "operation_incompatible" });
+  incompatible(
+    jobId: string,
+    fence: number,
+    owner: string,
+    reason?: "legacy_binding_incomplete" | "verified_binding_unavailable" | "binding_manifest_mismatch"
+  ): DurableJobRecord {
+    return this.terminal(jobId, fence, owner, "incompatible", {
+      ok: false,
+      // Publicly, an incompatible durable job means its persisted execution
+      // binding cannot be reused by this Gateway generation. Keep the worker's
+      // internal operation_incompatible sentinel private to the state machine.
+      code: "incompatible_job_version",
+      ...(reason ? { details: { reason } } : {})
+    });
   }
 
   requestCancellation(jobId: string, fence: number): DurableJobRecord {

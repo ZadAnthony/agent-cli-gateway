@@ -1,7 +1,3 @@
-import { constants } from "node:fs";
-import { access, mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
-
 import { CapabilityRegistry, unknownDiscoverySnapshot } from "./capabilities/registry.js";
 import { isSupportedNode, isSupportedPlatform, type NormalizedGatewayConfig } from "./config/schema.js";
 import { FileDiscoveryCache, type DiscoveryCache } from "./discovery/cache.js";
@@ -11,10 +7,23 @@ import type { DiscoverySnapshot, NativeControlProbe, ProviderDiscovery } from ".
 import type { CommandRunner } from "./providers/base.js";
 import type { ProviderId } from "./contracts/index.js";
 import type { JobRepository } from "./jobs/repository.js";
+import { GATEWAY_PACKAGE_VERSION } from "./jobs/runtimeRevisions.js";
 import type { JobLockRecord } from "./jobs/types.js";
 import { PolicyDenialRepository, type PolicyDenialSummary } from "./policy/denials.js";
+import { createBuiltInExecutionDrivers } from "./providers/drivers/builtins.js";
+import type { ProviderDriver } from "./providers/drivers/types.js";
+import { VerifiedDriverCatalog } from "./execution/verifiedDriverCatalog.js";
 
 export type DoctorStatus = "ok" | "provider_unavailable" | "runtime_error";
+
+export type DoctorRefreshFailureReason =
+  | "refresh_deadline_exceeded"
+  | "catalog_publication_failed"
+  | "discovery_probe_failed";
+
+export type DoctorExecutionUnavailabilityReason =
+  | "no_verified_execution_driver"
+  | "verified_execution_catalog_unavailable";
 
 export interface DoctorReport {
   ok: boolean;
@@ -22,7 +31,6 @@ export interface DoctorReport {
   node: { version: string; supported: boolean };
   config: { path: string; loaded: boolean; valid: boolean; error?: string };
   executionMode: "compatibility" | "strict";
-  artifacts: { path: string; writable: boolean };
   providers: Array<ProviderDiscovery & { enabled: boolean; executable: string; summary: string; nextStep?: string }>;
   catalogs?: {
     discoveryRevision: string;
@@ -30,8 +38,16 @@ export interface DoctorReport {
     observedAt: string;
     observed: boolean;
     source: "live" | "cache" | "unknown";
+    /** Discovery eligibility is diagnostic only; it is not execution readiness. */
     eligibleProviders: ProviderId[];
+    verifiedExecutionDriverCount: number;
+    verifiedExecutionProviders: ProviderId[];
     ready: boolean;
+    unavailabilityReason?: DoctorExecutionUnavailabilityReason;
+    refreshFailure?: {
+      code: "catalog_unavailable";
+      reason: DoctorRefreshFailureReason;
+    };
   };
   nextSteps: string[];
   warnings: string[];
@@ -62,6 +78,8 @@ export interface DoctorOptions {
   jobRepository?: JobRepository;
   /** When true (default for CLI), refresh discovery if no live snapshot. */
   liveProbe?: boolean;
+  /** Isolated test seam; product doctor verifies the built-in execution drivers. */
+  executionDrivers?: readonly ProviderDriver[];
 }
 
 export interface DoctorResult {
@@ -83,18 +101,57 @@ const INSTALL_HINT: Record<ProviderId, string> = {
   agy: "Install Antigravity so `agy` is on PATH (or set providers.agy.binary)."
 };
 
-async function isWritableDirectory(path: string): Promise<boolean> {
+function releaseAssetUrl(): string {
+  return "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/" +
+    `v${GATEWAY_PACKAGE_VERSION}/agent-cli-gateway-${GATEWAY_PACKAGE_VERSION}.tgz`;
+}
+
+function refreshFailureReason(error: unknown): DoctorRefreshFailureReason {
+  const message = error instanceof Error ? error.message.toLowerCase() : "";
+  if (message.includes("deadline") || message.includes("timeout") || message.includes("timed out")) {
+    return "refresh_deadline_exceeded";
+  }
+  if (
+    message.includes("publish") ||
+    message.includes("publication") ||
+    message.includes("cache write") ||
+    message.includes("cache replace") ||
+    message.includes("cache did not retain")
+  ) {
+    return "catalog_publication_failed";
+  }
+  return "discovery_probe_failed";
+}
+
+async function verifiedExecutionAvailability(
+  config: NormalizedGatewayConfig,
+  snapshot: DiscoverySnapshot,
+  executionDrivers?: readonly ProviderDriver[]
+): Promise<{
+  driverCount: number;
+  providers: ProviderId[];
+  unavailabilityReason?: DoctorExecutionUnavailabilityReason;
+}> {
   try {
-    await mkdir(path, { recursive: true, mode: 0o700 });
-    await access(path, constants.W_OK);
-    return true;
+    const drivers = executionDrivers ?? createBuiltInExecutionDrivers({
+      config,
+      currentDiscovery: () => snapshot
+    });
+    const catalog = new VerifiedDriverCatalog({ config, resolveDrivers: () => drivers });
+    await catalog.verify(snapshot);
+    const verified = catalog.candidates(snapshot);
+    const providers = [...new Set(verified.map(candidate => candidate.driver.descriptor.provider))];
+    return {
+      driverCount: verified.length,
+      providers,
+      ...(verified.length === 0 ? { unavailabilityReason: "no_verified_execution_driver" as const } : {})
+    };
   } catch {
-    try {
-      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    } catch {
-      // ignored; caller reports false
-    }
-    return false;
+    return {
+      driverCount: 0,
+      providers: [],
+      unavailabilityReason: "verified_execution_catalog_unavailable"
+    };
   }
 }
 
@@ -122,7 +179,7 @@ function providerSummary(
   if (provider.requestedModel === "invalid") {
     return {
       summary: "blocked (invalid requested model)",
-      nextStep: `Correct or remove providers.${provider.provider}.model, then re-run doctor.`,
+      nextStep: "Correct the exact model requested on the invocation, then re-run that invocation.",
       ready: false
     };
   }
@@ -136,7 +193,7 @@ function providerSummary(
   if (provider.authentication === "ready" && provider.requestedModel === "unknown") {
     return {
       summary: "not ready (requested model unverified)",
-      nextStep: `Re-run the ${provider.provider} model catalog probe, or correct/remove providers.${provider.provider}.model.`,
+      nextStep: `Re-run the ${provider.provider} model catalog probe, or verify the exact model requested on the invocation.`,
       ready: false
     };
   }
@@ -152,7 +209,6 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
   const platform = options.platform ?? process.platform;
   const nodeSupported = isSupportedNode(nodeVersion);
   const platformSupported = isSupportedPlatform(platform);
-  const artifactWritable = await isWritableDirectory(options.config.artifactBaseDir);
   const warnings: string[] = [];
   const nextSteps: string[] = [];
   let policyDenials: PolicyDenialSummary | undefined;
@@ -181,10 +237,6 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
     warnings.push(`Unsupported Node.js version: ${nodeVersion} (need 22.13+).`);
     nextSteps.push("Install Node.js 22.13 or newer (nvm/fnm/official installer), then re-run doctor.");
   }
-  if (!artifactWritable) {
-    warnings.push(`Artifact directory is not writable: ${options.config.artifactBaseDir}`);
-    nextSteps.push(`Create a writable directory or set artifactBaseDir in config: ${options.config.artifactBaseDir}`);
-  }
   if (!options.valid) {
     nextSteps.push("Fix the gateway config JSON (see docs/CONFIGURATION.md for advanced overrides only).");
   }
@@ -201,16 +253,12 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
     node: { version: `v${nodeVersion}`, supported: nodeSupported },
     config: { path: options.configPath, loaded: options.loaded, valid: options.valid },
     executionMode: options.config.executionMode,
-    artifacts: {
-      path: options.config.artifactBaseDir,
-      writable: artifactWritable
-    },
     warnings,
     jobRecovery,
     ...(policyDenials ? { policyDenials } : {})
   };
 
-  if (!platformSupported || !nodeSupported || !artifactWritable || !options.valid) {
+  if (!platformSupported || !nodeSupported || !options.valid) {
     return {
       exitCode: 2,
       report: { ...baseReport, providers: [], nextSteps }
@@ -221,6 +269,7 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
   let snapshot: DiscoverySnapshot;
   let observed = false;
   let source: "live" | "cache" | "unknown" = "unknown";
+  let refreshFailure: DoctorRefreshFailureReason | undefined;
 
   const cache = options.discoveryCache ?? new FileDiscoveryCache();
   const managerCurrent = options.discovery?.current();
@@ -269,12 +318,13 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
       ]);
       observed = true;
       source = "live";
-    } catch {
+    } catch (error) {
       const fallback = cached
         ? `cached snapshot from ${cached.observedAt}`
         : "unknown provider state";
       warnings.push(`Live CLI probe timed out or failed; showing ${fallback}.`);
       nextSteps.push("If provider status is unknown, re-run doctor after starting MCP, or verify CLI binaries on PATH.");
+      refreshFailure = refreshFailureReason(error);
       snapshot = (cached ?? unknownDiscoverySnapshot(options.config)) as DiscoverySnapshot;
       observed = cached !== undefined;
       source = cached ? "cache" : "unknown";
@@ -287,27 +337,41 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
     source = cached ? "cache" : "unknown";
   }
 
+  const executionAvailability = await verifiedExecutionAvailability(
+    options.config,
+    snapshot,
+    options.executionDrivers
+  );
+  const verifiedProviders = new Set(executionAvailability.providers);
   const providers = Object.values(snapshot.providers).map(provider => {
     const enabled = options.config.providers[provider.provider].enabled;
     const { summary, nextStep } = providerSummary(provider, enabled);
-    if (nextStep && enabled) nextSteps.push(nextStep);
+    const executionUnavailable = enabled && provider.requestEligibility === "eligible" &&
+      !verifiedProviders.has(provider.provider);
+    const executionNextStep = executionUnavailable
+      ? "The current CLI discovery did not produce a verified Gateway execution driver. Update or configure that CLI, then re-run doctor."
+      : nextStep;
+    const executionSummary = executionUnavailable
+      ? "not ready (no verified execution driver)"
+      : summary;
+    if (executionNextStep && enabled) nextSteps.push(executionNextStep);
     return {
       ...provider,
       enabled,
       executable: options.config.providers[provider.provider].binary,
-      summary,
-      ...(nextStep ? { nextStep } : {})
+      summary: executionSummary,
+      ...(executionNextStep ? { nextStep: executionNextStep } : {})
     };
   });
 
   const enabledProviders = providers.filter(provider => provider.enabled);
   const eligibleProviders = enabledProviders.filter(provider => provider.requestEligibility === "eligible");
-  const ok = eligibleProviders.length > 0;
+  const ok = executionAvailability.driverCount > 0;
   if (!ok) {
     if (nextSteps.length === 0) {
       nextSteps.push("Install and log in to at least one of: claude, codex, grok, agy.");
     }
-    nextSteps.push("After fixing a provider, re-run: npx -y agent-cli-gateway doctor");
+    nextSteps.push(`After fixing a provider, re-run: npx -y '${releaseAssetUrl()}' doctor`);
   } else {
     nextSteps.push("In your MCP client, try agent_run with a short prompt (routingMode defaults to auto).");
   }
@@ -335,7 +399,13 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
         observed,
         source,
         eligibleProviders: eligibleProviders.map(provider => provider.provider),
-        ready: ok
+        verifiedExecutionDriverCount: executionAvailability.driverCount,
+        verifiedExecutionProviders: executionAvailability.providers,
+        ready: ok,
+        ...(executionAvailability.unavailabilityReason
+          ? { unavailabilityReason: executionAvailability.unavailabilityReason }
+          : {}),
+        ...(refreshFailure ? { refreshFailure: { code: "catalog_unavailable" as const, reason: refreshFailure } } : {})
       }
     }
   };
@@ -347,7 +417,6 @@ export function doctorText(report: DoctorReport): string {
     `Node: ${report.node.version} (${report.node.supported ? "supported" : "unsupported — need 22.13+"})`,
     `Config: ${report.config.loaded ? report.config.path : "not found (using defaults — this is fine)"}`,
     `Mode: ${report.executionMode}${report.executionMode === "compatibility" ? " (default — CLI upgrades usually OK)" : ""}`,
-    `Artifacts: ${report.artifacts.path} (${report.artifacts.writable ? "writable" : "not writable"})`,
     ...(report.catalogs ? [`Discovery: ${report.catalogs.source} (${report.catalogs.observedAt})`] : []),
     ...(report.policyDenials ? [`Policy denials (${report.policyDenials.windowDays}d): ${report.policyDenials.total}`] : []),
     "Providers:"

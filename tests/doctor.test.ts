@@ -1,12 +1,16 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import { unknownDiscoverySnapshot } from "../src/capabilities/registry.js";
 import { normalizeGatewayConfig, type NormalizedGatewayConfig } from "../src/config/schema.js";
-import { MemoryDiscoveryCache } from "../src/discovery/cache.js";
+import { FileDiscoveryCache, MemoryDiscoveryCache } from "../src/discovery/cache.js";
 import { DiscoveryManager } from "../src/discovery/manager.js";
 import type { DiscoverySnapshot } from "../src/discovery/types.js";
 import { runDoctor, doctorText } from "../src/doctor.js";
 import { JobRepository } from "../src/jobs/repository.js";
+import { GATEWAY_PACKAGE_VERSION } from "../src/jobs/runtimeRevisions.js";
 import { PolicyDenialRepository } from "../src/policy/denials.js";
 import type { CommandRunner } from "../src/providers/base.js";
 import { openFixtureStateStore } from "../src/state/testing.js";
@@ -46,6 +50,58 @@ function forbiddenRunner(counter: { count: number }): CommandRunner {
 }
 
 describe("doctor", () => {
+  it("uses the disk cache only for doctor cache-only and explicit-refresh diagnostics", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-doctor-cache-"));
+    vi.stubEnv("XDG_CACHE_HOME", directory);
+    const config = normalizeGatewayConfig({ stateBaseDir: join(directory, "state") });
+    const cache = new FileDiscoveryCache();
+    const counter = { count: 0 };
+    try {
+      await cache.replace(cachedSnapshot(config));
+      const cacheOnly = await runDoctor({
+        config,
+        configPath: "/tmp/config.json",
+        loaded: false,
+        valid: true,
+        runner: forbiddenRunner(counter),
+        nodeVersion: "22.13.0",
+        platform: "linux",
+        liveProbe: false
+      });
+
+      expect(cacheOnly.report.catalogs?.source).toBe("cache");
+      expect(counter.count).toBe(0);
+
+      const refreshed = await runDoctor({
+        config,
+        configPath: "/tmp/config.json",
+        loaded: false,
+        valid: true,
+        runner: async command => ({
+          command,
+          exitCode: 127,
+          signal: null,
+          stdout: "",
+          stderr: "not found",
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          durationMs: 1,
+          timedOut: false
+        }),
+        nodeVersion: "22.13.0",
+        platform: "linux",
+        liveProbe: true
+      });
+
+      expect(refreshed.report.catalogs?.source).toBe("live");
+      expect((await new FileDiscoveryCache().load())?.revision)
+        .toBe(refreshed.report.catalogs?.discoveryRevision);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("surfaces only bounded aggregate policy-denial diagnostics", async () => {
     const fixture = openFixtureStateStore();
     try {
@@ -209,7 +265,8 @@ describe("doctor", () => {
 
     expect(result.report.catalogs).toMatchObject({
       source: "cache",
-      observedAt: "2026-07-11T00:00:00.000Z"
+      observedAt: "2026-07-11T00:00:00.000Z",
+      refreshFailure: { code: "catalog_unavailable", reason: "catalog_publication_failed" }
     });
     expect(result.report.warnings).toEqual([
       expect.stringContaining("cached snapshot from 2026-07-11T00:00:00.000Z")
@@ -254,7 +311,7 @@ describe("doctor", () => {
     }
   });
 
-  it("directs an authenticated provider with an invalid requested model to fix config", async () => {
+  it("directs an authenticated provider with an invalid requested model to the invocation", async () => {
     const config = normalizeGatewayConfig({});
     const snapshot = cachedSnapshot(config);
     snapshot.providers.grok.requestedModel = "invalid";
@@ -274,9 +331,40 @@ describe("doctor", () => {
 
     expect(grok).toMatchObject({
       summary: "blocked (invalid requested model)",
-      nextStep: expect.stringContaining("providers.grok.model")
+      nextStep: expect.stringContaining("exact model requested on the invocation")
     });
     expect(grok?.nextStep).not.toMatch(/login|authentication/i);
+  });
+
+  it("does not report discovery eligibility as ready without a verified execution driver", async () => {
+    const config = normalizeGatewayConfig({ version: 1, executionMode: "strict" });
+    const snapshot = cachedSnapshot(config);
+    const result = await runDoctor({
+      config,
+      configPath: "/tmp/config.json",
+      loaded: false,
+      valid: true,
+      discoveryCache: await cacheWith(snapshot),
+      nodeVersion: "22.13.0",
+      platform: "linux",
+      liveProbe: false
+    });
+
+    expect(result.report.catalogs).toMatchObject({
+      eligibleProviders: expect.arrayContaining(["claude", "codex", "grok"]),
+      verifiedExecutionDriverCount: 0,
+      verifiedExecutionProviders: [],
+      ready: false,
+      unavailabilityReason: "no_verified_execution_driver"
+    });
+    expect(result).toMatchObject({ exitCode: 1, report: { ok: false, status: "provider_unavailable" } });
+    expect(result.report.providers.some(provider => provider.summary === "not ready (no verified execution driver)")).toBe(true);
+    const nextSteps = result.report.nextSteps.join("\n");
+    expect(nextSteps).toContain(
+      `https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v${GATEWAY_PACKAGE_VERSION}/` +
+      `agent-cli-gateway-${GATEWAY_PACKAGE_VERSION}.tgz`
+    );
+    expect(nextSteps).not.toContain("npx -y agent-cli-gateway");
   });
 
   it("returns exit code 2 for unsupported runtime without touching discovery", async () => {

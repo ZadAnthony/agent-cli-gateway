@@ -87,6 +87,18 @@ function sanitizedFailureDiagnostic(error: unknown): {
   };
 }
 
+function incompatibleReason(error: JobError):
+  | "legacy_binding_incomplete"
+  | "verified_binding_unavailable"
+  | "binding_manifest_mismatch"
+  | undefined {
+  const reason = error.details?.reason;
+  return reason === "legacy_binding_incomplete" || reason === "verified_binding_unavailable" ||
+    reason === "binding_manifest_mismatch"
+    ? reason
+    : undefined;
+}
+
 export interface JobExecutionContext {
   job: DurableJobRecord;
   payload: unknown;
@@ -98,12 +110,24 @@ export interface JobExecutionContext {
   authorizeProcessControl(stage: ProcessControlStage): Promise<boolean>;
 }
 
+/**
+ * A durable adapter may reject a persisted binding before the worker records a
+ * spawn intent or grants process authority. This is deliberately smaller than
+ * JobExecutionContext: preflight has no signal, identity, or process controls.
+ */
+export interface JobPreflightContext {
+  job: DurableJobRecord;
+  payload: unknown;
+  operation: ResolvedOperation;
+}
+
 export interface JobWorkerOptions {
   ownerId: string;
   policyRevision?: string;
   config?: NormalizedGatewayConfig;
   runtimeRevisions?: JobRuntimeRevisions;
   registry?: OperationRegistry;
+  preflight?: (context: JobPreflightContext) => Promise<void> | void;
   execute: (context: JobExecutionContext) => Promise<unknown>;
   interrupt?: (job: DurableJobRecord) => Promise<void> | void;
   interruptTimeoutMs?: number;
@@ -131,10 +155,18 @@ export class JobWorker {
     });
     this.graceMs = options.cancellationGraceMs ?? 1_000;
     this.interruptTimeoutMs = options.interruptTimeoutMs ?? this.graceMs;
-    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 250;
+    const requestedHeartbeatIntervalMs = options.heartbeatIntervalMs ?? 250;
+    // A caller may configure a shorter worker lease for prompt recovery. Never
+    // let its heartbeat cadence exceed half that lease, including while a
+    // durable preflight awaits filesystem or catalog work.
+    this.heartbeatIntervalMs = Math.min(
+      requestedHeartbeatIntervalMs,
+      Math.max(1, Math.floor(this.repository.workerLeaseMs / 2))
+    );
     this.cancellationBudgetMs = this.interruptTimeoutMs + (3 * this.graceMs);
     if (!Number.isInteger(this.graceMs) || this.graceMs <= 0 ||
         !Number.isInteger(this.interruptTimeoutMs) || this.interruptTimeoutMs <= 0 ||
+        !Number.isInteger(requestedHeartbeatIntervalMs) || requestedHeartbeatIntervalMs <= 0 ||
         this.cancellationBudgetMs > 60_000) {
       throw new RangeError("invalid cancellation bounds");
     }
@@ -159,6 +191,51 @@ export class JobWorker {
     if (!operation) {
       return this.repository.incompatible(jobId, leased.fence, this.options.ownerId);
     }
+    const payload = { toolName: operation.requestToolName, arguments: operation.arguments };
+    if (this.options.preflight) {
+      let preflightMonitor: NodeJS.Timeout | undefined;
+      let preflightOwnershipLost = false;
+      const renewPreflightLease = (): void => {
+        try {
+          this.repository.heartbeat(jobId, leased.fence, this.options.ownerId);
+        } catch {
+          preflightOwnershipLost = true;
+        }
+      };
+      try {
+        // Preflight is intentionally process-free, but can await durable
+        // binding/catalog checks. Renew before its first await and keep the
+        // worker lease alive for the entire preflight window.
+        renewPreflightLease();
+        if (preflightOwnershipLost) return this.repository.reconcile(jobId);
+        preflightMonitor = setInterval(renewPreflightLease, this.heartbeatIntervalMs);
+        preflightMonitor.unref?.();
+        await this.options.preflight({ job: leased, payload, operation });
+        if (preflightOwnershipLost) return this.repository.reconcile(jobId);
+      } catch (error) {
+        if (preflightOwnershipLost || (error instanceof JobError && error.code === "stale_fence")) {
+          return this.repository.reconcile(jobId);
+        }
+        const current = this.repository.get(jobId);
+        if (current?.state === "cancelled") return current;
+        if (error instanceof JobError && error.code === "operation_incompatible" && current?.state === "running") {
+          return this.repository.incompatible(jobId, leased.fence, this.options.ownerId, incompatibleReason(error));
+        }
+        if (current?.state === "cancelling") {
+          return this.repository.markCancelled(jobId, leased.fence, this.options.ownerId, true);
+        }
+        const failure = sanitizedFailureDiagnostic(error);
+        return this.repository.fail(
+          jobId,
+          leased.fence,
+          this.options.ownerId,
+          failure.code,
+          failure.details
+        );
+      } finally {
+        if (preflightMonitor) clearInterval(preflightMonitor);
+      }
+    }
     const controller = new AbortController();
     this.controllers.set(jobId, controller);
     let announceOwnershipLost!: () => void;
@@ -166,7 +243,6 @@ export class JobWorker {
     let monitor: NodeJS.Timeout | undefined;
     let execution: Promise<unknown> | undefined;
     let processObserved = false;
-    let providerSpawnMayHaveCrossed = false;
     let providerSpawnDeniedForCwd = false;
     let processCloseConfirmed = false;
     try {
@@ -205,7 +281,7 @@ export class JobWorker {
     try {
       execution = this.options.execute({
         job: leased,
-        payload: { toolName: operation.requestToolName, arguments: operation.arguments },
+        payload,
         operation,
         signal: controller.signal,
         authorizeProviderSpawn: async () => {
@@ -216,7 +292,6 @@ export class JobWorker {
           try {
             const authorized = this.repository.authorizeProviderSpawn(jobId, leased.fence, this.options.ownerId);
             if (!authorized) announceOwnershipLost();
-            else providerSpawnMayHaveCrossed = true;
             return authorized;
           } catch (error) {
             announceOwnershipLost();
@@ -234,10 +309,12 @@ export class JobWorker {
           }
         },
         recordSpawnedProcess: identity => {
+          // This callback is emitted only after a child PID exists. Do not
+          // treat authorization or spawn intent as a crossed process boundary.
+          processObserved = true;
           this.crash("after_provider_spawn", jobId);
           try {
             this.repository.recordProcessIdentity(jobId, leased.fence, this.options.ownerId, identity);
-            processObserved = true;
           } catch (error) {
             if (error instanceof JobError && error.code === "stale_fence") {
               announceOwnershipLost();
@@ -262,13 +339,7 @@ export class JobWorker {
       if (outcome.kind === "error") throw outcome.error;
       const result = outcome.result;
       const current = this.repository.get(jobId);
-      if (providerSpawnDeniedForCwd) {
-        return this.repository.quarantineUnconfirmedProcess(
-          jobId, leased.fence, this.options.ownerId, "execution_cwd_changed_before_spawn"
-        );
-      }
-      const processMayHaveCrossed = processObserved || providerSpawnMayHaveCrossed;
-      if (processMayHaveCrossed && !processCloseConfirmed) {
+      if (processObserved && !processCloseConfirmed) {
         return this.repository.quarantineUnconfirmedProcess(
           jobId, leased.fence, this.options.ownerId, "execution_resolved_without_close_confirmation"
         );
@@ -284,13 +355,16 @@ export class JobWorker {
       if (error instanceof JobError && error.code === "stale_fence") return this.repository.reconcile(jobId);
       const current = this.repository.get(jobId);
       if (current?.state === "cancelled") return current;
-      if (providerSpawnDeniedForCwd && (current?.state === "running" || current?.state === "cancelling")) {
-        return this.repository.quarantineUnconfirmedProcess(
-          jobId, leased.fence, this.options.ownerId, "execution_cwd_changed_before_spawn"
-        );
+      if (error instanceof JobError && error.code === "operation_incompatible" && !processObserved &&
+          current?.state === "running") {
+        return this.repository.incompatible(jobId, leased.fence, this.options.ownerId, incompatibleReason(error));
       }
-      const processMayHaveCrossed = processObserved || providerSpawnMayHaveCrossed;
-      if (processMayHaveCrossed && !processCloseConfirmed &&
+      if (providerSpawnDeniedForCwd && current?.state === "running") {
+        // The CWD check happened before any child PID was observed. It is a
+        // normal typed failure, not an orphan process condition.
+        return this.repository.fail(jobId, leased.fence, this.options.ownerId, "capability_drift");
+      }
+      if (processObserved && !processCloseConfirmed &&
           (current?.state === "running" || current?.state === "cancelling")) {
         const quarantined = this.repository.quarantineUnconfirmedProcess(
           jobId, leased.fence, this.options.ownerId, "execution_rejected_without_close_confirmation"

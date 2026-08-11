@@ -1,17 +1,17 @@
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { z } from "zod";
 
-import { defaultArtifactBaseDir } from "../artifacts/store.js";
 import { ProviderIdSchema, type ProviderId } from "../types.js";
-import { expandHomePath } from "./paths.js";
+import { defaultStateDirectory, expandHomePath } from "./paths.js";
 
 export type SupportedPlatform = "darwin" | "linux";
 
 export const MIN_NODE_MAJOR = 22;
 export const supportedPlatforms: SupportedPlatform[] = ["darwin", "linux"];
 
-const ProviderConfigSchema = z.object({
+const LegacyProviderConfigSchema = z.object({
   enabled: z.boolean().optional(),
   binary: z.string().min(1).optional(),
   driver: z.string().min(1).optional(),
@@ -19,9 +19,27 @@ const ProviderConfigSchema = z.object({
   effort: z.string().min(1).optional()
 }).strict();
 
-const ToolsConfigSchema = z.object({
+const ProviderConfigSchema = z.object({
+  enabled: z.boolean().optional(),
+  binary: z.string().min(1).optional()
+}).strict();
+
+const LegacyToolsConfigSchema = z.object({
   enabled: z.array(z.string().min(1)).optional(),
   disabled: z.array(z.string().min(1)).optional(),
+  /** default = slim product surface; full = catalogs, route_plan, native_invoke, etc. */
+  surface: z.enum(["default", "full"]).optional()
+}).strict();
+
+const ToolsConfigSchema = z.object({
+  /** Exact capability operation ids whose experimental facades may register. */
+  experimental: z.array(z.string().min(1)).optional(),
+  /** Exact MCP facade names. A non-empty list is an explicit global allowlist. */
+  allowlist: z.array(z.string().min(1)).optional(),
+  /** Exact MCP facade names only. Denial wins over all other tool settings. */
+  disabled: z.array(z.string().min(1).refine(value => !value.includes("."), {
+    message: "tools.disabled accepts exact MCP facade names, not operation ids"
+  })).optional(),
   /** default = slim product surface; full = catalogs, route_plan, native_invoke, etc. */
   surface: z.enum(["default", "full"]).optional()
 }).strict();
@@ -38,7 +56,7 @@ const LegacyGatewayConfigSchema = z.object({
     enabled: z.boolean().optional(),
     binary: z.string().min(1).optional()
   }).strict()).optional(),
-  tools: ToolsConfigSchema.optional(),
+  tools: LegacyToolsConfigSchema.optional(),
   timeouts: TimeoutsConfigSchema.pick({ healthMs: true, requestMs: true }).optional()
 }).strict();
 
@@ -53,13 +71,29 @@ const TransportConfigSchema = z.discriminatedUnion("kind", [
   }).strict()
 ]);
 
-const CurrentGatewayConfigSchema = z.object({
+/**
+ * Provider availability belongs to providers.<id>.enabled. A v2 route order
+ * must therefore enumerate every provider exactly once, so it only affects
+ * ranking and cannot become an implicit allowlist.
+ */
+const CurrentProviderOrderSchema = z.array(ProviderIdSchema)
+  .length(ProviderIdSchema.options.length, "routing.providerOrder must list every provider exactly once")
+  .superRefine((providers, context) => {
+    if (new Set(providers).size !== providers.length) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "routing.providerOrder must not contain duplicate providers"
+      });
+    }
+  });
+
+const LegacyV1GatewayConfigSchema = z.object({
   version: z.literal(1),
   executionMode: z.enum(["compatibility", "strict"]).optional(),
   artifactBaseDir: z.string().min(1).optional(),
   stateBaseDir: z.string().min(1).optional(),
-  providers: z.record(ProviderIdSchema, ProviderConfigSchema).optional(),
-  tools: ToolsConfigSchema.optional(),
+  providers: z.record(ProviderIdSchema, LegacyProviderConfigSchema).optional(),
+  tools: LegacyToolsConfigSchema.optional(),
   routing: z.object({
     primaryProvider: ProviderIdSchema.optional(),
     offloadPolicy: z.enum(["disabled", "cost_aware", "provider_order"]).optional(),
@@ -101,37 +135,50 @@ const CurrentGatewayConfigSchema = z.object({
   transport: TransportConfigSchema.optional()
 }).strict();
 
+const CurrentGatewayConfigSchema = z.object({
+  version: z.literal(2),
+  executionMode: z.enum(["compatibility", "strict"]).optional(),
+  stateBaseDir: z.string().min(1).optional(),
+  providers: z.record(ProviderIdSchema, ProviderConfigSchema).optional(),
+  tools: ToolsConfigSchema.optional(),
+  routing: z.object({
+    providerOrder: CurrentProviderOrderSchema.optional(),
+    costClasses: z.record(ProviderIdSchema, z.enum(["economy", "standard", "premium"])).optional()
+  }).strict().optional(),
+  sideEffects: z.object({
+    hostPrivilegedRouting: z.enum(["disabled", "trusted_workspace"]).optional()
+  }).strict().optional(),
+  timeouts: TimeoutsConfigSchema.optional(),
+  output: z.object({ maxBytes: z.number().int().positive().optional() }).strict().optional()
+}).strict();
+
 const VersionedV0ConfigSchema = z.object({
   version: z.literal(0),
   config: LegacyGatewayConfigSchema
 }).strict();
 
 type ParsedGatewayConfig = z.infer<typeof CurrentGatewayConfigSchema>;
+type ParsedLegacyV1GatewayConfig = z.infer<typeof LegacyV1GatewayConfigSchema>;
 
 export interface GatewayProviderConfig {
   enabled: boolean;
   binary: string;
-  driver?: string;
+  /** Internal-only legacy/CLI invocation defaults; never accepted in a v2 file. */
   model?: string;
   effort?: string;
 }
 
 export type ExecutionMode = "compatibility" | "strict";
+type CostClass = "economy" | "standard" | "premium";
+type LegacyHostPrivilegedRouting = "disabled" | "manual_only" | "trusted_workspace";
 
-export interface NormalizedGatewayConfigV1 {
-  version: 1;
+export interface NormalizedGatewayConfigV2 {
+  version: 2;
   executionMode: ExecutionMode;
-  artifactBaseDir: string;
   stateBaseDir: string;
   providers: Record<ProviderId, GatewayProviderConfig>;
-  tools: { enabled: string[]; disabled: string[]; surface: "default" | "full" };
-  routing: {
-    primaryProvider: ProviderId | null;
-    offloadPolicy: "disabled" | "cost_aware" | "provider_order";
-    providerOrder: ProviderId[];
-    costClasses: Record<ProviderId, "economy" | "standard" | "premium">;
-  };
-  context: { mode: "task_only" | "scoped" | "handoff" | "auto"; budgetBytes: number };
+  tools: { experimental: string[]; allowlist: string[]; disabled: string[]; surface: "default" | "full" };
+  routing: { providerOrder: ProviderId[]; costClasses: Record<ProviderId, CostClass> };
   access: {
     workspaceScope: "none" | "explicit_paths" | "workspace" | "workspace_plus";
     ambientConfig: "isolated" | "minimal" | "native";
@@ -147,15 +194,55 @@ export interface NormalizedGatewayConfigV1 {
     modelEgress: "deny" | "allow" | "require";
     agentToolEgress: "deny" | "allow" | "require";
   };
-  sideEffects: { policy: "read_only" | "allow_workspace" | "allow_external"; hostPrivilegedRouting: "disabled" | "manual_only" | "trusted_workspace" };
+  sideEffects: { policy: "read_only" | "allow_workspace" | "allow_external"; hostPrivilegedRouting: "disabled" | "trusted_workspace" };
   persistence: { gatewayPersistenceMode: "auto" | "ephemeral" | "durable" };
-  concurrency: { maxConcurrentJobs: number; maxConcurrentPerProvider: number };
   timeouts: { healthMs: number; requestMs: number; idleMs: number };
   output: { maxBytes: number };
-  transport: { kind: "stdio" } | { kind: "loopback_http"; host: "127.0.0.1"; port: number; bearerToken: string; allowedOrigins: string[] };
 }
 
-export type NormalizedGatewayConfig = NormalizedGatewayConfigV1;
+type LegacySideEffects = {
+  policy: "read_only" | "allow_workspace" | "allow_external";
+  hostPrivilegedRouting: LegacyHostPrivilegedRouting;
+};
+
+export interface LegacyV1ExecutionConfigProjection {
+  version: 1;
+  artifactBaseDir: string;
+  stateBaseDir: string;
+  providers: Record<ProviderId, {
+    enabled: boolean;
+    binary: string;
+    driver?: string;
+    model?: string;
+    effort?: string;
+  }>;
+  tools: { enabled: string[]; disabled: string[]; surface: "default" | "full" };
+  routing: {
+    primaryProvider?: ProviderId;
+    offloadPolicy: "disabled" | "cost_aware" | "provider_order";
+    providerOrder: ProviderId[];
+    costClasses: Record<ProviderId, CostClass>;
+  };
+  context: { mode: "task_only" | "scoped" | "handoff" | "auto"; budgetBytes: number };
+  access: NormalizedGatewayConfigV2["access"];
+  network: NormalizedGatewayConfigV2["network"];
+  sideEffects: LegacySideEffects;
+  persistence: NormalizedGatewayConfigV2["persistence"];
+  concurrency: { maxConcurrentJobs: number; maxConcurrentPerProvider: number };
+  timeouts: NormalizedGatewayConfigV2["timeouts"];
+  output: NormalizedGatewayConfigV2["output"];
+  transport: { kind: "stdio" };
+}
+
+export interface NormalizedGatewayConfigV1 extends Omit<NormalizedGatewayConfigV2, "version" | "sideEffects"> {
+  version: 1;
+  /** Retained only to decode canonical bootstraps that were queued under v1. */
+  artifactBaseDir: string;
+  sideEffects: LegacySideEffects;
+  legacyV1ExecutionProjection: LegacyV1ExecutionConfigProjection;
+}
+
+export type NormalizedGatewayConfig = NormalizedGatewayConfigV1 | NormalizedGatewayConfigV2;
 
 const defaultBinaries: Record<ProviderId, string> = {
   claude: "claude",
@@ -164,52 +251,191 @@ const defaultBinaries: Record<ProviderId, string> = {
   agy: "agy"
 };
 
+function legacyV1DefaultArtifactBaseDir(): string {
+  return join(homedir(), ".local", "share", "agent-cli-gateway", "runs");
+}
+
+function migrationError(message: string): Error {
+  return new Error(`Gateway config migration required: ${message}`);
+}
+
+function legacyV1MigrationError(input: Record<string, unknown>): Error {
+  const changes: string[] = [];
+  if ("artifactBaseDir" in input) {
+    changes.push("remove artifactBaseDir; stateBaseDir controls durable Gateway state");
+  }
+  const providers = input.providers;
+  if (providers && typeof providers === "object") {
+    for (const [provider, value] of Object.entries(providers as Record<string, unknown>)) {
+      if (value && typeof value === "object" && "driver" in value) changes.push(`remove providers.${provider}.driver`);
+      if (value && typeof value === "object" && "model" in value) changes.push(`move providers.${provider}.model to the invocation that needs it`);
+      if (value && typeof value === "object" && "effort" in value) changes.push(`move providers.${provider}.effort to the invocation that needs it`);
+    }
+  }
+  const tools = input.tools;
+  if (tools && typeof tools === "object" && "enabled" in tools) {
+    changes.push("replace tools.enabled with tools.experimental (operation ids) and/or tools.allowlist (MCP facade names)");
+  }
+  if (tools && typeof tools === "object" && Array.isArray((tools as { disabled?: unknown }).disabled) &&
+      (tools as { disabled: unknown[] }).disabled.some(value => typeof value === "string" && value.includes("."))) {
+    changes.push("replace operation ids in tools.disabled with MCP facade names; use tools.experimental for experimental operation registration");
+  }
+  const routing = input.routing;
+  if (routing && typeof routing === "object" && "primaryProvider" in routing) changes.push("remove routing.primaryProvider");
+  if (routing && typeof routing === "object" && "offloadPolicy" in routing) changes.push("remove routing.offloadPolicy");
+  if (routing && typeof routing === "object" && hasIncompleteProviderOrder(routing)) {
+    changes.push("set routing.providerOrder to each provider exactly once; use providers.<id>.enabled to disable a provider");
+  }
+  if ("access" in input) changes.push("remove access; supply access policy on each invocation");
+  if ("network" in input) changes.push("remove network; supply network policy on each invocation");
+  const sideEffects = input.sideEffects;
+  if (sideEffects && typeof sideEffects === "object" && "policy" in sideEffects) {
+    changes.push("remove sideEffects.policy; supply side-effect policy on each invocation");
+  }
+  if (sideEffects && typeof sideEffects === "object" &&
+      (sideEffects as { hostPrivilegedRouting?: unknown }).hostPrivilegedRouting === "manual_only") {
+    changes.push("replace sideEffects.hostPrivilegedRouting: manual_only with trusted_workspace or disabled");
+  }
+  if ("persistence" in input) changes.push("remove persistence; supply gatewayPersistenceMode on each invocation");
+  if ("context" in input) changes.push("remove context");
+  if ("concurrency" in input) changes.push("remove concurrency");
+  if ("transport" in input) changes.push("remove transport; the Gateway serves stdio only");
+  const next = changes.length > 0 ? ` ${changes.join("; ")}.` : " Review the v2 configuration reference.";
+  return migrationError(`version 1 is no longer a public configuration version. Set version to 2.${next}`);
+}
+
+function hasIncompleteProviderOrder(routing: object): boolean {
+  if (!("providerOrder" in routing)) return false;
+  const providerOrder = (routing as { providerOrder?: unknown }).providerOrder;
+  return Array.isArray(providerOrder) &&
+    (providerOrder.length !== ProviderIdSchema.options.length || new Set(providerOrder).size !== providerOrder.length);
+}
+
+function removedV2FieldError(input: Record<string, unknown>): Error | undefined {
+  if ("artifactBaseDir" in input) {
+    return migrationError("artifactBaseDir has no production effect. Remove it; stateBaseDir controls durable Gateway state.");
+  }
+  const providers = input.providers;
+  if (providers && typeof providers === "object") {
+    for (const [provider, value] of Object.entries(providers as Record<string, unknown>)) {
+      if (value && typeof value === "object" && "driver" in value) {
+        return migrationError(`providers.${provider}.driver is unsupported. Remove it; Gateway selects its built-in driver.`);
+      }
+      if (value && typeof value === "object" && "model" in value) {
+        return migrationError(`providers.${provider}.model is unsupported. Supply the model on the invocation that needs it.`);
+      }
+      if (value && typeof value === "object" && "effort" in value) {
+        return migrationError(`providers.${provider}.effort is unsupported. Supply the effort on the invocation that needs it.`);
+      }
+    }
+  }
+  const tools = input.tools;
+  if (tools && typeof tools === "object" && "enabled" in tools) {
+    return migrationError("tools.enabled is ambiguous. Use tools.experimental for operation ids and tools.allowlist for MCP facade names.");
+  }
+  if (tools && typeof tools === "object" && Array.isArray((tools as { disabled?: unknown }).disabled) &&
+      (tools as { disabled: unknown[] }).disabled.some(value => typeof value === "string" && value.includes("."))) {
+    return migrationError("tools.disabled accepts exact MCP facade names only. Use tools.experimental to opt into experimental operation ids.");
+  }
+  const routing = input.routing;
+  if (routing && typeof routing === "object" && "primaryProvider" in routing) {
+    return migrationError("routing.primaryProvider is unsupported. Use the provider argument on the invocation.");
+  }
+  if (routing && typeof routing === "object" && "offloadPolicy" in routing) {
+    return migrationError("routing.offloadPolicy is unsupported. Use routing.providerOrder and costClasses only.");
+  }
+  if (routing && typeof routing === "object" && hasIncompleteProviderOrder(routing)) {
+    return migrationError("routing.providerOrder must list every provider exactly once. Use providers.<id>.enabled to disable a provider; providerOrder only controls ranking.");
+  }
+  if ("access" in input) {
+    return migrationError("access is unsupported as gateway-wide configuration. Supply access policy on the invocation that needs it.");
+  }
+  if ("network" in input) {
+    return migrationError("network is unsupported as gateway-wide configuration. Supply network policy on the invocation that needs it.");
+  }
+  const sideEffects = input.sideEffects;
+  if (sideEffects && typeof sideEffects === "object" && "policy" in sideEffects) {
+    return migrationError("sideEffects.policy is unsupported as gateway-wide configuration. Supply side-effect policy on the invocation that needs it.");
+  }
+  if (sideEffects && typeof sideEffects === "object" &&
+      (sideEffects as { hostPrivilegedRouting?: unknown }).hostPrivilegedRouting === "manual_only") {
+    return migrationError("sideEffects.hostPrivilegedRouting: manual_only is unsupported. Use trusted_workspace or disabled; acknowledgements remain invocation-scoped.");
+  }
+  if ("persistence" in input) {
+    return migrationError("persistence is unsupported as gateway-wide configuration. Supply gatewayPersistenceMode on the invocation that needs it.");
+  }
+  if ("context" in input) return migrationError("context is unsupported because it had no production effect. Remove it.");
+  if ("concurrency" in input) return migrationError("concurrency is unsupported because it had no production effect. Remove it.");
+  if ("transport" in input) return migrationError("transport is unsupported; the Gateway serves stdio only. Remove it.");
+  return undefined;
+}
+
 function parseGatewayConfig(input: unknown): ParsedGatewayConfig {
-  if (input === null || input === undefined) return CurrentGatewayConfigSchema.parse({ version: 1 });
-  if (typeof input === "object" && input !== null && "version" in input && (input as { version?: unknown }).version === 0) {
-    const legacy = VersionedV0ConfigSchema.parse(input).config;
-    return CurrentGatewayConfigSchema.parse({ version: 1, ...legacy });
+  if (input === null || input === undefined) return CurrentGatewayConfigSchema.parse({ version: 2 });
+  if (typeof input === "object" && input !== null && "version" in input) {
+    const version = (input as { version?: unknown }).version;
+    if (version === 1) {
+      const legacy = input as Record<string, unknown>;
+      if (removedV2FieldError(legacy)) throw legacyV1MigrationError(legacy);
+      return CurrentGatewayConfigSchema.parse({ ...legacy, version: 2 });
+    }
+    if (version === 0) {
+      const legacy = VersionedV0ConfigSchema.parse(input).config;
+      if (legacy.artifactBaseDir !== undefined) {
+        throw migrationError("v0 artifactBaseDir has no production effect. Remove it before migrating to version 2.");
+      }
+      if (legacy.tools?.enabled?.length) {
+        throw migrationError("v0 tools.enabled is ambiguous. Replace it with tools.experimental for operation ids and/or tools.allowlist for MCP facade names, then set version to 2.");
+      }
+      if (legacy.tools?.disabled?.some(value => value.includes("."))) {
+        throw migrationError("v0 tools.disabled contains operation ids. Replace them with MCP facade names; use tools.experimental for experimental operation registration, then set version to 2.");
+      }
+      return CurrentGatewayConfigSchema.parse({
+        version: 2,
+        providers: legacy.providers,
+        ...(legacy.tools ? { tools: { disabled: legacy.tools.disabled, surface: legacy.tools.surface } } : {}),
+        timeouts: legacy.timeouts
+      });
+    }
+    const removed = removedV2FieldError(input as Record<string, unknown>);
+    if (removed) throw removed;
+    return CurrentGatewayConfigSchema.parse(input);
   }
-  if (typeof input === "object" && input !== null && !("version" in input)) {
-    const legacy = LegacyGatewayConfigSchema.parse(input);
-    return CurrentGatewayConfigSchema.parse({ version: 1, ...legacy });
-  }
-  return CurrentGatewayConfigSchema.parse(input);
+  const unversioned = input as Record<string, unknown>;
+  const removed = removedV2FieldError(unversioned);
+  if (removed) throw removed;
+  return CurrentGatewayConfigSchema.parse({ version: 2, ...unversioned });
 }
 
-export function defaultGatewayConfig(): NormalizedGatewayConfigV1 {
-  return normalizeGatewayConfig({});
-}
-
-export function normalizeGatewayConfig(input: unknown): NormalizedGatewayConfigV1 {
-  const parsed = parseGatewayConfig(input);
-  const providers = Object.fromEntries(ProviderIdSchema.options.map(provider => {
-    const override = parsed.providers?.[provider];
+function normalizeProviderConfigs(
+  overrides: ParsedGatewayConfig["providers"] | ParsedLegacyV1GatewayConfig["providers"],
+  includeLegacyInvocationDefaults: boolean
+): Record<ProviderId, GatewayProviderConfig> {
+  return Object.fromEntries(ProviderIdSchema.options.map(provider => {
+    const override = overrides?.[provider];
     return [provider, {
       enabled: override?.enabled ?? true,
       binary: expandHomePath(override?.binary ?? defaultBinaries[provider]),
-      ...(override?.driver === undefined ? {} : { driver: override.driver }),
-      ...(override?.model === undefined ? {} : { model: override.model }),
-      ...(override?.effort === undefined ? {} : { effort: override.effort })
+      ...(includeLegacyInvocationDefaults && override && "model" in override && override.model !== undefined
+        ? { model: override.model }
+        : {}),
+      ...(includeLegacyInvocationDefaults && override && "effort" in override && override.effort !== undefined
+        ? { effort: override.effort }
+        : {})
     }];
   })) as Record<ProviderId, GatewayProviderConfig>;
-  const artifactBaseDir = expandHomePath(parsed.artifactBaseDir ?? defaultArtifactBaseDir());
+}
 
+function normalizeCommon(
+  parsed: Pick<ParsedLegacyV1GatewayConfig, "executionMode" | "artifactBaseDir" | "stateBaseDir" | "routing" | "access" | "network" | "sideEffects" | "persistence" | "timeouts" | "output">
+): Omit<NormalizedGatewayConfigV1, "version" | "providers" | "tools" | "legacyV1ExecutionProjection"> {
+  const artifactBaseDir = expandHomePath(parsed.artifactBaseDir ?? legacyV1DefaultArtifactBaseDir());
   const executionMode = parsed.executionMode ?? "compatibility";
   return {
-    version: 1,
     executionMode,
     artifactBaseDir,
     stateBaseDir: expandHomePath(parsed.stateBaseDir ?? join(dirname(artifactBaseDir), "state")),
-    providers,
-    tools: {
-      enabled: parsed.tools?.enabled ?? [],
-      disabled: parsed.tools?.disabled ?? [],
-      surface: parsed.tools?.surface ?? "default"
-    },
     routing: {
-      primaryProvider: parsed.routing?.primaryProvider ?? null,
-      offloadPolicy: parsed.routing?.offloadPolicy ?? "disabled",
       providerOrder: parsed.routing?.providerOrder ?? [...ProviderIdSchema.options],
       costClasses: {
         claude: parsed.routing?.costClasses?.claude ?? "standard",
@@ -218,7 +444,6 @@ export function normalizeGatewayConfig(input: unknown): NormalizedGatewayConfigV
         agy: parsed.routing?.costClasses?.agy ?? "standard"
       }
     },
-    context: { mode: parsed.context?.mode ?? "auto", budgetBytes: parsed.context?.budgetBytes ?? 262_144 },
     access: {
       workspaceScope: parsed.access?.workspaceScope ?? "workspace",
       ambientConfig: parsed.access?.ambientConfig ?? "native",
@@ -236,33 +461,113 @@ export function normalizeGatewayConfig(input: unknown): NormalizedGatewayConfigV
     },
     sideEffects: {
       policy: parsed.sideEffects?.policy ?? "read_only",
-      // Compatibility product path trusts the workspace for host-privileged
-      // Antigravity by default. Strict keeps per-call acknowledgement required.
       hostPrivilegedRouting: parsed.sideEffects?.hostPrivilegedRouting ??
         (executionMode === "strict" ? "disabled" : "trusted_workspace")
     },
-    persistence: {
-      gatewayPersistenceMode: parsed.persistence?.gatewayPersistenceMode ?? "auto"
-    },
-    concurrency: {
-      maxConcurrentJobs: parsed.concurrency?.maxConcurrentJobs ?? 4,
-      maxConcurrentPerProvider: parsed.concurrency?.maxConcurrentPerProvider ?? 1
-    },
+    persistence: { gatewayPersistenceMode: parsed.persistence?.gatewayPersistenceMode ?? "auto" },
     timeouts: {
       healthMs: parsed.timeouts?.healthMs ?? 30_000,
       requestMs: parsed.timeouts?.requestMs ?? 180_000,
       idleMs: parsed.timeouts?.idleMs ?? 30_000
     },
-    output: { maxBytes: parsed.output?.maxBytes ?? 1_048_576 },
-    transport: parsed.transport?.kind === "loopback_http"
-      ? {
-          kind: "loopback_http",
-          host: parsed.transport.host ?? "127.0.0.1",
-          port: parsed.transport.port ?? 3_000,
-          bearerToken: parsed.transport.bearerToken,
-          allowedOrigins: parsed.transport.allowedOrigins ?? []
-        }
-      : { kind: "stdio" }
+    output: { maxBytes: parsed.output?.maxBytes ?? 1_048_576 }
+  };
+}
+
+export function defaultGatewayConfig(): NormalizedGatewayConfigV2 {
+  return normalizeGatewayConfig({});
+}
+
+/** Normalizes the public v2 configuration contract. */
+export function normalizeGatewayConfig(input: unknown): NormalizedGatewayConfigV2 {
+  const parsed = parseGatewayConfig(input);
+  const common = normalizeCommon(parsed);
+  const { artifactBaseDir: _legacyArtifactBaseDir, ...currentCommon } = common;
+  return {
+    version: 2,
+    ...currentCommon,
+    stateBaseDir: expandHomePath(parsed.stateBaseDir ?? defaultStateDirectory()),
+    sideEffects: {
+      policy: "read_only",
+      hostPrivilegedRouting: parsed.sideEffects?.hostPrivilegedRouting ??
+        (common.executionMode === "strict" ? "disabled" : "trusted_workspace")
+    },
+    providers: normalizeProviderConfigs(parsed.providers, false),
+    tools: {
+      experimental: parsed.tools?.experimental ?? [],
+      allowlist: parsed.tools?.allowlist ?? [],
+      disabled: parsed.tools?.disabled ?? [],
+      surface: parsed.tools?.surface ?? "default"
+    }
+  };
+}
+
+/**
+ * v1 was an overloaded public contract. Only already-queued worker payloads
+ * use this parser so their serialized policy remains byte-for-byte canonical.
+ */
+export function normalizeQueuedV1GatewayConfig(input: unknown): NormalizedGatewayConfigV1 {
+  const parsed = LegacyV1GatewayConfigSchema.parse(input);
+  const common = normalizeCommon(parsed);
+  const providers = normalizeProviderConfigs(parsed.providers, true);
+  const legacyProviders = Object.fromEntries(ProviderIdSchema.options.map(provider => {
+    const override = parsed.providers?.[provider];
+    return [provider, {
+      enabled: override?.enabled ?? true,
+      binary: expandHomePath(override?.binary ?? defaultBinaries[provider]),
+      ...(override?.driver === undefined ? {} : { driver: override.driver }),
+      ...(override?.model === undefined ? {} : { model: override.model }),
+      ...(override?.effort === undefined ? {} : { effort: override.effort })
+    }];
+  })) as LegacyV1ExecutionConfigProjection["providers"];
+  const legacyTools = {
+    enabled: parsed.tools?.enabled ?? [],
+    disabled: parsed.tools?.disabled ?? [],
+    surface: parsed.tools?.surface ?? "default" as const
+  };
+  const legacyRouting: LegacyV1ExecutionConfigProjection["routing"] = {
+    ...(parsed.routing?.primaryProvider === undefined ? {} : { primaryProvider: parsed.routing.primaryProvider }),
+    offloadPolicy: parsed.routing?.offloadPolicy ?? "disabled",
+    providerOrder: common.routing.providerOrder,
+    costClasses: common.routing.costClasses
+  };
+  const legacyV1ExecutionProjection: LegacyV1ExecutionConfigProjection = {
+    version: 1,
+    artifactBaseDir: common.artifactBaseDir,
+    stateBaseDir: common.stateBaseDir,
+    providers: legacyProviders,
+    tools: legacyTools,
+    routing: legacyRouting,
+    context: {
+      mode: parsed.context?.mode ?? "auto",
+      budgetBytes: parsed.context?.budgetBytes ?? 262_144
+    },
+    access: common.access,
+    network: common.network,
+    sideEffects: common.sideEffects,
+    persistence: common.persistence,
+    concurrency: {
+      maxConcurrentJobs: parsed.concurrency?.maxConcurrentJobs ?? 4,
+      maxConcurrentPerProvider: parsed.concurrency?.maxConcurrentPerProvider ?? 1
+    },
+    timeouts: common.timeouts,
+    output: common.output,
+    // Historic worker bootstraps always projected stdio, including when the
+    // original v1 file contained a loopback_http object. Preserve that exact
+    // queued representation rather than reviving an unused transport path.
+    transport: { kind: "stdio" }
+  };
+  return {
+    version: 1,
+    ...common,
+    providers,
+    tools: {
+      experimental: legacyTools.enabled,
+      allowlist: legacyTools.enabled,
+      disabled: legacyTools.disabled,
+      surface: legacyTools.surface
+    },
+    legacyV1ExecutionProjection
   };
 }
 

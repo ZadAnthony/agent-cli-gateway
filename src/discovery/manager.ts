@@ -4,7 +4,7 @@ import { parseAgyModels } from "../providers/agy.js";
 import type { CommandRunner } from "../providers/base.js";
 import { parseLineModels } from "../providers/shared.js";
 import type { ProviderModel, ProviderWarning } from "../types.js";
-import { FileDiscoveryCache, type DiscoveryCache } from "./cache.js";
+import { MemoryDiscoveryCache, type DiscoveryCache } from "./cache.js";
 import { fingerprint, fingerprintBinary } from "./fingerprint.js";
 import { runCommandProbe, type CommandProbeResult } from "./probeRunner.js";
 import { agyProbePlan } from "./probes/agy.js";
@@ -14,6 +14,7 @@ import { grokProbePlan } from "./probes/grok.js";
 import {
   UnavailableNativeControlProbe,
   type AuthenticationReadiness,
+  type BinaryIdentity,
   type BinaryReadiness,
   type CatalogReadiness,
   type DiscoverySnapshot,
@@ -48,6 +49,15 @@ export interface DiscoveryRefreshOptions {
   deadlineMs?: number;
 }
 
+/**
+ * Build, but do not publish, a replacement snapshot. The resident Gateway
+ * uses this seam to verify a matching driver catalog before either half of a
+ * new generation becomes visible to request routing.
+ */
+export interface DiscoveryPreviewOptions extends DiscoveryRefreshOptions {
+  providers?: readonly ProviderId[];
+}
+
 interface ProviderRun {
   plan: ProviderProbePlan;
   commands: Map<string, CommandProbeResult>;
@@ -60,8 +70,15 @@ interface RefreshBudget {
 
 class DiscoveryDeadlineExceededError extends Error {
   constructor() {
-    super("discovery refresh deadline exceeded");
+    super("capability_unavailable: discovery refresh deadline exceeded");
     this.name = "DiscoveryDeadlineExceededError";
+  }
+}
+
+class DiscoveryRequiredProbeTimeoutError extends Error {
+  constructor(provider: ProviderId, probeId: string) {
+    super(`capability_unavailable: discovery required probe timed out (${provider}.${probeId})`);
+    this.name = "DiscoveryRequiredProbeTimeoutError";
   }
 }
 
@@ -301,7 +318,7 @@ export class DiscoveryManager {
 
   constructor(options: DiscoveryManagerOptions = {}) {
     this.runner = options.runner ?? runProcess;
-    this.cache = options.cache ?? new FileDiscoveryCache();
+    this.cache = options.cache ?? new MemoryDiscoveryCache();
     this.nativeControlProbe = options.nativeControlProbe ?? new UnavailableNativeControlProbe();
     this.cwd = options.cwd ?? process.cwd();
     this.timeoutMs = options.timeoutMs ?? 30_000;
@@ -320,8 +337,8 @@ export class DiscoveryManager {
     ];
   }
 
-  startup(): Promise<DiscoverySnapshot> {
-    this.startupPromise ??= this.refresh().catch(error => {
+  startup(options: DiscoveryRefreshOptions = {}): Promise<DiscoverySnapshot> {
+    this.startupPromise ??= this.refresh(options).catch(error => {
       this.startupPromise = undefined;
       throw error;
     });
@@ -357,6 +374,40 @@ export class DiscoveryManager {
   invalidate(provider: ProviderId): void {
     this.cache.invalidate(provider);
     this.startupPromise = undefined;
+  }
+
+  /**
+   * Lightweight request-time observation. It only resolves, stats, and hashes
+   * the already configured executable; it never runs command, auth, catalog,
+   * native-control, or network probes.
+   */
+  async observeBinaryIdentity(provider: ProviderId): Promise<BinaryIdentity | undefined> {
+    const plan = this.plans.find(candidate => candidate.provider === provider);
+    if (!plan) throw new Error(`unknown discovery provider: ${provider}`);
+    const previous = this.current()?.providers[provider].binaryIdentity;
+    return await fingerprintBinary(plan.executable, previous?.version ?? "unknown", this.env);
+  }
+
+  /**
+   * Produce a full or provider-scoped discovery candidate without changing the
+   * published cache. Callers that also own a verified-driver catalog must use
+   * publish() only after both pieces of the generation are ready.
+   */
+  async previewRefresh(options: DiscoveryPreviewOptions = {}): Promise<DiscoverySnapshot> {
+    const budget: RefreshBudget = {
+      deadlineAtMs: options.deadlineMs === undefined
+        ? undefined
+        : Date.now() + Math.max(0, options.deadlineMs)
+    };
+    return await this.buildRefresh(options.providers, budget);
+  }
+
+  /** Publish a previously built candidate through the configured cache. */
+  async publish(snapshot: DiscoverySnapshot): Promise<DiscoverySnapshot> {
+    await this.cache.replace(snapshot);
+    const current = this.cache.current();
+    if (!current) throw new Error("discovery cache did not retain the refreshed snapshot");
+    return current as DiscoverySnapshot;
   }
 
   private remainingMs(budget: RefreshBudget): number | undefined {
@@ -397,7 +448,7 @@ export class DiscoveryManager {
     }
     for (const [index, definition] of plan.commands.entries()) {
       this.assertWithinBudget(budget);
-      commands.set(definition.probeId, await runCommandProbe(plan.executable, definition, {
+      const command = await runCommandProbe(plan.executable, definition, {
         runner: this.runner,
         cwd: this.cwd,
         timeoutMs: this.stepTimeoutMs(
@@ -405,7 +456,8 @@ export class DiscoveryManager {
           plan.commands.length - index + plan.nativeControls.length
         ),
         now: this.now
-      }));
+      });
+      commands.set(definition.probeId, command);
     }
 
     const controls: ProbeEvidence[] = [];
@@ -423,7 +475,8 @@ export class DiscoveryManager {
             controlTimer.unref?.();
           })
         ]);
-        controls.push(normalizedControlEvidence(definition, evidence));
+        const normalized = normalizedControlEvidence(definition, evidence);
+        controls.push(normalized);
       } catch (error) {
         controls.push({
           provider: definition.provider,
@@ -432,6 +485,7 @@ export class DiscoveryManager {
           networkDomain: definition.networkDomain,
           observedAt: this.now().toISOString(),
           summary: error instanceof Error ? error.message : String(error),
+          timedOut: error instanceof DiscoveryDeadlineExceededError,
           errorCode: "probe_failed"
         });
       } finally {
@@ -439,6 +493,21 @@ export class DiscoveryManager {
       }
     }
     return { plan, commands, controls };
+  }
+
+  private assertRequiredProbesDidNotTimeout(runs: readonly ProviderRun[]): void {
+    for (const run of runs) {
+      for (const command of run.commands.values()) {
+        if (command.evidence.timedOut) {
+          throw new DiscoveryRequiredProbeTimeoutError(run.plan.provider, command.evidence.probeId);
+        }
+      }
+      for (const control of run.controls) {
+        if (control.timedOut) {
+          throw new DiscoveryRequiredProbeTimeoutError(run.plan.provider, control.probeId);
+        }
+      }
+    }
   }
 
   private async providerDiscovery(run: ProviderRun): Promise<ProviderDiscovery> {
@@ -509,15 +578,36 @@ export class DiscoveryManager {
     return discovery;
   }
 
-  private async performRefresh(budget: RefreshBudget): Promise<DiscoverySnapshot> {
+  private selectedPlans(providerIds: readonly ProviderId[] | undefined): ProviderProbePlan[] {
+    if (providerIds === undefined) return this.plans;
+    const requested = new Set(providerIds);
+    if (requested.size === 0) throw new Error("provider-scoped discovery refresh requires a provider");
+    const selected = this.plans.filter(plan => requested.has(plan.provider));
+    if (selected.length !== requested.size) throw new Error("provider-scoped discovery refresh contains an unknown provider");
+    return selected;
+  }
+
+  private async buildRefresh(
+    providerIds: readonly ProviderId[] | undefined,
+    budget: RefreshBudget
+  ): Promise<DiscoverySnapshot> {
     const observedAt = this.now().toISOString();
     this.assertWithinBudget(budget);
-    const providerRuns = await Promise.all(this.plans.map(plan => this.executePlan(plan, budget)));
+    const selectedPlans = this.selectedPlans(providerIds);
+    const previous = this.current();
+    if (selectedPlans.length !== this.plans.length && !previous) {
+      throw new Error("provider-scoped discovery refresh requires a published startup snapshot");
+    }
+    const providerRuns = await Promise.all(selectedPlans.map(plan => this.executePlan(plan, budget)));
 
+    if (previous) this.assertRequiredProbesDidNotTimeout(providerRuns);
     this.assertWithinBudget(budget);
     const discoveries = await Promise.all(providerRuns.map(run => this.providerDiscovery(run)));
     this.assertWithinBudget(budget);
-    const providers = Object.fromEntries(discoveries.map(discovery => [discovery.provider, discovery])) as Record<ProviderId, ProviderDiscovery>;
+    const providers = previous
+      ? structuredClone(previous.providers)
+      : {} as Record<ProviderId, ProviderDiscovery>;
+    for (const discovery of discoveries) providers[discovery.provider] = discovery;
     const revision = fingerprint({
       providers: Object.fromEntries(PROVIDER_IDS.map(provider => [provider, {
         provider,
@@ -526,11 +616,12 @@ export class DiscoveryManager {
         fingerprints: providers[provider].fingerprints
       }]))
     });
-    const snapshot: DiscoverySnapshot = { revision, observedAt, providers };
+    return { revision, observedAt, providers };
+  }
+
+  private async performRefresh(budget: RefreshBudget): Promise<DiscoverySnapshot> {
+    const snapshot = await this.buildRefresh(undefined, budget);
     this.assertWithinBudget(budget);
-    await this.cache.replace(snapshot);
-    const current = this.cache.current();
-    if (!current) throw new Error("discovery cache did not retain the refreshed snapshot");
-    return current as DiscoverySnapshot;
+    return await this.publish(snapshot);
   }
 }

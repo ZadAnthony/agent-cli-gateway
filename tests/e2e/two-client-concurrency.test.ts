@@ -34,7 +34,6 @@ async function connectClient(
       ...process.env,
       [CLIENT_SMOKE_SERVER_ENV]: "1",
       AGENT_CLI_GATEWAY_SMOKE_STATE_DIR: join(sharedDirectory, "state"),
-      AGENT_CLI_GATEWAY_SMOKE_ARTIFACT_DIR: join(sharedDirectory, "artifacts"),
       AGENT_CLI_GATEWAY_SMOKE_LEDGER: ledgerPath,
       AGENT_CLI_GATEWAY_SMOKE_CWD: serverCwd
     },
@@ -42,7 +41,13 @@ async function connectClient(
   });
   transports.push(transport);
   const client = new Client({ name, version: "1.0.0" });
-  await client.connect(transport);
+  let stderr = "";
+  transport.stderr?.on("data", chunk => { stderr += chunk.toString(); });
+  try {
+    await client.connect(transport);
+  } catch (error) {
+    throw new Error(`smoke client ${name} failed to connect: ${stderr.trim()}`, { cause: error });
+  }
   return client;
 }
 

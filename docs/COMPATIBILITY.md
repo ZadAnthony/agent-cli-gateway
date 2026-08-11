@@ -8,8 +8,8 @@
 | `executionMode: "strict"` | Opt-in | Exact accepted fingerprints and their evidence are required. Soft drift fails closed. |
 
 Default product usability is **compatibility**. The fingerprint table below is
-the exact engineering evidence baseline (`darwin/arm64`), not a claim that
-everyday hosts must pin those exact versions to get any work done.
+the strict-mode engineering baseline (`darwin/arm64`), not a compatibility
+runtime pin or ordinary success gate.
 
 ## Runtime
 
@@ -28,9 +28,9 @@ with degraded warnings.
 
 | Provider | Accepted version | Platform | Evidence boundary |
 | --- | --- | --- | --- |
-| Claude Code | Claude Code `2.1.202` | `darwin/arm64` | exact binary/native-surface/help evidence in accepted descriptors and snapshots |
+| Claude Code | Claude Code `2.1.202` | `darwin/arm64` | exact binary/help evidence in accepted driver descriptors |
 | Codex CLI | Codex CLI `0.142.5` | `darwin/arm64` | exact exec/review and bounded app-server evidence |
-| Grok CLI | Grok CLI `0.2.93` | `darwin/arm64` | exact ACP/headless evidence; non-empty extra directories remain unavailable |
+| Grok CLI | Grok CLI `0.2.93` | `darwin/arm64` | accepted strict-mode `grok.headless` identity; no accepted strict X-search evidence (`0.2.106` is compatibility X-search qualification only) |
 | Antigravity CLI | Antigravity CLI `1.1.0` | `darwin/arm64` | exact host-privileged headless/config/model-catalog evidence |
 
 ## Providers
@@ -39,7 +39,7 @@ with degraded warnings.
 | --- | --- | --- | --- | --- |
 | Claude Code | `claude` | Must already be authenticated through Claude's native CLI flow | common control/execution/job tools plus bounded Claude compatibility facades | MCP inventory is Experimental; exact driver availability is reported separately |
 | Codex CLI | `codex` | Must already be authenticated through Codex's native CLI flow | common control/execution/job tools plus bounded Codex compatibility facades, including image generation through `$imagegen` | The default compatibility registration exposes request, resume, fork, and image generation—not continue or `addDirs`. Request/resume uses one app-server lifecycle with thread-response model proof and a required terminal; fork uses the same lifecycle owner for its profile handshake, `thread/fork` proof, and cleanup. Compatibility ignores non-proof additive notification payloads and returns at most one warning; strict inventory drift fails closed. Review and the precise read-only external-`addDirs` provider-default exception retain one direct CLI process; the latter rejects exact-model work rather than spawning a proof sidecar. |
-| Grok CLI | `grok` | Must already be authenticated through Grok's native CLI flow | common control/execution/job tools plus bounded Grok compatibility facades | X search is Experimental and callable only with exact opt-in. Compatibility mode surfaces version/hash drift from the accepted baseline as a warning; strict mode rejects it. Grok 0.2.111 may fan one model action out to at most three native `x_search` calls; successful invocations require every persisted call to use the same bound query, effective Latest mode, and a positive limit no greater than requested. Any divergent or additional call fails closed. Individual result rows are schema-validated X URLs but are not bound to a persisted native tool result. Media facades use the local Imagine tools and return best-effort local artifact paths. |
+| Grok CLI | `grok` | Must already be authenticated through Grok's native CLI flow | common control/execution/job tools plus bounded Grok compatibility facades | X search is Experimental and callable only with exact opt-in in compatibility mode. Compatibility mode surfaces version/SHA drift from the `0.2.106` qualification baseline as a warning. Strict product X search is currently unavailable because no independent accepted strict X-search evidence exists. A fresh isolated compatibility run validates its bound query and limit plus non-empty structured X status URLs at the Gateway boundary, with timeout/output-cap and zero-exit enforcement. It does not pin a provider model or require private trace, fan-out, or capacity proof; this is not end-to-end native provenance. Media facades use the local Imagine tools and return best-effort local artifact paths. |
 | Antigravity CLI | `agy` | Must already be authenticated through Antigravity's native CLI flow | common control/execution/job tools plus caller-native resume facade | Host-privileged native memory; no sandbox or writable-root enforcement claim |
 
 ## Notes
@@ -49,8 +49,26 @@ with degraded warnings.
 - Missing config is valid. A binary resolving from `PATH` proves only binary
   presence; authentication, catalog, model, policy, and request eligibility are
   reported separately.
-- Config is only for overrides: binary path, artifact directory, enabled providers/tools,
+- Config is only for overrides: binary path, durable state directory, enabled providers/tools,
   timeouts, `executionMode`, and related policy.
+- A resident Gateway observes the configured provider entrypoint before each
+  new request. An upgrade that has completed before that observation refreshes
+  the provider's discovery and driver generation without a Gateway restart. It
+  does not reload configuration or a parent shell's later `PATH` changes.
+- The new generation is used only for new bindings. Queued and running jobs
+  retain their original provider, model, session, and executable commitment;
+  an incompatible queued binding fails before spawn instead of being rebound,
+  retried, or silently falling back. Drift observed by the pre-spawn identity
+  check is a typed `capability_drift` failure with no provider process started.
+- The identity check observes the canonical entrypoint's realpath, size, mtime,
+  and SHA-256; it is not an immutable snapshot of the provider package. The
+  Gateway does not lock or copy an externally managed CLI installation. If an
+  installer changes the entrypoint or adjacent package files concurrently with
+  the final worker-authority check or OS exec, that request may use the
+  already-resolved generation, observe the replacement, or fail with a normal
+  OS/provider compatibility error. Finish the upgrade and retry; the next new
+  request observes the installed CLI. Prefer atomic/versioned CLI upgrades
+  when available.
 - `codex_generate_image` is a compatibility facade over Codex `$imagegen`.
   `grok_generate_image`, `grok_edit_image`, and `grok_generate_video` are
   compatibility facades over Grok's local Imagine tools. They are registered
@@ -62,30 +80,41 @@ with degraded warnings.
   product-operation registration, accepted strict fingerprint update, or live
   publication claim.
 - Grok X search is unregistered by default. Exact `grok.x_search` opt-in
-  registers it. Compatibility mode permits CLI version/hash drift only as a
-  structured warning; strict mode still requires the accepted identity. In
-  either mode, the persisted trace must prove a bounded one-to-three-call
-  same-parameter native X backend fan-out. The provider process runs from a
-  private Gateway-owned context directory instead of the canonical caller
-  workspace. The canonical caller cwd remains part of request identity but is
-  not the provider process cwd, and the operation fails closed if the isolated
-  directory is equal to or nested within that workspace. This cwd separation
-  is not an OS sandbox: global or provider-defined ancestor context may remain.
-  Exact-operation allow/deny rules and persisted-trace verification remain the
-  fail-closed evidence boundary. A trace containing zero native X-search calls
-  permits one fresh-session retry only while the original timeout has positive
-  time remaining. A successful retry adds the public
-  `grok_x_search_native_retry` warning; no other contract or provenance failure
-  is retryable.
+  registers it. Every invocation uses a fresh Gateway-issued session and a
+  private Gateway-owned context directory rather than the canonical caller
+  workspace. The caller cwd remains part of request identity but is not the
+  provider process cwd, and the operation fails closed if the isolated directory
+  is equal to or nested within that workspace. This cwd separation is not an OS
+  sandbox: global or provider-defined ancestor context may remain. In
+  compatibility mode, runtime version/SHA drift from the `0.2.106`
+  qualification baseline is a structured warning. Strict product X search is
+  currently unavailable because there is no independent accepted strict
+  X-search evidence; the qualification baseline does not enable it. Normal
+  compatibility success validates the bound query and limit, non-empty
+  structured X status URLs, zero exit, and the configured timeout/output cap at
+  the Gateway boundary. It does not use a fixed provider `--model`, private
+  trace, native fan-out, or trace-derived capacity as a success gate, and trace
+  contents cannot trigger a retry. The retained trace parser is maintainer-only.
+  This is high-availability boundary validation, not end-to-end native
+  provenance.
+  X search always uses the provider default model; configured/per-call model or
+  effort preferences are not execution gates. Direct structured output that
+  carries no provider session id can succeed, but the Gateway creates a
+  continuable identity only when output echoes the same bound session id.
+- A local compatibility canary using Grok CLI `0.2.118` with query
+  `from:OpenAI` and limit `2` succeeded with two schema-valid X status URLs.
+  That verifies the boundary contract only; it is not a native-provenance
+  attestation.
 - `grok.x_search` is classified as `read_only`. Public/internal pre-job denials
   are retained only as bounded daily aggregates and surfaced by `doctor`;
   prompt, query, cwd, request id, response, and credentials are never stored.
   Sensitive/restricted requests preserve the zero-persistence gate. Here
   `read_only` describes the business operation, not provider-local zero
-  persistence: Grok CLI creates and manages a local session trace that the
-  Gateway reads to verify native X-search evidence. Its location, contents,
-  and lifecycle remain controlled by the installed CLI, and uninstalling the
-  Gateway does not remove provider-owned local data.
+  persistence: Grok CLI may create and manage a local session trace. Its
+  location, contents, and lifecycle remain controlled by the installed CLI. A
+  maintainer-only parser can inspect it, but normal compatibility success does
+  not depend on it; uninstalling the Gateway does not remove provider-owned
+  local data.
 - Job, session, and event state is restart-safe SQLite state. Provider/cwd/
   conversation leases and idempotency work across independent Gateway processes.
 - Binary presence does not by itself prove authentication or catalog readiness.

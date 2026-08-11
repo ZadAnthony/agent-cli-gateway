@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { cp, lstat, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join, posix } from "node:path";
+import { basename, join, posix, relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { createHermeticTestEnvironment } from "../scripts/run-hermetic-tests.mjs";
 
 interface PackageManifest {
   contractVersion: 1;
@@ -64,6 +66,60 @@ function localMarkdownTargets(markdownPath: string, source: string): string[] {
   return targets;
 }
 
+async function snapshotTree(path: string): Promise<string[]> {
+  const entries: string[] = [];
+  async function visit(currentPath: string, relativePath: string): Promise<void> {
+    let stat;
+    try {
+      stat = await lstat(currentPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT" && relativePath === "") {
+        entries.push("missing");
+        return;
+      }
+      throw error;
+    }
+    if (stat.isSymbolicLink()) {
+      entries.push(`symlink:${relativePath}:${await readlink(currentPath)}`);
+      return;
+    }
+    if (stat.isFile()) {
+      entries.push(`file:${relativePath}:${createHash("sha256").update(await readFile(currentPath)).digest("hex")}`);
+      return;
+    }
+    if (!stat.isDirectory()) {
+      entries.push(`other:${relativePath}`);
+      return;
+    }
+    entries.push(`directory:${relativePath}`);
+    const children = await readdir(currentPath, { withFileTypes: true });
+    for (const child of children.sort((left, right) => left.name.localeCompare(right.name))) {
+      await visit(join(currentPath, child.name), relativePath ? join(relativePath, child.name) : child.name);
+    }
+  }
+  await visit(path, "");
+  return entries;
+}
+
+async function copyReleaseSource(repoRoot: string, destinationRoot: string): Promise<string> {
+  const sourceRoot = join(destinationRoot, "source");
+  const resolvedRepoRoot = resolve(repoRoot);
+  const excludedTopLevelEntries = new Set([".git", ".worktrees", "coverage", "dist", "node_modules"]);
+  await cp(repoRoot, sourceRoot, {
+    recursive: true,
+    filter: source => {
+      const sourceRelativePath = relative(resolvedRepoRoot, source);
+      return !sourceRelativePath || !excludedTopLevelEntries.has(sourceRelativePath.split(/[\\/]/u, 1)[0]!);
+    }
+  });
+  await symlink(
+    join(repoRoot, "node_modules"),
+    join(sourceRoot, "node_modules"),
+    process.platform === "win32" ? "junction" : "dir"
+  );
+  return sourceRoot;
+}
+
 describe("release package metadata", () => {
   it("is configured as a public MIT npm package with a bin", async () => {
     const pkg = JSON.parse(await readFile("package.json", "utf8")) as {
@@ -106,6 +162,7 @@ describe("release package metadata", () => {
       "docs/COMPATIBILITY.md",
       "docs/V0.2-ROADMAP.md"
     ]);
+    expect(pkg.scripts?.test).toBe("node scripts/run-hermetic-tests.mjs");
     expect(pkg.scripts?.verify).toBe("npm test && npm run build && npm audit");
     expect(pkg.scripts?.prepack).toBe("npm run build");
     expect(pkg.repository).toEqual({
@@ -127,9 +184,14 @@ describe("release package metadata", () => {
     const clientIntegration = await readFile("docs/CLIENT-INTEGRATION.md", "utf8");
     const normalizedClientIntegration = clientIntegration.replace(/\s+/gu, " ");
     const readme = await readFile("README.md", "utf8");
+    const support = await readFile("SUPPORT.md", "utf8");
+    const compatibility = await readFile("docs/COMPATIBILITY.md", "utf8");
+    const normalizedCompatibility = compatibility.replace(/\s+/gu, " ");
+    const configuration = await readFile("docs/CONFIGURATION.md", "utf8");
+    const normalizedConfiguration = configuration.replace(/\s+/gu, " ");
     const troubleshooting = await readFile("docs/TROUBLESHOOTING.md", "utf8");
     const releaseAssetUrl = `https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v${pkg.version}/agent-cli-gateway-${pkg.version}.tgz`;
-    for (const publicInstallDoc of [readme, clientIntegration, troubleshooting]) {
+    for (const publicInstallDoc of [readme, clientIntegration, support, troubleshooting]) {
       expect(publicInstallDoc.includes(releaseAssetUrl)).toBe(true);
       expect(publicInstallDoc.includes("npx -y agent-cli-gateway")).toBe(false);
       expect(publicInstallDoc.includes("npm install -g agent-cli-gateway")).toBe(false);
@@ -138,19 +200,30 @@ describe("release package metadata", () => {
     expect(normalizedClientIntegration.includes("The facade name `grok_x_search` is not a valid opt-in id")).toBe(true);
     expect(normalizedClientIntegration.includes("grok_generate_image")).toBe(true);
     expect(normalizedClientIntegration.includes("Grok media operations are Gated and catalog-only")).toBe(false);
+    expect(normalizedClientIntegration.includes("Gateway results/artifacts")).toBe(false);
+    expect(normalizedClientIntegration.includes("the Gateway does not inspect or filter their contents")).toBe(true);
+    expect(normalizedCompatibility).toContain("it is not an immutable snapshot of the provider package");
+    expect(normalizedCompatibility).toContain("concurrently with the final worker-authority check or OS exec");
+    expect(compatibility).not.toContain("A second change between bind and spawn is");
+    expect(normalizedConfiguration).toContain(
+      "when `XDG_DATA_HOME` is set it uses `$XDG_DATA_HOME/agent-cli-gateway/state`; otherwise it uses `~/.local/share/agent-cli-gateway/state`"
+    );
+    expect(normalizedConfiguration).not.toContain("even when `XDG_DATA_HOME` is set");
   });
 
   it("launches the packaged bin from a temp install and emits doctor json", async () => {
     const repoRoot = process.cwd();
-    const packDir = await mkdtemp(join(tmpdir(), "agent-cli-gateway-pack-"));
-    const installDir = await mkdtemp(join(tmpdir(), "agent-cli-gateway-install-"));
+    const activeDistBefore = await snapshotTree(join(repoRoot, "dist"));
+    const environment = await createHermeticTestEnvironment();
 
     try {
+      const packageRoot = await copyReleaseSource(repoRoot, environment.root);
+      const packDir = await mkdtemp(join(environment.root, "pack-"));
+      const installDir = await mkdtemp(join(environment.root, "install-"));
       const packagedConfig = join(installDir, "gateway.json");
       await writeFile(packagedConfig, `${JSON.stringify({
-        version: 1,
+        version: 2,
         stateBaseDir: join(installDir, "state"),
-        artifactBaseDir: join(installDir, "artifacts"),
         providers: {
           claude: { binary: join(installDir, "missing-claude") },
           codex: { binary: join(installDir, "missing-codex") },
@@ -159,8 +232,12 @@ describe("release package metadata", () => {
         }
       })}\n`, "utf8");
       // npm pack must build through prepack; publishing cannot depend on a
-      // maintainer remembering to prepare dist manually.
-      const pack = await runCommand("npm", ["pack", "--json", "--pack-destination", packDir], { cwd: repoRoot });
+      // maintainer remembering to prepare dist manually. It runs in a copied
+      // source tree so release verification never rebuilds the active dist.
+      const pack = await runCommand("npm", ["pack", "--json", "--pack-destination", packDir], {
+        cwd: packageRoot,
+        env: environment.env
+      });
       expect(pack.code).toBe(0);
       const packResult = (JSON.parse(pack.stdout) as PackResult[])[0]!;
       const tarballName = basename(packResult.filename);
@@ -172,6 +249,7 @@ describe("release package metadata", () => {
       // Product package: slim user surface. Acceptance trust-root is no longer shipped.
       expect(packResult.entryCount).toBe(packedPaths.length);
       expect(packedPaths.some(path => path.startsWith("dist/"))).toBe(true);
+      expect(packedPaths.some(path => path.startsWith("dist/surface/"))).toBe(false);
       expect(packedPaths).toContain("README.md");
       expect(packedPaths).toContain("docs/CLIENT-INTEGRATION.md");
       expect(packedPaths).toContain("SUPPORT.md");
@@ -204,22 +282,22 @@ describe("release package metadata", () => {
       expect(packedSet.has("docs/PRODUCT-SIMPLIFICATION-V1.md")).toBe(false);
       const brokenLinks: string[] = [];
       for (const markdownPath of [...packedSet].filter(path => path.endsWith(".md"))) {
-        const source = await readFile(join(repoRoot, ...markdownPath.split("/")), "utf8");
+        const source = await readFile(join(packageRoot, ...markdownPath.split("/")), "utf8");
         for (const target of localMarkdownTargets(markdownPath, source)) {
           if (!packedSet.has(target)) brokenLinks.push(`${markdownPath}->${target}`);
         }
       }
       expect(brokenLinks).toEqual([]);
 
-      const init = await runCommand("npm", ["init", "-y"], { cwd: installDir });
+      const init = await runCommand("npm", ["init", "-y"], { cwd: installDir, env: environment.env });
       expect(init.code).toBe(0);
-      const gitInit = await runCommand("git", ["init"], { cwd: installDir });
+      const gitInit = await runCommand("git", ["init"], { cwd: installDir, env: environment.env });
       expect(gitInit.code).toBe(0);
 
       const install = await runCommand("npm", ["install", join(packDir, tarballName!)], {
         cwd: installDir,
         env: {
-          ...process.env,
+          ...environment.env,
           npm_config_audit: "false",
           npm_config_fund: "false"
         }
@@ -259,7 +337,7 @@ describe("release package metadata", () => {
         {
           cwd: installDir,
           env: {
-            ...process.env,
+            ...environment.env,
             AGENT_CLI_GATEWAY_CONFIG: packagedConfig,
             XDG_CONFIG_HOME: join(installDir, "xdg"),
             XDG_CACHE_HOME: join(installDir, "cache"),
@@ -279,17 +357,31 @@ describe("release package metadata", () => {
         doctor.code === 0 ? "ok" : doctor.code === 1 ? "provider_unavailable" : "runtime_error"
       );
       expect(Array.isArray(doctorReport.nextSteps)).toBe(true);
+      const installedPackage = JSON.parse(await readFile(
+        join(installDir, "node_modules", "agent-cli-gateway", "package.json"),
+        "utf8"
+      )) as { version?: string };
+      const installedReleaseAssetUrl = `https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v${installedPackage.version}/agent-cli-gateway-${installedPackage.version}.tgz`;
+      const doctorNextSteps = doctorReport.nextSteps?.join("\n") ?? "";
+      expect(doctorNextSteps).toContain(installedReleaseAssetUrl);
+      expect(doctorNextSteps).not.toContain("npx -y agent-cli-gateway");
 
-      // surface-verify is maintainer capital and may require a full git checkout;
-      // packaged installs only need doctor + MCP startup.
       const help = await runCommand(
         join(installDir, "node_modules", ".bin", "agent-cli-gateway"),
         ["help"],
-        { cwd: installDir }
+        { cwd: installDir, env: environment.env }
       );
       expect(help.code).toBe(0);
       expect(help.stdout).toContain("doctor");
-      expect(help.stdout).not.toContain("surface-verify");
+      for (const command of ["surface-snapshot", "surface-verify"]) {
+        const removed = await runCommand(
+          join(installDir, "node_modules", ".bin", "agent-cli-gateway"),
+          [command],
+          { cwd: installDir, env: environment.env }
+        );
+        expect(removed.code).toBe(2);
+        expect(`${removed.stdout}\n${removed.stderr}`).toContain(`Unknown command: ${command}`);
+      }
 
       const client = new Client({
         name: "agent-cli-gateway-release-test",
@@ -299,7 +391,7 @@ describe("release package metadata", () => {
         command: join(installDir, "node_modules", ".bin", "agent-cli-gateway"),
         cwd: installDir,
         env: {
-          ...process.env,
+            ...environment.env,
           AGENT_CLI_GATEWAY_CONFIG: packagedConfig,
           XDG_CONFIG_HOME: join(installDir, "xdg")
         },
@@ -308,6 +400,14 @@ describe("release package metadata", () => {
 
       try {
         await client.connect(transport);
+        const installedPackage = JSON.parse(await readFile(
+          join(installDir, "node_modules", "agent-cli-gateway", "package.json"),
+          "utf8"
+        )) as { version: string };
+        expect(client.getServerVersion()).toEqual({
+          name: "agent-cli-gateway",
+          version: installedPackage.version
+        });
         const listed = await client.listTools(undefined, { timeout: 30_000 });
         const toolNames = listed.tools.map(tool => tool.name).sort();
         // Slim product surface from a clean package install with missing provider binaries.
@@ -354,8 +454,11 @@ describe("release package metadata", () => {
         await transport.close();
       }
     } finally {
-      await rm(packDir, { recursive: true, force: true });
-      await rm(installDir, { recursive: true, force: true });
+      try {
+        await rm(environment.root, { recursive: true, force: true });
+      } finally {
+        expect(await snapshotTree(join(repoRoot, "dist"))).toEqual(activeDistBefore);
+      }
     }
   }, 180000);
 });

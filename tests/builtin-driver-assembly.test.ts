@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 
@@ -54,11 +54,8 @@ import {
   requestToolDefinitionForOperation,
   requestToolDefinitions
 } from "../src/tools/requestTools.js";
+import { agentTools } from "../src/tools/agentTools.js";
 import type { ProviderId } from "../src/types.js";
-import {
-  buildActiveProviderToolManifest,
-  type ActiveProviderToolManifest
-} from "../src/surface/toolContract.js";
 
 const versions: Record<ProviderId, string> = {
   claude: CLAUDE_BASELINE_VERSION,
@@ -66,23 +63,6 @@ const versions: Record<ProviderId, string> = {
   grok: GROK_BASELINE_VERSION,
   agy: AGY_BASELINE_VERSION
 };
-
-async function writeGrokXSearchTrace(
-  root: string,
-  invocation: { command: { argv: string[]; cwd: string } },
-  frames: readonly unknown[]
-): Promise<void> {
-  const sessionIndex = invocation.command.argv.indexOf("--session-id");
-  const sessionId = invocation.command.argv[sessionIndex + 1];
-  if (sessionIndex < 0 || !sessionId) throw new Error("test invocation has no Grok session id");
-  const directory = join(root, encodeURIComponent(await realpath(invocation.command.cwd)), sessionId);
-  await mkdir(directory, { recursive: true });
-  await writeFile(
-    join(directory, "chat_history.jsonl"),
-    `${frames.map(frame => JSON.stringify(frame)).join("\n")}\n`,
-    "utf8"
-  );
-}
 
 function discoveredProvider(provider: ProviderId, build: DriverSupportedBuild): ProviderDiscovery {
   const models = provider === "agy" ? parseAgyModelCatalog(BUILT_IN_AGY_MODEL_CATALOG) : [];
@@ -238,6 +218,73 @@ describe("built-in execution driver assembly", () => {
       "agy.headless"
     ]);
     expect(drivers.every(driver => driver.descriptor.supportedBuilds.length === 1)).toBe(true);
+  });
+
+  it("binds v2 output.maxBytes to the built-in process cap and reports overflow", async () => {
+    const processExecutor = vi.fn(async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: "output that exceeded the fixture cap",
+      stderr: "",
+      timedOut: false,
+      cancelled: false,
+      outputOverflow: true,
+      terminationConfirmed: true
+    }));
+    const config = normalizeGatewayConfig({
+      version: 2,
+      executionMode: "compatibility",
+      output: { maxBytes: 17 }
+    });
+    const agy = createBuiltInExecutionDriversForTest({
+      config,
+      currentDiscovery: () => undefined
+    }, { processExecutor }).find(driver => driver.descriptor.provider === "agy")!;
+    const invocation = await agy.prepare(
+      boundOperation(agy, "agy.request", { prompt: "bounded output" }),
+      context("agy")
+    );
+
+    await expect(agy.execute(invocation, { emit() {} }, new AbortController().signal))
+      .rejects.toMatchObject({ code: "output_overflow" });
+    expect(processExecutor).toHaveBeenCalledWith(
+      expect.objectContaining({ maxOutputBytes: 17 }),
+      expect.any(AbortSignal),
+      undefined
+    );
+  });
+
+  it.each([
+    { provider: "codex" as const, operationId: "codex.generate_image", args: { prompt: "fixture image" } },
+    { provider: "grok" as const, operationId: "grok.generate_image", args: { prompt: "fixture image" } },
+    { provider: "grok" as const, operationId: "grok.edit_image", args: { prompt: "fixture edit", image: "/tmp/input.png" } },
+    { provider: "grok" as const, operationId: "grok.generate_video", args: { prompt: "fixture video", duration: 6 } }
+  ])("keeps frozen request limits in $operationId without pre-spawn drift", async testCase => {
+    const requestMs = 47_321;
+    const config = normalizeGatewayConfig({
+      version: 2,
+      executionMode: "compatibility",
+      timeouts: { requestMs },
+      output: { maxBytes: 12_345 }
+    });
+    const drivers = createBuiltInExecutionDriversForTest({
+      config,
+      currentDiscovery: () => undefined
+    }, { processExecutor: vi.fn() });
+    const driver = drivers.find(candidate => candidate.descriptor.provider === testCase.provider)!;
+    const invocation = await driver.prepare(
+      boundOperation(driver, testCase.operationId, testCase.args),
+      context(testCase.provider, false, testCase.provider === "grok"
+        ? { sideEffect: "external_write", sideEffectPolicy: "allow_external" }
+        : {})
+    );
+
+    // InvocationRuntime compares both fields before execute()/spawn. Exact
+    // equality here is therefore the causal no-drift proof for these paths.
+    expect(invocation.command).toMatchObject({
+      timeoutMs: requestMs,
+      maxOutputBytes: config.output.maxBytes
+    });
   });
 
   it("keeps the Antigravity release archive and extracted executable evidence distinct", () => {
@@ -433,6 +480,7 @@ describe("built-in execution driver assembly", () => {
     ]));
     expect(invocation.command.argv).toContain("--json-schema");
     expect(invocation.command.argv).toEqual(expect.arrayContaining(["--output-format", "json"]));
+    expect(invocation.command.argv).not.toContain("--model");
     expect(invocation.command.argv).not.toContain("--permission-mode");
     expect(invocation.command.argv).not.toContain("web_search");
     expect(processExecutor).not.toHaveBeenCalled();
@@ -528,7 +576,7 @@ describe("built-in execution driver assembly", () => {
         providers: {
           grok: {
             binaryIdentity: {
-              version: "grok 0.2.111 (future)",
+              version: "grok 0.2.118",
               sha256: "c".repeat(64)
             }
           }
@@ -548,7 +596,7 @@ describe("built-in execution driver assembly", () => {
     expect(processExecutor).not.toHaveBeenCalled();
   });
 
-  it("does not let an empty Grok result mask missing native trace evidence", async () => {
+  it("rejects an empty structured X result", async () => {
     const traceRoot = await mkdtemp(join(tmpdir(), "gateway-grok-assembly-trace-"));
     const processExecutor = vi.fn(async () => ({
       exitCode: 0,
@@ -572,7 +620,7 @@ describe("built-in execution driver assembly", () => {
           }
         }
       } as DiscoverySnapshot)
-    }, { processExecutor, grokXSearchTraceRoot: traceRoot });
+    }, { processExecutor });
     const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
     const invocation = await grok.prepare(
       boundOperation(
@@ -583,15 +631,6 @@ describe("built-in execution driver assembly", () => {
       ),
       context("grok")
     );
-    await writeGrokXSearchTrace(traceRoot, invocation, [{
-      type: "backend_tool_call",
-      kind: {
-        tool_type: "x_search",
-        name: "x_keyword_search",
-        input: JSON.stringify({ query: "from:xai Grok", limit: 5, mode: "Latest" })
-      }
-    }]);
-
     try {
       await expect(grok.execute(
         invocation,
@@ -614,15 +653,11 @@ describe("built-in execution driver assembly", () => {
     }
   });
 
-  it("does not let multiline business output mask a missing native X-search call", async () => {
+  it("accepts valid structured X output without a provider trace", async () => {
     const traceRoot = await mkdtemp(join(tmpdir(), "gateway-grok-assembly-trace-"));
     const processExecutor = vi.fn(async (command: { argv: string[]; cwd: string }) => {
       const sessionIndex = command.argv.indexOf("--session-id");
       const sessionId = command.argv[sessionIndex + 1];
-      await writeGrokXSearchTrace(traceRoot, { command }, [{
-        type: "assistant",
-        content: "structured output without a native call"
-      }]);
       return {
         exitCode: 0,
         signal: null,
@@ -650,13 +685,13 @@ describe("built-in execution driver assembly", () => {
         providers: {
           grok: {
             binaryIdentity: {
-              version: "grok 0.2.111 (future)",
+              version: "grok 0.2.118",
               sha256: "c".repeat(64)
             }
           }
         }
       } as DiscoverySnapshot)
-    }, { processExecutor, grokXSearchTraceRoot: traceRoot });
+    }, { processExecutor });
     const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
     const invocation = await grok.prepare(
       boundOperation(
@@ -667,34 +702,43 @@ describe("built-in execution driver assembly", () => {
       ),
       context("grok")
     );
+    expect(invocation.command.argv[invocation.command.argv.indexOf("-p") + 1])
+      .not.toContain("fan-out");
 
     try {
-      await expect(grok.execute(
+      const raw = await grok.execute(
         invocation,
         { emit() {} },
         new AbortController().signal
-      )).rejects.toMatchObject({
-        code: "capability_unavailable",
-        details: {
-          stage: "output_parse",
-          reason: "native_call_count_mismatch"
-        }
+      );
+      const normalized = await grok.normalize(raw, "grok.x_search");
+      const expectedSessionId = invocation.command.argv[
+        invocation.command.argv.indexOf("--session-id") + 1
+      ];
+
+      expect(normalized).toMatchObject({
+        structured: {
+          query: "from:xai Grok",
+          results: [{ text: "first line\nsecond line", url: "https://x.com/xai/status/123" }]
+        },
+        warnings: expect.arrayContaining([
+          expect.objectContaining({ code: "grok_x_search_runtime_identity_drift" }),
+          expect.objectContaining({ code: "grok_x_search_experimental" })
+        ])
       });
-      expect(processExecutor).toHaveBeenCalledTimes(2);
+      expect(raw.nativeSessionId).toBe(expectedSessionId);
+      expect(normalized.nativeSessionId).toBe(expectedSessionId);
+      expect(processExecutor).toHaveBeenCalledTimes(1);
     } finally {
       await rm(traceRoot, { recursive: true, force: true });
     }
   });
 
-  it("does not parse malformed business JSON before proving the native X-search call", async () => {
+  it("rejects malformed business JSON even without a provider trace", async () => {
     const traceRoot = await mkdtemp(join(tmpdir(), "gateway-grok-assembly-trace-"));
     const processExecutor = vi.fn(async (command: { argv: string[]; cwd: string }) => {
       const sessionIndex = command.argv.indexOf("--session-id");
       const sessionId = command.argv[sessionIndex + 1];
-      await writeGrokXSearchTrace(traceRoot, { command }, [{
-        type: "assistant",
-        content: "malformed business output without a native call"
-      }]);
       return {
         exitCode: 0,
         signal: null,
@@ -722,7 +766,7 @@ describe("built-in execution driver assembly", () => {
           }
         }
       } as DiscoverySnapshot)
-    }, { processExecutor, grokXSearchTraceRoot: traceRoot });
+    }, { processExecutor });
     const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
     const invocation = await grok.prepare(
       boundOperation(
@@ -740,47 +784,26 @@ describe("built-in execution driver assembly", () => {
         { emit() {} },
         new AbortController().signal
       )).rejects.toMatchObject({
-        code: "capability_unavailable",
+        code: "protocol_incompatible",
         details: {
           stage: "output_parse",
-          reason: "native_call_count_mismatch"
+          reason: "grok_contract_violation"
         }
       });
-      expect(processExecutor).toHaveBeenCalledTimes(2);
+      expect(processExecutor).toHaveBeenCalledTimes(1);
     } finally {
       await rm(traceRoot, { recursive: true, force: true });
     }
   });
 
-  it("does not retry native X-search fan-out above the allowed maximum", async () => {
+  it("does not treat provider-private fan-out as a compatibility success gate", async () => {
     const traceRoot = await mkdtemp(join(tmpdir(), "gateway-grok-assembly-trace-"));
-    let attempt = 0;
     const processExecutor = vi.fn(async (command: {
       argv: string[];
       cwd: string;
     }) => {
-      attempt += 1;
       const sessionIndex = command.argv.indexOf("--session-id");
       const sessionId = command.argv[sessionIndex + 1];
-      const nativeCall = {
-        type: "backend_tool_call",
-        kind: {
-          tool_type: "x_search",
-          name: "x_keyword_search",
-          input: JSON.stringify({
-            query: "from:xai Grok",
-            limit: 5,
-            mode: "Latest"
-          })
-        }
-      };
-      await writeGrokXSearchTrace(
-        traceRoot,
-        { command },
-        attempt === 1
-          ? [nativeCall, nativeCall, nativeCall, nativeCall]
-          : [nativeCall]
-      );
       return {
         exitCode: 0,
         signal: null,
@@ -814,7 +837,7 @@ describe("built-in execution driver assembly", () => {
           }
         }
       } as DiscoverySnapshot)
-    }, { processExecutor, grokXSearchTraceRoot: traceRoot });
+    }, { processExecutor });
     const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
     const invocation = await grok.prepare(
       boundOperation(
@@ -825,18 +848,19 @@ describe("built-in execution driver assembly", () => {
       ),
       context("grok")
     );
+    expect(invocation.command.argv[invocation.command.argv.indexOf("-p") + 1])
+      .not.toContain("fan-out");
 
     try {
-      await expect(grok.execute(
+      const raw = await grok.execute(
         invocation,
         { emit() {} },
         new AbortController().signal
-      )).rejects.toMatchObject({
-        code: "capability_unavailable",
-        details: {
-          stage: "output_parse",
-          reason: "native_call_count_exceeded"
-        }
+      );
+      const normalized = await grok.normalize(raw, "grok.x_search");
+
+      expect(normalized.structured).toMatchObject({
+        results: [{ url: "https://x.com/xai/status/123" }]
       });
       expect(processExecutor).toHaveBeenCalledTimes(1);
     } finally {
@@ -844,42 +868,14 @@ describe("built-in execution driver assembly", () => {
     }
   });
 
-  it.each([1, 999])(
-    "retries one missing native X-search call with %ims remaining in the original timeout",
-    async remainingMs => {
+  it("does not re-execute a successful X-search request without a provider trace", async () => {
       const traceRoot = await mkdtemp(join(tmpdir(), "gateway-grok-assembly-trace-"));
-      let attempt = 0;
-      let clockReads = 0;
-      const now = () => {
-        clockReads += 1;
-        return clockReads === 1 ? 10_000 : 11_000 - remainingMs;
-      };
       const processExecutor = vi.fn(async (command: {
         argv: string[];
         cwd: string;
-        timeoutMs: number;
       }) => {
-        attempt += 1;
         const sessionIndex = command.argv.indexOf("--session-id");
         const sessionId = command.argv[sessionIndex + 1];
-        await writeGrokXSearchTrace(
-          traceRoot,
-          { command },
-          attempt === 1
-            ? [{ type: "assistant", content: "first attempt omitted the native call" }]
-            : [{
-                type: "backend_tool_call",
-                kind: {
-                  tool_type: "x_search",
-                  name: "x_keyword_search",
-                  input: JSON.stringify({
-                    query: "from:xai Grok",
-                    limit: 5,
-                    mode: "Latest"
-                  })
-                }
-              }]
-        );
         return {
           exitCode: 0,
           signal: null,
@@ -917,7 +913,7 @@ describe("built-in execution driver assembly", () => {
             }
           }
         } as DiscoverySnapshot)
-      }, { processExecutor, grokXSearchTraceRoot: traceRoot, now });
+      }, { processExecutor });
       const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
       const invocation = await grok.prepare(
         boundOperation(
@@ -939,25 +935,22 @@ describe("built-in execution driver assembly", () => {
         );
         const normalized = await grok.normalize(raw, "grok.x_search");
 
-        expect(processExecutor).toHaveBeenCalledTimes(2);
-        expect(processExecutor.mock.calls[1]![0].timeoutMs)
-          .toBe(remainingMs);
-        expect(raw.nativeSessionId).not.toBe(firstSessionId);
+        expect(processExecutor).toHaveBeenCalledTimes(1);
+        expect(raw.nativeSessionId).toBe(firstSessionId);
         expect(normalized).toMatchObject({
           structured: {
             results: [{ text: "first line\nsecond line" }]
-          },
-          warnings: expect.arrayContaining([
-            expect.objectContaining({ code: "grok_x_search_native_retry" })
-          ])
+          }
         });
+        expect(normalized.warnings).not.toEqual(expect.arrayContaining([
+          expect.objectContaining({ code: "grok_x_search_native_retry" })
+        ]));
       } finally {
         await rm(traceRoot, { recursive: true, force: true });
       }
-    }
-  );
+  });
 
-  it("rejects X-search output above the verified native-call capacity", async () => {
+  it("accepts X-search output up to the requested result limit without trace-derived capacity", async () => {
     const traceRoot = await mkdtemp(join(tmpdir(), "gateway-grok-assembly-trace-"));
     const processExecutor = vi.fn(async () => ({
       exitCode: 0,
@@ -987,7 +980,7 @@ describe("built-in execution driver assembly", () => {
           }
         }
       } as DiscoverySnapshot)
-    }, { processExecutor, grokXSearchTraceRoot: traceRoot });
+    }, { processExecutor });
     const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
     const invocation = await grok.prepare(
       boundOperation(
@@ -998,26 +991,19 @@ describe("built-in execution driver assembly", () => {
       ),
       context("grok")
     );
-    await writeGrokXSearchTrace(traceRoot, invocation, [{
-      type: "backend_tool_call",
-      kind: {
-        tool_type: "x_search",
-        name: "x_keyword_search",
-        input: JSON.stringify({ query: "from:xai Grok", limit: 1, mode: "Latest" })
-      }
-    }]);
-
     try {
-      await expect(grok.execute(
+      const raw = await grok.execute(
         invocation,
         { emit() {} },
         new AbortController().signal
-      )).rejects.toMatchObject({
-        code: "protocol_incompatible",
-        details: {
-          stage: "output_parse",
-          reason: "result_count_exceeds_verified_native_capacity"
-        }
+      );
+      const normalized = await grok.normalize(raw, "grok.x_search");
+
+      expect(normalized.structured).toMatchObject({
+        results: [
+          { url: "https://x.com/xai/status/123" },
+          { url: "https://x.com/xai/status/124" }
+        ]
       });
       expect(processExecutor).toHaveBeenCalledTimes(1);
     } finally {
@@ -1529,8 +1515,7 @@ describe("built-in execution driver assembly", () => {
     const config = normalizeGatewayConfig({
       version: 1,
       executionMode: "strict",
-      stateBaseDir: join(temporary, "state"),
-      artifactBaseDir: join(temporary, "artifacts")
+      stateBaseDir: join(temporary, "state")
     });
     let snapshot: DiscoverySnapshot | undefined;
     const drivers = createBuiltInExecutionDrivers({ config, currentDiscovery: () => snapshot });
@@ -1578,39 +1563,62 @@ describe("built-in execution driver assembly", () => {
     "routes the complete Stable executable set through the product MCP facade and product-owned built-ins",
     async () => {
     const temporary = await mkdtemp(join(tmpdir(), "gateway-builtins-product-callthrough-"));
+    const fixtureRoot = await realpath(temporary);
+    const codexImagePath = join(fixtureRoot, "codex-generated.png");
+    const grokSourceImagePath = join(fixtureRoot, "grok-source.png");
+    const grokGeneratedImagePath = join(fixtureRoot, "grok-generated.png");
+    const grokEditedImagePath = join(fixtureRoot, "grok-edited.png");
+    const grokVideoPath = join(fixtureRoot, "grok-generated.mp4");
+    await Promise.all([
+      writeFile(codexImagePath, "fixture codex image"),
+      writeFile(grokSourceImagePath, "fixture grok source image"),
+      writeFile(grokGeneratedImagePath, "fixture grok image"),
+      writeFile(grokEditedImagePath, "fixture grok edited image"),
+      writeFile(grokVideoPath, "fixture grok video")
+    ]);
     const config = normalizeGatewayConfig({
       version: 1,
       executionMode: "strict",
       // Full surface so this callthrough fixture can exercise advanced facades.
       tools: { surface: "full" },
-      stateBaseDir: join(temporary, "state"),
-      artifactBaseDir: join(temporary, "artifacts")
+      stateBaseDir: join(temporary, "state")
     });
     let snapshot: DiscoverySnapshot | undefined;
+    let freshCodexThread = 0;
+    let freshGrokSession = 0;
     const processExecutor = vi.fn(async (command: { executable: string; argv: readonly string[] }) => {
       if (command.executable === "claude") {
         const structured = command.argv.includes("--json-schema");
+        const sessionFlag = command.argv.includes("--resume") ? "--resume" : "--session-id";
+        const sessionId = command.argv[command.argv.indexOf(sessionFlag) + 1] ?? "claude-session-1";
         return {
           exitCode: 0, signal: null, stderr: "", timedOut: false, cancelled: false,
           outputOverflow: false, terminationConfirmed: true,
           stdout: [
-            JSON.stringify({ type: "system", subtype: "init", model: "claude-fixture", session_id: "claude-session-1" }),
+            JSON.stringify({ type: "system", subtype: "init", model: "claude-fixture", session_id: sessionId }),
             JSON.stringify({
               type: "result", subtype: "success", is_error: false, result: "ok",
-              session_id: "claude-session-1",
+              session_id: sessionId,
               ...(structured ? { structured_output: { answer: "fixture" } } : {})
             })
           ].join("\n")
         };
       }
       if (command.executable === "codex") {
+        const resumeIndex = command.argv.indexOf("resume");
+        const threadId = resumeIndex === -1
+          ? `codex-fresh-thread-${++freshCodexThread}`
+          : command.argv[resumeIndex + 1]!;
+        const mediaPath = command.argv.some(argument => argument.includes("$imagegen"))
+          ? codexImagePath
+          : "ok";
         return {
           exitCode: 0, signal: null, stderr: "", timedOut: false, cancelled: false,
           outputOverflow: false, terminationConfirmed: true,
           stdout: [
-            JSON.stringify({ type: "thread.started", thread_id: "codex-thread-1" }),
+            JSON.stringify({ type: "thread.started", thread_id: threadId }),
             JSON.stringify({ type: "turn.started" }),
-            JSON.stringify({ type: "item.completed", item: { id: "item-1", type: "agent_message", text: "ok" } }),
+            JSON.stringify({ type: "item.completed", item: { id: "item-1", type: "agent_message", text: mediaPath } }),
             JSON.stringify({
               type: "turn.completed",
               usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 0 }
@@ -1619,12 +1627,30 @@ describe("built-in execution driver assembly", () => {
         };
       }
       if (command.executable === "grok") {
+        const resumeIndex = command.argv.indexOf("--resume");
+        const sessionId = resumeIndex === -1
+          ? `grok-fresh-session-${++freshGrokSession}`
+          : command.argv[resumeIndex + 1]!;
+        const mediaPrompt = command.argv.find(argument =>
+          argument.includes("image_gen tool") ||
+          argument.includes("image_edit tool") ||
+          argument.includes("image_to_video")
+        );
+        const mediaPath = mediaPrompt?.includes("image_edit tool")
+          ? grokEditedImagePath
+          : mediaPrompt?.includes("image_to_video")
+            ? grokVideoPath
+            : mediaPrompt?.includes("image_gen tool")
+              ? grokGeneratedImagePath
+              : undefined;
         return {
           exitCode: 0, signal: null, stderr: "", timedOut: false, cancelled: false,
           outputOverflow: false, terminationConfirmed: true,
-          stdout: JSON.stringify({
-            type: "result", text: "ok", sessionId: "grok-session-1", actualModel: "grok-fixture"
-          })
+          stdout: mediaPath
+            ? JSON.stringify({ type: "text", data: mediaPath })
+            : JSON.stringify({
+              type: "result", text: "ok", sessionId, actualModel: "grok-fixture"
+            })
         };
       }
       if (command.executable === "agy") {
@@ -1651,7 +1677,7 @@ describe("built-in execution driver assembly", () => {
       })
     };
     const codexAppServerTurnExecutor: CodexAppServerTurnExecutor = {
-      async execute(input) {
+      execute: vi.fn(async input => {
         const fork = input.session.action === "fork";
         const structured = fork
           ? { thread: { id: "codex-forked-thread-1" }, model: input.requestedModel ?? "gpt-5.4" }
@@ -1660,13 +1686,15 @@ describe("built-in execution driver assembly", () => {
           ...(fork ? {} : { text: structured === undefined ? "ok" : JSON.stringify(structured) }),
           ...(structured === undefined ? {} : { structured }),
           actualModel: input.requestedModel ?? "gpt-5.4",
-          nativeSessionId: input.session.action === "fresh"
-            ? "codex-thread-1"
-            : fork ? "codex-forked-thread-1" : input.session.verifiedNativeThreadId!,
+          ...(input.ephemeral ? {} : {
+            nativeSessionId: input.session.action === "fresh"
+              ? "codex-thread-1"
+              : fork ? "codex-forked-thread-1" : input.session.verifiedNativeThreadId!
+          }),
           events: [],
           warnings: []
         };
-      }
+      })
     };
     const fixtureDrivers = createBuiltInExecutionDriversForTest({
       config,
@@ -1692,48 +1720,58 @@ describe("built-in execution driver assembly", () => {
     );
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "built-in-product-callthrough", version: "1" });
+    let compatibilityRuntime: typeof runtime | undefined;
+    let compatibilityClient: Client | undefined;
     try {
       await runtime.startup();
       await Promise.all([runtime.server.connect(serverTransport), client.connect(clientTransport)]);
 
       const registry = CapabilityRegistry.catalog(snapshot, config);
       const registered = new Set(registry.registeredOperations());
-      const stableExecutable = registry.list()
-        .filter(descriptor => descriptor.maturity === "stable" && descriptor.disposition === "exposed")
-        .filter(descriptor => isExecutableOperation(descriptor.operationId))
-        .map(descriptor => descriptor.operationId);
-      // Includes resume/media ops promoted onto the durable executable set.
-      expect(stableExecutable.length).toBeGreaterThanOrEqual(8);
-      expect(registry.get("grok.request")).toMatchObject({ sideEffect: "external_write" });
-      // Core request ops must be product-callthrough on assembled drivers.
-      for (const operationId of [
-        "claude.request", "codex.request", "grok.request", "agy.request"
-      ]) {
-        const descriptor = registry.get(operationId)!;
-        expect(descriptor).toBeDefined();
-        expect(fixtureDrivers.some(driver =>
-          driver.descriptor.provider === descriptor.provider &&
-          driver.descriptor.operations.some(operation =>
-            operation.operationId === operationId &&
-            operation.maturity === descriptor.maturity &&
-            operation.disposition === descriptor.disposition
-          )
-        )).toBe(true);
-      }
-
       const listed = await client.listTools();
       const listedNames = new Set(listed.tools.map(tool => tool.name));
-      const activeManifest = buildActiveProviderToolManifest(
-        registry,
-        config,
-        operationId => stableExecutable.includes(operationId) &&
-          // Only ops that the fixture drivers actually expose for this callthrough.
-          fixtureDrivers.some(driver =>
-            driver.descriptor.operations.some(op => op.operationId === operationId)
-          )
+
+      // Strict owns structured/review/native-fork; the product-default
+      // compatibility driver owns the public media path. Keep both real
+      // product assemblies so every stable executable operation is exercised.
+      const compatibilityConfig = normalizeGatewayConfig({
+        version: 1,
+        executionMode: "compatibility",
+        tools: { surface: "full" },
+        stateBaseDir: join(temporary, "compatibility-state")
+      });
+      let compatibilitySnapshot: DiscoverySnapshot | undefined;
+      const compatibilityFixtureDrivers = createBuiltInExecutionDriversForTest({
+        config: compatibilityConfig,
+        currentDiscovery: () => compatibilitySnapshot
+      }, { processExecutor, codexControlExecutor, codexAppServerTurnExecutor });
+      compatibilitySnapshot = {
+        revision: "built-in-product-callthrough-compatibility-snapshot",
+        observedAt: "2026-07-14T00:00:00.000Z",
+        providers: Object.fromEntries(compatibilityFixtureDrivers.map(driver => [
+          driver.descriptor.provider,
+          discoveredProvider(driver.descriptor.provider, driver.descriptor.supportedBuilds[0]!)
+        ])) as DiscoverySnapshot["providers"]
+      };
+      const compatibilityDiscovery = {
+        startup: async () => compatibilitySnapshot!,
+        refresh: async () => compatibilitySnapshot!,
+        current: () => compatibilitySnapshot,
+        invalidate: () => undefined
+      } as unknown as DiscoveryManager;
+      compatibilityRuntime = createGatewayServerForTest(
+        { config: compatibilityConfig, discovery: compatibilityDiscovery },
+        { processExecutor, codexControlExecutor, codexAppServerTurnExecutor }
       );
-      expect(listed.tools.map(tool => tool.name).sort())
-        .toEqual(activeManifest.listedTools.map(tool => tool.name));
+      const [compatibilityClientTransport, compatibilityServerTransport] = InMemoryTransport.createLinkedPair();
+      compatibilityClient = new Client({ name: "built-in-product-callthrough-compatibility", version: "1" });
+      await compatibilityRuntime.startup();
+      await Promise.all([
+        compatibilityRuntime.server.connect(compatibilityServerTransport),
+        compatibilityClient.connect(compatibilityClientTransport)
+      ]);
+      const compatibilityRegistry = CapabilityRegistry.catalog(compatibilitySnapshot, compatibilityConfig);
+      const compatibilityListed = await compatibilityClient.listTools();
 
       const codexTool = listed.tools.find(tool => tool.name === "codex_exec")!;
       expect(codexTool.inputSchema.properties).toHaveProperty("workingDir");
@@ -1793,32 +1831,108 @@ describe("built-in execution driver assembly", () => {
       expect(listedNames.has("grok_x_search")).toBe(false);
       expect(runtime.jobRepository?.list()).toEqual([]);
 
-      const byProvider = Object.fromEntries(fixtureDrivers.map(driver => [
+      const strictByProvider = Object.fromEntries(fixtureDrivers.map(driver => [
         driver.descriptor.provider, driver
       ])) as Record<ProviderId, ProviderDriver>;
-      runtime.sessionService!.create({
-        gatewaySessionId: "gateway-agy-product-session",
-        provider: "agy",
-        nativeConversationId: "native-agy-product-conversation",
+      const compatibilityByProvider = Object.fromEntries(compatibilityFixtureDrivers.map(driver => [
+        driver.descriptor.provider, driver
+      ])) as Record<ProviderId, ProviderDriver>;
+      const compatRuntime = compatibilityRuntime;
+      const compatClient = compatibilityClient;
+      if (!compatRuntime || !compatClient) throw new Error("Compatibility callthrough fixture did not start");
+
+      type FixtureSessionAccess = {
+        workspaceScope: "workspace";
+        memory: "native" | "session_only";
+        sandboxStrength: "none" | "provider_policy";
+        sideEffect: "workspace_write" | "external_write";
+      };
+      const seedContinuableSession = (
+        targetRuntime: typeof runtime,
+        drivers: Record<ProviderId, ProviderDriver>,
+        provider: ProviderId,
+        gatewaySessionId: string,
+        nativeIdentity: string,
+        executionAccessProfile: FixtureSessionAccess
+      ) => targetRuntime.sessionService!.create({
+        gatewaySessionId,
+        provider,
+        ...(provider === "codex" || provider === "agy"
+          ? { nativeConversationId: nativeIdentity }
+          : { nativeSessionId: nativeIdentity }),
         nativeIdentityVerified: true,
-        driverId: byProvider.agy.descriptor.driverId,
-        workspaceIdentity: "workspace-agy-product",
+        driverId: drivers[provider].descriptor.driverId,
+        workspaceIdentity: `workspace-${provider}-product`,
         modelPolicy: "provider_default",
         requestedModel: null,
         actualModel: null,
         effort: null,
-        executionAccessProfile: {
-          workspaceScope: "workspace",
-          memory: "native",
-          sandboxStrength: "none",
-          sideEffect: "external_write"
-        },
+        executionAccessProfile,
         policyRevision: "fixture-policy",
-        providerFingerprint: byProvider.agy.descriptor.evidence.descriptorHash,
+        providerFingerprint: drivers[provider].descriptor.evidence.descriptorHash,
         contextManifestId: "fixture-context",
         sensitivity: "internal",
         origin: "known_native"
       });
+      const workspaceSessionAccess = {
+        workspaceScope: "workspace",
+        memory: "session_only",
+        sandboxStrength: "provider_policy",
+        sideEffect: "workspace_write"
+      } as const;
+      const grokSessionAccess = {
+        workspaceScope: "workspace",
+        memory: "session_only",
+        sandboxStrength: "provider_policy",
+        sideEffect: "external_write"
+      } as const;
+      const agySessionAccess = {
+        workspaceScope: "workspace",
+        memory: "native",
+        sandboxStrength: "none",
+        sideEffect: "external_write"
+      } as const;
+      seedContinuableSession(
+        runtime,
+        strictByProvider,
+        "codex",
+        "gateway-codex-product-session",
+        "codex-thread-1",
+        workspaceSessionAccess
+      );
+      seedContinuableSession(
+        compatRuntime,
+        compatibilityByProvider,
+        "claude",
+        "gateway-claude-product-session",
+        "claude-session-1",
+        workspaceSessionAccess
+      );
+      seedContinuableSession(
+        compatRuntime,
+        compatibilityByProvider,
+        "codex",
+        "gateway-codex-product-session",
+        "codex-thread-1",
+        workspaceSessionAccess
+      );
+      seedContinuableSession(
+        compatRuntime,
+        compatibilityByProvider,
+        "grok",
+        "gateway-grok-product-session",
+        "grok-session-1",
+        grokSessionAccess
+      );
+      seedContinuableSession(
+        compatRuntime,
+        compatibilityByProvider,
+        "agy",
+        "gateway-agy-product-session",
+        "native-agy-product-conversation",
+        agySessionAccess
+      );
+      expect(compatRuntime.jobRepository?.list()).toEqual([]);
 
       const structuredSchema = JSON.stringify({
         type: "object",
@@ -1826,121 +1940,410 @@ describe("built-in execution driver assembly", () => {
         required: ["answer"],
         additionalProperties: false
       });
-      let codexGatewaySessionId: string | undefined;
-      const executed: string[] = [];
-      const ajv = new Ajv({ strict: false, allErrors: true });
-      // Product-callthrough smoke: core request + resume facades (not every advanced op).
-      const callthroughFacades = activeManifest.stableProviderFacades.filter(facade =>
-        facade.operationId.endsWith(".request") || facade.operationId.endsWith(".resume_session")
-      );
-      for (const facade of callthroughFacades) {
-        const operationId = facade.operationId;
-        const descriptor = registry.get(operationId)!;
-        expect(descriptor).toMatchObject({
-          provider: facade.provider,
-          driverIds: facade.driverIds,
-          maturity: facade.maturity,
-          disposition: facade.disposition,
-          sideEffect: facade.sideEffect
-        });
-        let input: Record<string, unknown>;
-        if (operationId === "claude.structured_request") {
-          input = { prompt: "fixture structured request", jsonSchema: structuredSchema };
-        } else if (operationId === "codex.review") {
-          input = { uncommitted: true };
-        } else if (operationId === "codex.fork_session") {
-          if (!codexGatewaySessionId) throw new Error("Codex request did not create a Gateway session");
-          input = { prompt: "fixture fork", sessionId: codexGatewaySessionId };
-        } else if (operationId === "agy.resume_session") {
-          input = { prompt: "fixture resume", conversation: "gateway-agy-product-session" };
-        } else {
-          input = { prompt: `fixture ${operationId}` };
-        }
-        const continuation = operationId === "codex.fork_session" || operationId === "agy.resume_session";
-        const policy: Record<string, unknown> = {
-          ...(descriptor.provider === "claude" || descriptor.provider === "codex"
-            ? { writableRoots: [process.cwd()] }
-            : {}),
-          ...(continuation ? { continuationIntent: true } : {}),
-          ...(descriptor.provider === "agy"
-            ? { riskAcknowledgement: "host_privileged_native_memory" }
-            : {})
-        };
-        const listedFacade = listed.tools.find(tool => tool.name === facade.name)!;
-        const supportsSemanticPolicy = Object.hasOwn(
-          listedFacade.inputSchema.properties ?? {},
-          "responseMode"
-        );
-        const facadeInput = {
-          ...input,
-          idempotencyKey: `product-callthrough-${operationId}`,
-          ...(supportsSemanticPolicy ? { responseMode: "async" as const, policy } : {})
-        };
-        expect(ajv.compile(listedFacade.inputSchema)(facadeInput)).toBe(true);
-        const queued = await client.callTool({
-          name: facade.name,
-          arguments: {
-            ...facadeInput
+      // This matrix is intentionally test-owned. Do not derive its expected
+      // coverage from tool definitions, registry entries, or fixture drivers.
+      const stableOperationMatrix = [
+        {
+          operationId: "claude.request", provider: "claude", lane: "compatibility",
+          facade: "claude_request", definition: "request",
+          input: { prompt: "fixture Claude request" },
+          catalogSideEffect: "workspace_write", routeSideEffect: "read_only",
+          schemaRequired: ["prompt"], schemaProperties: ["prompt", "responseMode", "idempotencyKey", "policy"],
+          execution: { kind: "process", executable: "claude", argvContains: ["-p", "--output-format"] }
+        },
+        {
+          operationId: "claude.structured_request", provider: "claude", lane: "strict",
+          facade: "claude_structured_request", definition: "request",
+          input: {
+            prompt: "fixture Claude structured request", jsonSchema: structuredSchema,
+            policy: { writableRoots: [process.cwd()] }
+          },
+          catalogSideEffect: "workspace_write", routeSideEffect: "workspace_write",
+          schemaRequired: ["prompt", "jsonSchema"],
+          schemaProperties: ["prompt", "jsonSchema", "responseMode", "idempotencyKey", "policy"],
+          execution: { kind: "process", executable: "claude", argvContains: ["--json-schema"] },
+          expectedStructured: { answer: "fixture" }
+        },
+        {
+          operationId: "claude.resume_session", provider: "claude", lane: "compatibility",
+          facade: "agent_continue", definition: "agent",
+          input: {
+            prompt: "fixture Claude continuation", sessionId: "gateway-claude-product-session",
+            provider: "claude", routingMode: "manual"
+          },
+          catalogSideEffect: "read_only", routeSideEffect: "read_only",
+          schemaRequired: ["prompt", "sessionId"],
+          schemaProperties: ["prompt", "sessionId", "provider", "routingMode", "responseMode", "idempotencyKey", "policy"],
+          execution: { kind: "process", executable: "claude", argvContains: ["--resume", "claude-session-1"] }
+        },
+        {
+          operationId: "codex.request", provider: "codex", lane: "compatibility",
+          facade: "codex_exec", definition: "request",
+          input: { prompt: "fixture Codex request" },
+          catalogSideEffect: "workspace_write", routeSideEffect: "read_only",
+          schemaRequired: ["prompt"], schemaProperties: ["prompt", "responseMode", "idempotencyKey", "policy"],
+          execution: { kind: "app_server", sessionAction: "fresh" }
+        },
+        {
+          operationId: "codex.resume_session", provider: "codex", lane: "compatibility",
+          facade: "agent_continue", definition: "agent",
+          input: {
+            prompt: "fixture Codex continuation", sessionId: "gateway-codex-product-session",
+            provider: "codex", routingMode: "manual"
+          },
+          catalogSideEffect: "read_only", routeSideEffect: "read_only",
+          schemaRequired: ["prompt", "sessionId"],
+          schemaProperties: ["prompt", "sessionId", "provider", "routingMode", "responseMode", "idempotencyKey", "policy"],
+          execution: { kind: "app_server", sessionAction: "resume" }
+        },
+        {
+          operationId: "codex.fork_session", provider: "codex", lane: "strict",
+          facade: "codex_fork_session", definition: "request",
+          input: {
+            prompt: "fixture Codex fork", sessionId: "gateway-codex-product-session",
+            policy: { writableRoots: [process.cwd()], continuationIntent: true }
+          },
+          catalogSideEffect: "workspace_write", routeSideEffect: "workspace_write",
+          schemaRequired: ["prompt", "sessionId"],
+          schemaProperties: ["prompt", "sessionId", "responseMode", "idempotencyKey", "policy"],
+          execution: { kind: "app_server", sessionAction: "fork" }
+        },
+        {
+          operationId: "codex.review", provider: "codex", lane: "strict",
+          facade: "codex_review", definition: "request",
+          input: { uncommitted: true, policy: { writableRoots: [process.cwd()] } },
+          catalogSideEffect: "workspace_write", routeSideEffect: "workspace_write",
+          schemaRequired: [], schemaProperties: ["uncommitted", "responseMode", "idempotencyKey", "policy"],
+          execution: { kind: "process", executable: "codex", argvContains: ["review", "--uncommitted"] }
+        },
+        {
+          operationId: "codex.generate_image", provider: "codex", lane: "compatibility",
+          facade: "codex_generate_image", definition: "request",
+          input: {
+            prompt: "fixture Codex image", aspectRatio: "1:1", workingDir: temporary
+          },
+          catalogSideEffect: "external_write", routeSideEffect: "external_write",
+          schemaRequired: ["prompt", "idempotencyKey"],
+          schemaProperties: ["prompt", "aspectRatio", "workingDir", "responseMode", "idempotencyKey", "policy"],
+          execution: { kind: "process", executable: "codex", argvContains: ["$imagegen"] },
+          expectedMedia: { path: codexImagePath, kind: "image" }
+        },
+        {
+          operationId: "grok.request", provider: "grok", lane: "compatibility",
+          facade: "grok_request", definition: "request",
+          input: { prompt: "fixture Grok request" },
+          catalogSideEffect: "external_write", routeSideEffect: "read_only",
+          schemaRequired: ["prompt"], schemaProperties: ["prompt", "responseMode", "idempotencyKey", "policy"],
+          execution: { kind: "process", executable: "grok", argvContains: ["-p", "--output-format"] }
+        },
+        {
+          operationId: "grok.resume_session", provider: "grok", lane: "compatibility",
+          facade: "agent_continue", definition: "agent",
+          input: {
+            prompt: "fixture Grok continuation", sessionId: "gateway-grok-product-session",
+            provider: "grok", routingMode: "manual"
+          },
+          catalogSideEffect: "read_only", routeSideEffect: "read_only",
+          schemaRequired: ["prompt", "sessionId"],
+          schemaProperties: ["prompt", "sessionId", "provider", "routingMode", "responseMode", "idempotencyKey", "policy"],
+          execution: { kind: "process", executable: "grok", argvContains: ["--resume", "grok-session-1"] }
+        },
+        {
+          operationId: "grok.generate_image", provider: "grok", lane: "compatibility",
+          facade: "grok_generate_image", definition: "request",
+          input: { prompt: "fixture Grok image", aspectRatio: "1:1" },
+          catalogSideEffect: "external_write", routeSideEffect: "external_write",
+          schemaRequired: ["prompt", "idempotencyKey"],
+          schemaProperties: ["prompt", "aspectRatio", "responseMode", "idempotencyKey", "policy"],
+          execution: { kind: "process", executable: "grok", argvContains: ["image_gen tool", "--always-approve"] },
+          expectedMedia: { path: grokGeneratedImagePath, kind: "image" }
+        },
+        {
+          operationId: "grok.edit_image", provider: "grok", lane: "compatibility",
+          facade: "grok_edit_image", definition: "request",
+          input: { prompt: "fixture Grok edit", image: grokSourceImagePath },
+          catalogSideEffect: "external_write", routeSideEffect: "external_write",
+          schemaRequired: ["prompt", "image", "idempotencyKey"],
+          schemaProperties: ["prompt", "image", "responseMode", "idempotencyKey", "policy"],
+          execution: { kind: "process", executable: "grok", argvContains: ["image_edit tool"] },
+          expectedMedia: { path: grokEditedImagePath, kind: "image" }
+        },
+        {
+          operationId: "grok.generate_video", provider: "grok", lane: "compatibility",
+          facade: "grok_generate_video", definition: "request",
+          input: { prompt: "fixture Grok video", image: grokSourceImagePath, duration: 6 },
+          catalogSideEffect: "external_write", routeSideEffect: "external_write",
+          schemaRequired: ["prompt", "idempotencyKey"],
+          schemaProperties: ["prompt", "image", "duration", "responseMode", "idempotencyKey", "policy"],
+          execution: { kind: "process", executable: "grok", argvContains: ["image_to_video"] },
+          expectedMedia: { path: grokVideoPath, kind: "video" }
+        },
+        {
+          operationId: "agy.request", provider: "agy", lane: "compatibility",
+          facade: "agy_request", definition: "request",
+          input: {
+            prompt: "fixture Antigravity request",
+            policy: { riskAcknowledgement: "host_privileged_native_memory" }
+          },
+          catalogSideEffect: "external_write", routeSideEffect: "external_write",
+          schemaRequired: ["prompt"], schemaProperties: ["prompt", "responseMode", "idempotencyKey", "policy"],
+          execution: { kind: "process", executable: "agy", argvContains: ["--print"] }
+        },
+        {
+          operationId: "agy.resume_session", provider: "agy", lane: "compatibility",
+          facade: "agy_resume_conversation", definition: "request",
+          input: {
+            prompt: "fixture Antigravity continuation", conversation: "gateway-agy-product-session",
+            policy: {
+              continuationIntent: true,
+              riskAcknowledgement: "host_privileged_native_memory"
+            }
+          },
+          catalogSideEffect: "external_write", routeSideEffect: "external_write",
+          schemaRequired: ["prompt", "conversation"],
+          schemaProperties: ["prompt", "conversation", "responseMode", "idempotencyKey", "policy"],
+          execution: {
+            kind: "process", executable: "agy",
+            argvContains: ["--conversation", "native-agy-product-conversation"]
           }
+        }
+      ] as const;
+      const expectedStableOperationIds = [
+        "claude.request",
+        "claude.structured_request",
+        "claude.resume_session",
+        "codex.request",
+        "codex.resume_session",
+        "codex.fork_session",
+        "codex.review",
+        "codex.generate_image",
+        "grok.request",
+        "grok.resume_session",
+        "grok.generate_image",
+        "grok.edit_image",
+        "grok.generate_video",
+        "agy.request",
+        "agy.resume_session"
+      ] as const;
+      const sortedExpectedStableOperationIds = [...expectedStableOperationIds].sort();
+      const stableExecutableIds = (source: CapabilityRegistry) => source.list()
+        .filter(descriptor => descriptor.maturity === "stable" && descriptor.disposition === "exposed")
+        .filter(descriptor => isExecutableOperation(descriptor.operationId))
+        .map(descriptor => descriptor.operationId)
+        .sort();
+      expect([...new Set(stableOperationMatrix.map(testCase => testCase.operationId))]).toHaveLength(
+        stableOperationMatrix.length
+      );
+      expect(stableOperationMatrix.map(testCase => testCase.operationId).sort())
+        .toEqual(sortedExpectedStableOperationIds);
+      expect(stableExecutableIds(registry)).toEqual(sortedExpectedStableOperationIds);
+      expect(stableExecutableIds(compatibilityRegistry)).toEqual(sortedExpectedStableOperationIds);
+
+      const lanes = {
+        strict: { registry, fixtureDrivers, runtime, client, listed },
+        compatibility: {
+          registry: compatibilityRegistry,
+          fixtureDrivers: compatibilityFixtureDrivers,
+          runtime: compatRuntime,
+          client: compatClient,
+          listed: compatibilityListed
+        }
+      };
+      const executed: string[] = [];
+      const processExecuted: string[] = [];
+      const controlExecuted: string[] = [];
+      const appServerExecuted: string[] = [];
+      const ajv = new Ajv({ strict: false, allErrors: true });
+      for (const testCase of stableOperationMatrix) {
+        const lane = lanes[testCase.lane];
+        const descriptor = lane.registry.get(testCase.operationId);
+        expect(descriptor).toMatchObject({
+          provider: testCase.provider,
+          maturity: "stable",
+          disposition: "exposed",
+          sideEffect: testCase.catalogSideEffect
+        });
+        const fixtureDriver = lane.fixtureDrivers.find(driver =>
+          driver.descriptor.provider === testCase.provider &&
+          driver.descriptor.operations.some(operation =>
+            operation.operationId === testCase.operationId &&
+            operation.maturity === "stable" &&
+            operation.disposition === "exposed"
+          )
+        );
+        expect(fixtureDriver).toBeDefined();
+
+        const facadeInput: Record<string, unknown> = {
+          ...testCase.input,
+          idempotencyKey: `product-callthrough-${testCase.operationId}`,
+          responseMode: "async"
+        };
+        if (testCase.definition === "request") {
+          const definition = requestToolDefinitionForOperation(testCase.operationId);
+          expect(definition).toMatchObject({
+            name: testCase.facade,
+            operationId: testCase.operationId,
+            provider: testCase.provider
+          });
+          const definitionInput = { ...testCase.input } as Record<string, unknown>;
+          delete definitionInput.policy;
+          expect(ajv.compile(definition!.inputSchema)(definitionInput)).toBe(true);
+        } else {
+          const definition = agentTools.find(tool => tool.name === testCase.facade);
+          expect(definition).toBeDefined();
+          expect(ajv.compile(definition!.inputSchema)(facadeInput)).toBe(true);
+        }
+
+        const listedFacade = lane.listed.tools.find(tool => tool.name === testCase.facade);
+        expect(listedFacade).toBeDefined();
+        const listedProperties = listedFacade!.inputSchema.properties ?? {};
+        for (const property of testCase.schemaProperties) {
+          expect(listedProperties).toHaveProperty(property);
+        }
+        expect(listedFacade!.inputSchema.required ?? []).toEqual(
+          expect.arrayContaining(testCase.schemaRequired)
+        );
+        expect(ajv.compile(listedFacade!.inputSchema)(facadeInput)).toBe(true);
+
+        const processCallsBefore = processExecutor.mock.calls.length;
+        const controlCallsBefore = codexControlExecutor.call.mock.calls.length;
+        const appServerCallsBefore = vi.mocked(codexAppServerTurnExecutor.execute).mock.calls.length;
+        const queued = await lane.client.callTool({
+          name: testCase.facade,
+          arguments: facadeInput
         });
         if (queued.structuredContent?.ok !== true) {
-          throw new Error(`product callthrough enqueue failed for ${operationId}: ${JSON.stringify(queued.structuredContent)}`);
+          throw new Error(
+            `product callthrough enqueue failed for ${testCase.operationId}: ${JSON.stringify(queued.structuredContent)}`
+          );
         }
         expect(queued.structuredContent).toMatchObject({
           ok: true,
-          operation: facade.name,
-          provider: descriptor.provider,
-          job: { jobId: expect.any(String), state: supportsSemanticPolicy ? "queued" : "succeeded" }
+          operation: testCase.facade,
+          provider: testCase.provider,
+          job: { jobId: expect.any(String), state: "queued" }
         });
         expect(queued.content).toEqual([{
           type: "text",
           text: JSON.stringify(queued.structuredContent)
         }]);
-        expect(listedFacade.outputSchema).toBeDefined();
-        expect(ajv.compile(listedFacade.outputSchema!)(queued.structuredContent)).toBe(true);
+        expect(listedFacade!.outputSchema).toBeDefined();
+        expect(ajv.compile(listedFacade!.outputSchema!)(queued.structuredContent)).toBe(true);
+
         const jobId = (queued.structuredContent?.job as { jobId: string }).jobId;
-        const queuedJob = runtime.jobRepository!.get(jobId)!;
-        expect(queuedJob.state).toBe(supportsSemanticPolicy ? "queued" : "succeeded");
+        const queuedJob = lane.runtime.jobRepository!.get(jobId)!;
+        expect(queuedJob.state).toBe("queued");
         expect(queuedJob.operationSpec).toMatchObject({
-          operationId,
-          provider: descriptor.provider,
-          driverId: expect.any(String)
+          operationId: testCase.operationId,
+          provider: testCase.provider,
+          driverId: fixtureDriver!.descriptor.driverId
         });
-        expect(facade.driverIds).toContain(
-          (queuedJob.operationSpec as { driverId: string }).driverId
-        );
-        const routeDecision = runtime.jobRepository!.executionEnvelope(jobId).routeDecision as {
+        expect(descriptor!.driverIds).toContain(fixtureDriver!.descriptor.driverId);
+        const routeDecision = lane.runtime.jobRepository!.executionEnvelope(jobId).routeDecision as {
           executionAccessProfile: { sideEffect: string; gatewayPersistenceMode: string };
         };
         expect(routeDecision.executionAccessProfile).toMatchObject({
-          sideEffect: facade.sideEffect,
+          sideEffect: testCase.routeSideEffect,
           gatewayPersistenceMode: "durable"
         });
-        if (supportsSemanticPolicy) {
-          try {
-            await runtime.jobDispatcher!.scanOnce();
-          } catch (error) {
-            throw new Error(`product callthrough failed for ${operationId}`, { cause: error });
-          }
+
+        try {
+          await lane.runtime.jobDispatcher!.scanOnce();
+        } catch (error) {
+          throw new Error(`product callthrough failed for ${testCase.operationId}`, { cause: error });
         }
-        const storedJob = runtime.jobRepository!.get(jobId);
+        const storedJob = lane.runtime.jobRepository!.get(jobId)!;
         if (storedJob.state !== "succeeded") {
-          throw new Error(`product callthrough job failed for ${operationId}: ${JSON.stringify(storedJob.result)}`);
+          throw new Error(
+            `product callthrough job failed for ${testCase.operationId}: ${JSON.stringify({
+              result: storedJob.result,
+              error: storedJob.error,
+              events: lane.runtime.eventRepository!.list({ jobId, limit: 100 }).events,
+              appServerCalls: vi.mocked(codexAppServerTurnExecutor.execute).mock.calls.slice(appServerCallsBefore)
+            })}`
+          );
         }
-        expect(runtime.eventRepository!.list({ jobId, limit: 100 }).events
+        expect(lane.runtime.eventRepository!.list({ jobId, limit: 100 }).events
           .filter(event => event.kind === "completed")).toHaveLength(1);
-        const result = await client.callTool({ name: "job_result", arguments: { jobId } });
+
+        if (testCase.execution.kind === "process") {
+          const calls = processExecutor.mock.calls.slice(processCallsBefore);
+          expect(calls).toHaveLength(1);
+          const command = calls[0]![0] as { executable: string; argv: readonly string[] };
+          expect(command.executable).toBe(testCase.execution.executable);
+          for (const fragment of testCase.execution.argvContains) {
+            expect(command.argv.some(argument => argument.includes(fragment))).toBe(true);
+          }
+          processExecuted.push(testCase.operationId);
+        } else if (testCase.execution.kind === "control") {
+          const calls = codexControlExecutor.call.mock.calls.slice(controlCallsBefore);
+          expect(calls).toHaveLength(1);
+          expect(calls[0]![0]).toBe(testCase.execution.method);
+          expect(calls[0]![1]).toEqual(testCase.execution.params);
+          controlExecuted.push(testCase.operationId);
+        } else {
+          const calls = vi.mocked(codexAppServerTurnExecutor.execute).mock.calls.slice(appServerCallsBefore);
+          expect(calls).toHaveLength(1);
+          expect(calls[0]![0]).toMatchObject({
+            operationId: testCase.operationId,
+            session: { action: testCase.execution.sessionAction }
+          });
+          appServerExecuted.push(testCase.operationId);
+        }
+
+        const result = await lane.client.callTool({ name: "job_result", arguments: { jobId } });
         expect(result.structuredContent).toMatchObject({
           ok: true,
-          value: { result: { ok: true } }
+          value: {
+            job: { jobId, state: "succeeded", operationId: testCase.operationId },
+            result: { ok: true }
+          }
         });
-        if (operationId === "codex.request") codexGatewaySessionId = jobId;
-        executed.push(operationId);
+        if ("expectedStructured" in testCase) {
+          expect(result.structuredContent).toMatchObject({
+            value: { result: { structured: testCase.expectedStructured } }
+          });
+        }
+        if ("expectedMedia" in testCase) {
+          expect(result.structuredContent).toMatchObject({
+            value: { result: { text: testCase.expectedMedia.path, structured: testCase.expectedMedia } }
+          });
+        }
+        if (testCase.operationId === "codex.fork_session") {
+          expect(result.structuredContent).toMatchObject({
+            value: { result: { session: { gatewaySessionId: jobId } } }
+          });
+          expect(runtime.sessionService!.get(jobId)).toMatchObject({
+            gatewaySessionId: jobId,
+            nativeConversationId: "codex-forked-thread-1"
+          });
+          expect(runtime.sessionService!.requireContinuable(jobId)).toMatchObject({
+            gatewaySessionId: jobId,
+            nativeConversationId: "codex-forked-thread-1",
+            state: "active"
+          });
+          expect(runtime.sessionService!.requireContinuable("gateway-codex-product-session")).toMatchObject({
+            gatewaySessionId: "gateway-codex-product-session",
+            nativeConversationId: "codex-thread-1",
+            state: "active"
+          });
+        }
+        executed.push(testCase.operationId);
       }
-      expect(executed.sort()).toEqual(callthroughFacades.map(facade => facade.operationId).sort());
-      expect(processExecutor).toHaveBeenCalled();
-      expect(executed.length).toBeGreaterThanOrEqual(4);
+      expect(executed.sort()).toEqual(sortedExpectedStableOperationIds);
+      expect(processExecuted.sort()).toEqual(stableOperationMatrix
+        .filter(testCase => testCase.execution.kind === "process")
+        .map(testCase => testCase.operationId)
+        .sort());
+      expect(controlExecuted).toEqual([]);
+      expect(appServerExecuted.sort()).toEqual([
+        "codex.fork_session",
+        "codex.request",
+        "codex.resume_session"
+      ]);
     } finally {
+      await compatibilityClient?.close().catch(() => undefined);
+      await compatibilityRuntime?.close();
       await client.close().catch(() => undefined);
       await runtime.close();
       await rm(temporary, { recursive: true, force: true });

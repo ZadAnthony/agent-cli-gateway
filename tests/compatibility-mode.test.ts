@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -37,7 +37,7 @@ import type {
   ProviderDriver,
   ProviderPublicResult
 } from "../src/providers/drivers/types.js";
-import { createGatewayServer } from "../src/server.js";
+import { createGatewayServer, createGatewayServerForTest } from "../src/server.js";
 
 function descriptor(overrides: Partial<DriverDescriptor> = {}): DriverDescriptor {
   return {
@@ -151,6 +151,22 @@ describe("compatibility matcher", () => {
       "binary_sha256_drift",
       "help_fingerprint_drift"
     ]));
+  });
+
+  it("allows a present compatibility executable whose SHA cannot be recorded", () => {
+    const result = matchCompatibilityBuild(build, {
+      ...exactEvidence,
+      binarySha256: undefined
+    });
+    expect(result).toMatchObject({
+      matched: true,
+      degraded: true,
+      warnings: expect.arrayContaining(["binary_identity_unavailable"])
+    });
+    expect(matchBuild("strict", build, {
+      ...exactEvidence,
+      binarySha256: undefined
+    }).matched).toBe(false);
   });
 
   it("fails compatibility build match on platform mismatch", () => {
@@ -480,8 +496,7 @@ describe.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
       const config = normalizeGatewayConfig({
         version: 1,
         executionMode: "compatibility",
-        stateBaseDir: join(temporary, "state"),
-        artifactBaseDir: join(temporary, "artifacts")
+        stateBaseDir: join(temporary, "state")
       });
       let revision = 0;
       let snapshot: DiscoverySnapshot | undefined;
@@ -587,14 +602,12 @@ describe.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
         const compatibilityConfig = normalizeGatewayConfig({
           version: 1,
           executionMode: "compatibility",
-          stateBaseDir: join(temporary, "state-compat"),
-          artifactBaseDir: join(temporary, "artifacts-compat")
+          stateBaseDir: join(temporary, "state-compat")
         });
         const strictConfig = normalizeGatewayConfig({
           version: 1,
           executionMode: "strict",
-          stateBaseDir: join(temporary, "state-strict"),
-          artifactBaseDir: join(temporary, "artifacts-strict")
+          stateBaseDir: join(temporary, "state-strict")
         });
 
         let snapshot: DiscoverySnapshot | undefined;
@@ -685,3 +698,128 @@ describe.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
     }, 60_000);
   }
 );
+
+describe("Gateway compatibility execution without a binary SHA", () => {
+  it("routes one bounded Grok X search and returns a generic identity warning", { timeout: 30_000 }, async () => {
+    const temporary = await mkdtemp(join(tmpdir(), "gateway-compat-no-sha-"));
+    await mkdir(join(temporary, "grok-context"));
+    const config = normalizeGatewayConfig({
+      version: 2,
+      executionMode: "compatibility",
+      stateBaseDir: join(temporary, "state"),
+      providers: {
+        claude: { enabled: false },
+        codex: { enabled: false },
+        grok: { enabled: true, binary: "grok" },
+        agy: { enabled: false }
+      },
+      tools: { experimental: ["grok.x_search"] }
+    });
+    const unavailable = (provider: "claude" | "codex" | "agy") => ({
+      provider,
+      binary: "missing" as const,
+      authentication: "missing" as const,
+      catalog: "unknown" as const,
+      requestedModel: "unknown" as const,
+      policy: "disabled" as const,
+      requestEligibility: "ineligible" as const,
+      fingerprints: {},
+      models: [],
+      evidence: [],
+      warnings: []
+    });
+    const snapshot: DiscoverySnapshot = {
+      revision: "compat-no-sha-revision",
+      observedAt: "2026-08-10T00:00:00.000Z",
+      providers: {
+        claude: unavailable("claude"),
+        codex: unavailable("codex"),
+        grok: {
+          provider: "grok",
+          binary: "present",
+          authentication: "ready",
+          catalog: "unavailable",
+          requestedModel: "unknown",
+          policy: "eligible",
+          requestEligibility: "eligible",
+          fingerprints: {},
+          models: [],
+          evidence: [],
+          warnings: []
+        },
+        agy: unavailable("agy")
+      }
+    };
+    let executions = 0;
+    const processExecutor = async (_command: { argv: string[] }) => {
+      executions += 1;
+      return {
+        exitCode: 0,
+        signal: null,
+        stderr: "",
+        stdout: JSON.stringify({
+          query: "from:OpenAI",
+          results: [{ text: "update", url: "https://x.com/OpenAI/status/123" }]
+        }),
+        timedOut: false,
+        cancelled: false,
+        outputOverflow: false,
+        terminationConfirmed: true
+      };
+    };
+    const discovery = {
+      startup: async () => snapshot,
+      refresh: async () => snapshot,
+      current: () => snapshot,
+      invalidate: () => undefined
+    } as unknown as DiscoveryManager;
+    const runtime = createGatewayServerForTest(
+      { config, discovery },
+      { processExecutor, grokXSearchExecutionCwd: join(temporary, "grok-context") }
+    );
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "compat-no-sha-client", version: "1" });
+    try {
+      await runtime.startup();
+      await Promise.all([runtime.server.connect(serverTransport), client.connect(clientTransport)]);
+      const request = client.callTool({
+        name: "grok_x_search",
+        arguments: { query: "from:OpenAI", limit: 1 }
+      });
+      for (let attempt = 0; attempt < 100 && runtime.jobRepository!.list().length === 0; attempt += 1) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      await runtime.jobDispatcher?.scanOnce();
+      const result = await request;
+
+      if (result.structuredContent?.ok !== true) {
+        const details = result.structuredContent?.details as { jobId?: string } | undefined;
+        throw new Error(JSON.stringify({
+          result: result.structuredContent,
+          job: details?.jobId ? runtime.jobRepository?.get(details.jobId) : undefined,
+          events: details?.jobId ? runtime.eventRepository?.list({ jobId: details.jobId }) : undefined
+        }));
+      }
+      expect(result.structuredContent).toMatchObject({
+        ok: true,
+        warnings: expect.arrayContaining([expect.objectContaining({
+          code: "grok_x_search_runtime_identity_unavailable",
+          message: expect.stringContaining("compatibility execution continued")
+        })]),
+        value: {
+          structured: {
+            query: "from:OpenAI",
+            results: [{ url: "https://x.com/OpenAI/status/123" }]
+          }
+        }
+      });
+      expect(executions).toBe(1);
+      const jobId = (result.structuredContent.job as { jobId: string }).jobId;
+      expect(runtime.sessionService?.get(jobId)).toBeUndefined();
+    } finally {
+      await client.close().catch(() => undefined);
+      await runtime.close().catch(() => undefined);
+      await rm(temporary, { recursive: true, force: true });
+    }
+  });
+});

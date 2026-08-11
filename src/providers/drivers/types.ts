@@ -5,6 +5,7 @@ import type { OperationSpec } from "../../jobs/types.js";
 import type { DriverPolicyDescriptor, NormalizedExecutionPolicy } from "../../policy/types.js";
 import type { NativeFallbackControl } from "../../routing/types.js";
 import type { PreparedCommand, ProviderWarning } from "../../types.js";
+import type { InvocationProcessHost } from "../../process/invocationProcessHost.js";
 
 export type DriverRuntimeErrorCode =
   | "capability_unavailable"
@@ -175,7 +176,17 @@ export interface ProviderDriver {
   readonly descriptor: DriverDescriptor;
   discover(context: DiscoveryContext): Promise<DriverDiscoveryEvidence>;
   prepare(spec: OperationSpec, context: DriverExecutionContext): Promise<PreparedInvocation>;
-  execute(invocation: PreparedInvocation, sink: DriverEventSink, signal: AbortSignal): Promise<DriverRawResult>;
+  /**
+   * Product execution receives the invocation-scoped owner for every provider
+   * process.  It is optional only for isolated driver tests that inject an
+   * in-memory executor and therefore never spawn a provider process.
+   */
+  execute(
+    invocation: PreparedInvocation,
+    sink: DriverEventSink,
+    signal: AbortSignal,
+    processHost?: InvocationProcessHost
+  ): Promise<DriverRawResult>;
   normalize(raw: DriverRawResult, operationId: string): Promise<ProviderPublicResult>;
 }
 
@@ -187,7 +198,8 @@ export interface DriverResolutionEvidence {
   operationId: string;
   platform: NodeJS.Platform;
   architecture: NodeJS.Architecture;
-  binarySha256: string;
+  /** Missing only for compatibility bindings whose executable is runnable but cannot be hashed. */
+  binarySha256?: string;
   adapterRevision: string;
   fingerprints: DiscoveryFingerprints;
   experimentalOperationOptIns: readonly string[];

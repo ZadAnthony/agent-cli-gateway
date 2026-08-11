@@ -1,6 +1,6 @@
 import type { OperationSpec } from "../../../jobs/types.js";
 import { JobError } from "../../../jobs/types.js";
-import { PROVIDER_ADAPTER_ID } from "../../../jobs/runtimeRevisions.js";
+import { GATEWAY_PACKAGE_VERSION, PROVIDER_ADAPTER_ID } from "../../../jobs/runtimeRevisions.js";
 import { evaluateDriverPolicy, isSensitiveExecutionGated, sensitiveExecutionGateReason } from "../../../policy/evaluate.js";
 import type { PreparedCommand, ProviderWarning } from "../../../types.js";
 import {
@@ -444,7 +444,7 @@ export async function inspectClaudeMcpTools(
     const initializeParams = {
       protocolVersion: CLAUDE_MCP_PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: "agent-cli-gateway", version: "1.0" }
+      clientInfo: { name: "agent-cli-gateway", version: GATEWAY_PACKAGE_VERSION }
     };
     exactRecord(initializeParams, CLAUDE_MCP_INITIALIZE_INPUT.topLevel, "Claude MCP initialize params");
     exactRecord(initializeParams.clientInfo, CLAUDE_MCP_INITIALIZE_INPUT.clientInfo, "Claude MCP client info");

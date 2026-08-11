@@ -115,9 +115,7 @@ export class OperationRegistry {
     } catch { return undefined; }
     let expectedRuntime;
     try { expectedRuntime = runtimeBindingForDriver(value.driverId, this.runtimeRevisions); } catch { return undefined; }
-    if (value.gatewayPackageVersion !== expectedRuntime.gatewayPackageVersion ||
-        value.workerPackageVersion !== expectedRuntime.workerPackageVersion ||
-        value.adapterId !== expectedRuntime.adapterId || value.adapterRevision !== expectedRuntime.adapterRevision ||
+    if (value.adapterId !== expectedRuntime.adapterId || value.adapterRevision !== expectedRuntime.adapterRevision ||
         value.driverRevision !== expectedRuntime.driverRevision ||
         value.executionConfigRevision !== this.executionConfigRevision) return undefined;
     if (envelope.jobRouteDecisionId !== value.routeDecisionId || route.routeDecisionId !== value.routeDecisionId ||

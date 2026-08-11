@@ -50,8 +50,7 @@ const DEFAULT_HIDDEN_SEMANTIC = new Set([
   "provider_native_invoke",
   "claude_structured_request",
   "codex_review",
-  "codex_fork_session",
-  "grok_x_search"
+  "codex_fork_session"
 ]);
 const DEFAULT_HIDDEN_LEGACY = new Set([
   "provider_health",
@@ -105,7 +104,11 @@ export function buildUnifiedToolDefinitions(
 ): Tool[] {
   const policy = createToolPolicy(config, new Set(registry.registeredOperations()));
   const compatibilityFacades = policy.filterTools(buildToolDefinitions(registry))
-    .filter(tool => !isProviderSemanticToolName(tool.name))
+    // Grok X has an explicit experimental registration contract: once opted
+    // in, expose its facade even before runtime availability is known. The
+    // semantic dispatcher still rejects execution until the unified verifier
+    // reports the operation callable.
+    .filter(tool => !isProviderSemanticToolName(tool.name) || tool.name === "grok_x_search")
     .map(unifiedCompatibilityFacade);
   const stableJobs = jobTools.filter(tool => stableJobToolNames.has(tool.name));
   const semantic = buildProviderSemanticTools(registry, options.operationAvailable);
@@ -120,7 +123,9 @@ export function buildUnifiedToolDefinitions(
     stableJobs,
     semantic
   );
-  return applyDefaultSurface([...control, ...executionTools], config.tools.surface);
+  // The v2 facade policy is a public MCP boundary, not merely a compatibility
+  // facade filter. Apply it after every public facade has been assembled.
+  return policy.filterTools(applyDefaultSurface([...control, ...executionTools], config.tools.surface));
 }
 
 export function registerTools(server: Server, options: ToolRegistrationOptions = {}): void {
@@ -134,19 +139,40 @@ export function registerTools(server: Server, options: ToolRegistrationOptions =
     return { registry, policy };
   }
 
+  function publicToolDefinitions(
+    registry: CapabilityRegistry,
+    policy: ReturnType<typeof createToolPolicy>
+  ): Tool[] {
+    if (!unifiedExecutionConfigured) return policy.filterTools(buildToolDefinitions(registry));
+    return buildUnifiedToolDefinitions(registry, config, {
+      includeControl: Boolean(options.controlServices),
+      operationAvailable: options.executionOperationAvailable
+    });
+  }
+
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     const { registry, policy } = registryAndPolicy();
-    const compatibilityTools = policy.filterTools(buildToolDefinitions(registry));
-    if (!unifiedExecutionConfigured) return { tools: compatibilityTools };
-    return {
-      tools: buildUnifiedToolDefinitions(registry, config, {
-        includeControl: Boolean(options.controlServices),
-        operationAvailable: options.executionOperationAvailable
-      })
-    };
+    return { tools: publicToolDefinitions(registry, policy) };
   });
 
   server.setRequestHandler(CallToolRequestSchema, async request => {
+    const { registry, policy } = registryAndPolicy();
+    if (unifiedExecutionConfigured &&
+        !publicToolDefinitions(registry, policy).some(tool => tool.name === request.params.name)) {
+      const provider = policy.providerForRequestTool(request.params.name);
+      if (provider && !policy.isProviderEnabled(provider)) {
+        return policy.disabledProviderResult(provider, request.params.name);
+      }
+      return policy.disabledResult(request.params.name);
+    }
+    if (!policy.isToolEnabled(request.params.name)) {
+      const provider = policy.providerForRequestTool(request.params.name);
+      if (provider && !policy.isProviderEnabled(provider)) {
+        return policy.disabledProviderResult(provider, request.params.name);
+      }
+      return policy.disabledResult(request.params.name);
+    }
+
     if (options.controlServices && isControlTool(request.params.name)) {
       return callControlTool(
         request.params.name,
@@ -155,7 +181,6 @@ export function registerTools(server: Server, options: ToolRegistrationOptions =
       );
     }
 
-    const { registry, policy } = registryAndPolicy();
     if (unifiedExecutionConfigured && stableAgentToolNames.has(request.params.name)) {
       return callAgentTool(request.params.name, request.params.arguments ?? {}, {
         ...options,
@@ -177,14 +202,6 @@ export function registerTools(server: Server, options: ToolRegistrationOptions =
         hostPrivilegedRouting: config.sideEffects.hostPrivilegedRouting
       });
     }
-    if (!policy.isToolEnabled(request.params.name)) {
-      const provider = policy.providerForRequestTool(request.params.name);
-      if (provider && !policy.isProviderEnabled(provider)) {
-        return policy.disabledProviderResult(provider, request.params.name);
-      }
-      return policy.disabledResult(request.params.name);
-    }
-
     if (request.params.name === "job_start") {
       return callJobTool(request.params.name, request.params.arguments ?? {}, { ...options, toolPolicy: policy });
     }

@@ -1,10 +1,15 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { defaultArtifactBaseDir } from "../src/artifacts/store.js";
-import { defaultConfigPath, expandHomePath } from "../src/config/paths.js";
+import {
+  defaultConfigPath,
+  defaultStateBackupDirectory,
+  defaultStateDirectory,
+  defaultStatePath,
+  expandHomePath
+} from "../src/config/paths.js";
 import { loadGatewayConfig } from "../src/config/load.js";
 import { defaultGatewayConfig, isSupportedNode, isSupportedPlatform, normalizeGatewayConfig } from "../src/config/schema.js";
 import { writeDefaultConfig } from "../src/config/init.js";
@@ -13,21 +18,39 @@ describe("gateway config", () => {
   it("uses zero-config defaults for all four providers", () => {
     const config = defaultGatewayConfig();
 
-    expect(config.artifactBaseDir).toBe(defaultArtifactBaseDir());
+    expect(config.stateBaseDir).toBe(defaultStateDirectory());
+    expect(config.version).toBe(2);
     expect(Object.keys(config.providers)).toEqual(["claude", "codex", "grok", "agy"]);
     expect(config.providers.codex).toEqual({ enabled: true, binary: "codex" });
-    expect(config.tools).toEqual({ enabled: [], disabled: [], surface: "default" });
+    expect(config.tools).toEqual({ experimental: [], allowlist: [], disabled: [], surface: "default" });
     expect(config.timeouts).toEqual({ healthMs: 30_000, requestMs: 180_000, idleMs: 30_000 });
+  });
+
+  it("reuses the v0.1 XDG state database path on upgrade", () => {
+    const dataHome = "/tmp/alternate-gateway-data-home";
+    const historical = join(dataHome, "agent-cli-gateway", "state");
+    vi.stubEnv("XDG_DATA_HOME", dataHome);
+    try {
+      expect(defaultStateDirectory()).toBe(historical);
+      expect(defaultStatePath()).toBe(join(historical, "state.sqlite"));
+      expect(defaultStateBackupDirectory()).toBe(join(historical, "backups"));
+      expect(normalizeGatewayConfig({ version: 2 }).stateBaseDir).toBe(historical);
+      expect(normalizeGatewayConfig({ version: 2, stateBaseDir: "/tmp/explicit-gateway-state" }).stateBaseDir)
+        .toBe("/tmp/explicit-gateway-state");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("normalizes partial overrides and expands home paths", () => {
     const config = normalizeGatewayConfig({
-      artifactBaseDir: "~/gateway-runs",
+      stateBaseDir: "~/gateway-state",
       providers: {
         grok: { enabled: false, binary: "~/bin/grok" }
       },
       tools: {
-        enabled: ["provider_health", "grok_x_search"],
+        experimental: ["grok.x_search"],
+        allowlist: ["provider_health", "grok_x_search"],
         disabled: ["grok_generate_video"]
       },
       timeouts: {
@@ -35,10 +58,11 @@ describe("gateway config", () => {
       }
     });
 
-    expect(config.artifactBaseDir).toContain("gateway-runs");
+    expect(config.stateBaseDir).toContain("gateway-state");
     expect(config.providers.grok).toEqual({ enabled: false, binary: join(homedir(), "bin/grok") });
     expect(config.providers.claude).toEqual({ enabled: true, binary: "claude" });
-    expect(config.tools.enabled).toEqual(["provider_health", "grok_x_search"]);
+    expect(config.tools.experimental).toEqual(["grok.x_search"]);
+    expect(config.tools.allowlist).toEqual(["provider_health", "grok_x_search"]);
     expect(config.tools.disabled).toEqual(["grok_generate_video"]);
     expect(config.timeouts).toEqual({ healthMs: 30_000, requestMs: 12_000, idleMs: 30_000 });
   });
@@ -102,7 +126,9 @@ describe("gateway config", () => {
     }
   });
 
-  it("rejects public artifacts overrides while retaining normalized internal defaults", () => {
+  it("rejects obsolete artifact configuration with migration guidance", () => {
+    expect(() => normalizeGatewayConfig({ artifactBaseDir: "~/gateway-runs" }))
+      .toThrow("artifactBaseDir has no production effect");
     expect(() => normalizeGatewayConfig({ artifacts: { retentionDays: 7 } })).toThrow();
   });
 
@@ -125,7 +151,7 @@ describe("gateway config", () => {
       expect(created.created).toBe(true);
       const first = await readFile(path, "utf8");
       const parsed = JSON.parse(first);
-      expect(parsed).toEqual({ version: 1 });
+      expect(parsed).toEqual({ version: 2 });
       expect(parsed.artifacts).toBeUndefined();
 
       const second = await writeDefaultConfig({ path });

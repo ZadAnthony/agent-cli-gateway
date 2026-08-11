@@ -11,6 +11,7 @@ import { DriverRuntimeError } from "./types.js";
 export type ExecutionMatchMode = "compatibility" | "strict";
 
 export type CompatibilityWarningCode =
+  | "binary_identity_unavailable"
   | "version_drift"
   | "binary_sha256_drift"
   | "help_fingerprint_drift"
@@ -95,17 +96,12 @@ export function matchCompatibilityBuild(
       reason: "platform, architecture, or adapter revision is unsupported"
     };
   }
-  if (typeof input.binarySha256 !== "string" || input.binarySha256.length === 0) {
-    return {
-      matched: false,
-      degraded: false,
-      warnings: [],
-      reason: "binary identity is unavailable"
-    };
-  }
-
   const warnings: CompatibilityWarningCode[] = [];
-  if (build.binarySha256 !== input.binarySha256) warnings.push("binary_sha256_drift");
+  if (typeof input.binarySha256 !== "string" || input.binarySha256.length === 0) {
+    warnings.push("binary_identity_unavailable");
+  } else if (build.binarySha256 !== input.binarySha256) {
+    warnings.push("binary_sha256_drift");
+  }
   if (build.helpHash !== undefined && build.helpHash !== input.fingerprints.help) {
     warnings.push("help_fingerprint_drift");
   }
@@ -150,12 +146,12 @@ export function matchDiscoveryEvidence(
   evidence: CompatibilityEvidenceSlice,
   options?: { requireModelProbe?: boolean }
 ): CompatibilityMatchResult {
-  if (!live.binaryPresent || !live.sha256) {
+  if (!live.binaryPresent) {
     return {
       matched: false,
       degraded: false,
       warnings: [],
-      reason: "binary identity is unavailable"
+      reason: "binary is unavailable"
     };
   }
   if (live.platform !== evidence.platform || live.architecture !== evidence.architecture) {
@@ -176,6 +172,14 @@ export function matchDiscoveryEvidence(
   }
 
   if (mode === "strict") {
+    if (!live.sha256) {
+      return {
+        matched: false,
+        degraded: false,
+        warnings: [],
+        reason: "binary identity is unavailable"
+      };
+    }
     const exact =
       live.version === evidence.version &&
       live.sha256 === evidence.binarySha256 &&
@@ -198,8 +202,9 @@ export function matchDiscoveryEvidence(
   }
 
   const warnings: CompatibilityWarningCode[] = [];
+  if (!live.sha256) warnings.push("binary_identity_unavailable");
   if (live.version !== evidence.version) warnings.push("version_drift");
-  if (live.sha256 !== evidence.binarySha256) warnings.push("binary_sha256_drift");
+  if (live.sha256 && live.sha256 !== evidence.binarySha256) warnings.push("binary_sha256_drift");
   if (evidence.helpHash !== undefined && live.fingerprints.help !== evidence.helpHash) {
     warnings.push("help_fingerprint_drift");
   }

@@ -32,7 +32,7 @@ for the selected operation.
   "mcpServers": {
     "agent-cli-gateway": {
       "command": "npx",
-      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz"]
+      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz"]
     }
   }
 }
@@ -57,7 +57,7 @@ Codex uses `~/.codex/config.toml`. Minimal entry with npx:
 ```toml
 [mcp_servers.agent_cli_gateway]
 command = "npx"
-args = ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz"]
+args = ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz"]
 startup_timeout_sec = 30
 tool_timeout_sec = 180
 ```
@@ -66,7 +66,7 @@ Or install the pinned GitHub release globally and use the binary
 (`command = "agent-cli-gateway"`, no args):
 
 ```bash
-npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz'
+npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz'
 ```
 
 Optional: narrow `enabled_tools` if the client should not see every tool. When the
@@ -80,7 +80,7 @@ from a prior `agent_run` (Claude, Codex, Grok, Agy).
 Register once for the current project (npx, no global install):
 
 ```bash
-claude mcp add --transport stdio agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz'
+claude mcp add --transport stdio agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz'
 ```
 
 Or with a global bin:
@@ -92,7 +92,7 @@ claude mcp add --transport stdio agent-cli-gateway -- agent-cli-gateway
 Register for all projects:
 
 ```bash
-claude mcp add --transport stdio --scope user agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz'
+claude mcp add --transport stdio --scope user agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz'
 ```
 
 Check connection:
@@ -115,7 +115,7 @@ For immediate use, use this **manual development configuration** if your Claude 
   "mcpServers": {
     "agent-cli-gateway": {
       "command": "npx",
-      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz"]
+      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz"]
     }
   }
 }
@@ -161,19 +161,25 @@ by an earlier call.
 ## Experimental Grok X Search
 
 `grok_x_search` is not registered by default. The exact normalized
-Experimental opt-in id `grok.x_search` in the Gateway `tools.enabled` config is
+Experimental opt-in id `grok.x_search` in the Gateway `tools.experimental` config is
 required. The facade name `grok_x_search` is not a valid opt-in id. With the
 exact opt-in, the facade is listed and routed through the unified driver.
-Execution requires a discovered Grok runtime identity. Compatibility mode
-surfaces drift from the accepted Grok baseline as a structured warning; strict
-mode rejects the mismatch with expected/actual identity details. Every mode
-rejects the result unless one model action leaves a bounded trace of one to
-three native `x_search` calls. Every call must preserve the same query and
-effective Latest mode, with the same positive limit no greater than requested;
-additional or divergent tool evidence fails closed. Normalized sources must be
-X status URLs. In compact contract terms: the trace must prove the bound
-query/limit, `1..3 same-parameter` native calls, effective Latest behavior, and
-fail-closed handling of any mismatch.
+Compatibility mode surfaces runtime version/SHA drift from the Grok CLI
+`0.2.106` X-search qualification baseline as a structured warning. Strict
+product X search is currently unavailable because there is no independent
+accepted strict X-search evidence; that qualification baseline does not enable
+it. Each X-search request uses a fresh Gateway-issued session. Normal
+compatibility success validates the bound query and limit, a non-empty closed
+structured result, and unique HTTPS X status URLs at the Gateway boundary. The
+provider must exit zero before the configured timeout and output cap; nonzero
+exit, timeout, or output overflow fails the operation. It does not pin a
+provider `--model` or require private trace, native fan-out, or trace-derived
+result capacity as a normal success gate.
+Invocation-scoped model/effort preferences do not apply to X search, and the
+CLI rejects explicit X-search model controls rather than converting them into
+an exact-model gate. A continuation identity is returned only when provider output
+echoes the bound session id; sessionless direct structured output remains a
+successful one-shot result but is not continuable.
 
 The canonical `--cwd` remains part of the caller request identity, but it is
 not the Grok provider process cwd for this workspace-independent operation.
@@ -181,20 +187,17 @@ The provider runs from a private Gateway-owned context directory, and the
 Gateway fails closed if that directory is equal to or nested within the
 canonical caller workspace. This cwd separation is not an OS sandbox and does
 not prove that global or provider-defined ancestor context is absent.
-Exact-operation tool allow/deny rules and persisted-trace verification remain
-the evidence boundary.
-
-Only a first trace containing zero native X-search calls is retryable. The one
-retry uses a fresh provider session and only the positive time remaining from
-the original request timeout. A successful retry includes the public
-`grok_x_search_native_retry` warning. Excessive fan-out and all other trace,
-protocol, source, and process failures fail closed without retry.
+The retained provider-trace parser is maintainer-only. Trace availability or
+contents do not affect normal compatibility success and cannot trigger a retry.
+This is high-availability boundary validation, not end-to-end native
+provenance.
 
 The operation's `read_only` classification is business-facing. It does not
-promise provider-local zero persistence. Grok CLI creates a local session trace
-that the Gateway reads for native-call verification; the CLI controls that
-trace's location, contents, and lifecycle. Uninstalling the Gateway does not
-delete provider-owned local data.
+promise provider-local zero persistence. Grok CLI may create a local session
+trace whose location, contents, and lifecycle the CLI controls. A
+maintainer-only parser can inspect it, but normal compatibility success does
+not depend on it. Uninstalling the Gateway does not delete provider-owned local
+data.
 
 The script-friendly equivalent is:
 
@@ -273,10 +276,12 @@ A successful image command has this minimum operation-specific shape:
 - Antigravity requests are host-privileged. The Gateway rejects the unverified
   `sandbox` input and never emits Antigravity's `--sandbox` flag.
 - The gateway never exposes a raw shell tool.
-- Gateway results/artifacts use structural public allowlists. Raw stdout,
+- Gateway result envelopes use structural public allowlists. Raw stdout,
   stderr, argv, environment, cwd, and provider envelopes are excluded.
 - Codex `$imagegen` and Grok Imagine media tools are listed when their provider
-  is ready and return local file paths through compatibility execution.
+  is ready and return local file paths through compatibility execution. Those
+  files are provider output; the Gateway does not inspect or filter their
+  contents.
 
 ## References Checked
 

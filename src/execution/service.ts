@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { defaultGatewayConfig, type NormalizedGatewayConfig } from "../config/schema.js";
 import { CONTRACT_VERSION, type GatewayErrorCode, type ProviderId } from "../contracts/index.js";
+import type { BinaryIdentity } from "../discovery/types.js";
 import { computeExecutionConfigRevision } from "../jobs/bootstrap.js";
 import { immutableRequestHash } from "../jobs/idempotency.js";
 import {
@@ -34,8 +35,10 @@ import type { RouteCandidate } from "../contracts/index.js";
 import type { RouterCandidateInput, RouterPlanInput } from "../routing/types.js";
 import { CURRENT_SCHEMA_VERSION } from "../state/schema.js";
 import { knownSecrets } from "../security/redact.js";
-import { isExactOperationInput, sanitizeStructuredOutput } from "../tools/requestTools.js";
+import { isExactOperationInput } from "../tools/requestTools.js";
 import { assertDurableExternalProcessExecution, EphemeralContainmentError } from "./ephemeral.js";
+import type { DiscoveryDriverGeneration } from "./freshnessGeneration.js";
+import { sanitizeStructuredOutput } from "./resultProjection.js";
 
 export type ExecutionResponseMode = "sync" | "async";
 
@@ -68,7 +71,11 @@ export interface ExecutionJobBinding {
 
 export interface ExecutionDriverBinding {
   descriptorHash: string;
-  binarySha256: string;
+  /** Strict bindings always carry a SHA; compatibility may bind a present executable without one. */
+  binarySha256?: string;
+  /** The precise executable identity observed for this provider generation. */
+  binaryIdentity?: Readonly<BinaryIdentity>;
+  /** Provider-scoped discovery revision; unrelated provider refreshes do not invalidate this binding. */
   discoveryRevision: string;
   evidenceHashes: readonly string[];
 }
@@ -129,8 +136,14 @@ export interface ExecutionServiceOptions {
   repository: JobRepository;
   router: Router;
   routePlanStore: InMemoryRoutePlanStore;
-  routing(input: ExecutionCreateRequest, requestHash: string): RouterPlanInput;
-  driverBinding(candidate: RouteCandidate): ExecutionDriverBinding;
+  /** A production request receives one generation before route/bind. */
+  acquireFreshness?: (input: ExecutionCreateRequest) => Promise<DiscoveryDriverGeneration>;
+  routing(
+    input: ExecutionCreateRequest,
+    requestHash: string,
+    generation?: DiscoveryDriverGeneration
+  ): RouterPlanInput;
+  driverBinding(candidate: RouteCandidate, generation?: DiscoveryDriverGeneration): ExecutionDriverBinding;
   config?: NormalizedGatewayConfig;
   waitForTerminal?: (job: DurableJobRecord) => Promise<DurableJobRecord>;
   requestId?: () => string;
@@ -297,12 +310,31 @@ function serviceError(error: unknown, provider?: ProviderId): ExecutionServiceEr
   const message = error instanceof Error ? error.message : String(error);
   const known = new Set<GatewayErrorCode>([
     "route_stale", "route_plan_expired", "route_plan_consumed", "capability_gated",
-    "capability_unavailable", "policy_denied", "host_privilege_acknowledgement_required",
+    "capability_unavailable", "catalog_unavailable", "policy_denied", "host_privilege_acknowledgement_required",
     "persistence_required", "model_binding_unverifiable", "parse_failed", "unsupported_field",
     "session_continuation_unavailable", "capability_drift"
   ]);
   const token = message.split(":", 1)[0] as GatewayErrorCode;
-  return new ExecutionServiceError(known.has(token) ? token : "provider_failure", "binding", message, provider);
+  const catalogReason = error && typeof error === "object" && !Array.isArray(error) &&
+      (error as { details?: unknown }).details &&
+      typeof (error as { details?: unknown }).details === "object" &&
+      !Array.isArray((error as { details?: unknown }).details)
+    ? ((error as { details: { reason?: unknown } }).details.reason)
+    : undefined;
+  const details = token === "catalog_unavailable" && (
+      catalogReason === "refresh_deadline_exceeded" ||
+      catalogReason === "catalog_publication_failed" ||
+      catalogReason === "discovery_probe_failed"
+    )
+    ? { reason: catalogReason }
+    : undefined;
+  return new ExecutionServiceError(
+    known.has(token) ? token : "provider_failure",
+    "binding",
+    message,
+    provider,
+    details
+  );
 }
 
 const DIAGNOSTIC_TOKEN = /^[A-Za-z0-9._:-]{1,256}$/u;
@@ -407,7 +439,7 @@ export class ExecutionService {
     this.policyDenials = options.policyDenials ?? new PolicyDenialRepository(options.repository.store);
   }
 
-  createJob(input: ExecutionCreateRequest): ExecutionJobBinding {
+  createJob(input: ExecutionCreateRequest, generation?: DiscoveryDriverGeneration): ExecutionJobBinding {
     let provider: ProviderId | undefined = input.route.mode === "manual" ? input.route.provider : undefined;
     let trustedProvider: ProviderId | undefined;
     let trustedOperationId: string | undefined;
@@ -436,7 +468,7 @@ export class ExecutionService {
       }
       const key = input.idempotencyKey ?? `sync-${randomUUID()}`;
 
-      const routing = this.options.routing(input, requestHash);
+      const routing = this.options.routing(input, requestHash, generation);
       if (routing.requestHash !== requestHash || JSON.stringify(routing.policy) !== JSON.stringify(input.policy) ||
           routing.modelPolicy !== input.modelPolicy || routing.requestedModel !== input.requestedModel) {
         throw new ExecutionServiceError("route_stale", "routing", "Trusted routing facts do not match the execution request.", provider);
@@ -514,7 +546,7 @@ export class ExecutionService {
       const routeDecisionId = randomUUID();
       const payloadId = randomUUID();
       const executionConfigRevision = computeExecutionConfigRevision(this.config);
-      const driverBinding = this.options.driverBinding(selected);
+      const driverBinding = this.options.driverBinding(selected, generation);
       assertExactSessionBinding(selected.operationId, selected.provider, boundArguments, input.sessionBinding, driverBinding);
       const contextManifestId = executionContextManifestId(input, executionCwd, boundArguments, driverBinding);
       const argumentDigest = boundOperationDigest(selected.provider, boundArguments, executionCwd, cwdIdentity);
@@ -654,7 +686,8 @@ export class ExecutionService {
   async execute(input: ExecutionCreateRequest): Promise<ExecutionCanonicalResult> {
     let binding: ExecutionJobBinding;
     try {
-      binding = this.createJob(input);
+      const generation = await this.options.acquireFreshness?.(input);
+      binding = this.createJob(input, generation);
     } catch (error) {
       const failure = serviceError(error);
       return {

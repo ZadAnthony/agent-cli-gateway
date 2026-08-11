@@ -39,7 +39,6 @@ import {
   parseAgyModelCatalog
 } from "../../src/providers/drivers/agy/normalize.js";
 import { DriverRegistry } from "../../src/providers/drivers/registry.js";
-import { driverFailureProcessCloseConfirmed } from "../../src/providers/drivers/types.js";
 import { CURRENT_SCHEMA_VERSION } from "../../src/state/schema.js";
 
 async function fixture(name: string): Promise<string> {
@@ -850,7 +849,6 @@ describe("Antigravity execution and public normalization", () => {
     const failure = await driver.execute(invocation, { emit: vi.fn() }, new AbortController().signal)
       .then(() => undefined, error => error as unknown);
     expect(failure).toMatchObject({ code });
-    expect(driverFailureProcessCloseConfirmed(failure)).toBe(overrides.terminationConfirmed !== false);
     expect(executor.run).toHaveBeenCalledTimes(1);
   });
 
@@ -863,14 +861,12 @@ describe("Antigravity execution and public normalization", () => {
     const cancelledFailure = await driver.execute(first, { emit: vi.fn() }, aborted.signal)
       .then(() => undefined, error => error as unknown);
     expect(cancelledFailure).toMatchObject({ code: "cancelled" });
-    expect(driverFailureProcessCloseConfirmed(cancelledFailure)).toBe(false);
     expect(executor.run).not.toHaveBeenCalled();
 
     const second = await driver.prepare(operation(), { policy: eligiblePolicy() });
     const processFailure = await driver.execute(second, { emit: vi.fn() }, new AbortController().signal)
       .then(() => undefined, error => error as unknown);
     expect(processFailure).toMatchObject({ code: "provider_failure" });
-    expect(driverFailureProcessCloseConfirmed(processFailure)).toBe(false);
     expect(executor.run).toHaveBeenCalledTimes(1);
   });
 
@@ -891,6 +887,5 @@ describe("Antigravity execution and public normalization", () => {
       emit: async () => { throw new Error("PRIVATE_SINK_FAILURE"); }
     }, new AbortController().signal).then(() => undefined, error => error as unknown);
     expect(sinkFailure).toMatchObject({ code: "provider_failure" });
-    expect(driverFailureProcessCloseConfirmed(sinkFailure)).toBe(true);
   });
 });

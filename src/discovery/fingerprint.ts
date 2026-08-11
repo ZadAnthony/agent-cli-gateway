@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { access, readFile, realpath, stat } from "node:fs/promises";
 import { delimiter, isAbsolute, join } from "node:path";
 
-import type { BinaryIdentity } from "./types.js";
+import type { BinaryIdentity, ProviderDiscovery } from "./types.js";
 
 function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalize);
@@ -60,4 +60,41 @@ export async function fingerprintBinary(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Compare the filesystem facts that identify the executable Gateway will run.
+ * The version is intentionally included: a full discovery refresh owns the
+ * version probe, while a request-time observation only reuses that published
+ * value when the file itself is unchanged.
+ */
+export function sameBinaryIdentity(
+  left: BinaryIdentity | undefined,
+  right: BinaryIdentity | undefined
+): boolean {
+  return left?.realpath === right?.realpath &&
+    left?.version === right?.version &&
+    left?.size === right?.size &&
+    left?.mtimeMs === right?.mtimeMs &&
+    left?.sha256 === right?.sha256;
+}
+
+/**
+ * A durable binding must be scoped to its provider rather than the whole
+ * discovery snapshot. A Codex refresh must not invalidate an already queued
+ * Claude job whose own evidence did not change.
+ */
+export function providerDiscoveryRevision(discovery: ProviderDiscovery): string {
+  return fingerprint({
+    provider: discovery.provider,
+    binary: discovery.binary,
+    binaryIdentity: discovery.binaryIdentity,
+    authentication: discovery.authentication,
+    catalog: discovery.catalog,
+    requestedModel: discovery.requestedModel,
+    policy: discovery.policy,
+    requestEligibility: discovery.requestEligibility,
+    fingerprints: discovery.fingerprints,
+    models: discovery.models
+  });
 }

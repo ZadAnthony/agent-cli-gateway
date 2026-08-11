@@ -10,6 +10,7 @@ import {
   type PersistenceEvidence
 } from "../../../persistence/policy.js";
 import type { PreparedCommand, ProviderWarning } from "../../../types.js";
+import type { InvocationProcessHost } from "../../../process/invocationProcessHost.js";
 import {
   compatibilityEvidenceHashes,
   discoveryEvidenceFromMatch,
@@ -17,8 +18,6 @@ import {
 } from "../registry.js";
 import { bindModel, type ModelBinding } from "../modelBinding.js";
 import {
-  driverFailureProcessCloseConfirmed,
-  throwDriverFailureWithConfirmedProcessClose,
   type DiscoveryContext,
   type DriverDiscoveryEvidence,
   type DriverEventSink,
@@ -101,7 +100,7 @@ export interface CodexProcessResult {
 }
 
 export interface CodexProcessExecutor {
-  run(command: PreparedCommand, signal: AbortSignal): Promise<CodexProcessResult>;
+  run(command: PreparedCommand, signal: AbortSignal, processHost?: InvocationProcessHost): Promise<CodexProcessResult>;
 }
 
 export interface CodexControlExecutor {
@@ -113,6 +112,7 @@ export interface CodexControlExecutor {
       readonly cwd: string;
       readonly timeoutMs: number;
       readonly signal: AbortSignal;
+      readonly processHost?: InvocationProcessHost;
     }
   ): Promise<unknown>;
 }
@@ -779,7 +779,7 @@ export function createCodexExecReviewDriver(options: CodexExecReviewDriverOption
       }));
       return invocation;
     },
-    async execute(invocation, sink: DriverEventSink, signal: AbortSignal): Promise<DriverRawResult> {
+    async execute(invocation, sink: DriverEventSink, signal: AbortSignal, processHost?: InvocationProcessHost): Promise<DriverRawResult> {
       const state = preparedStates.get(invocation as object);
       if (!state || invocation.command !== state.command) return fail("capability_drift", "Codex invocation is not owned by this driver");
       if (executed.has(invocation as object)) return fail("capability_drift", "Codex invocation is single-use");
@@ -791,7 +791,8 @@ export function createCodexExecReviewDriver(options: CodexExecReviewDriverOption
             executable: state.command.executable,
             cwd: state.command.cwd,
             timeoutMs: state.command.timeoutMs,
-            signal
+            signal,
+            processHost
           });
           try {
             const structured = normalizeCodexAppServerResult(state.input.method, controlValue);
@@ -813,21 +814,22 @@ export function createCodexExecReviewDriver(options: CodexExecReviewDriverOption
             publicResults.set(raw, publicResult);
             return raw;
           } catch (error) {
-            throwDriverFailureWithConfirmedProcessClose(error);
+            throw error;
           }
         } catch (error) {
-          if (driverFailureProcessCloseConfirmed(error) || error instanceof CodexDriverError) throw error;
+          if (error instanceof CodexDriverError) throw error;
           return fail("protocol_incompatible", "Codex control operation failed");
         }
       }
       if (state.appServerInput) {
         const turn = await appServerTurnExecutor.execute(state.appServerInput, {
-            executable: state.command.executable,
-            cwd: state.command.cwd,
-            requestTimeoutMs: state.command.timeoutMs,
-            maxOutputBytes: state.command.maxOutputBytes ?? maxOutputBytes,
-            signal
-          });
+          executable: state.command.executable,
+          cwd: state.command.cwd,
+          requestTimeoutMs: state.command.timeoutMs,
+          maxOutputBytes: state.command.maxOutputBytes ?? maxOutputBytes,
+          signal,
+          ...(processHost ? { processHost } : {})
+        });
         for (const event of turn.events) await sink.emit(event);
         const publicResult: ProviderPublicResult = deepFreeze({
           provider: "codex",
@@ -852,9 +854,8 @@ export function createCodexExecReviewDriver(options: CodexExecReviewDriverOption
         return fail("capability_drift", "Codex fork lifecycle input is missing from its prepared invocation");
       }
       let processResult: CodexProcessResult;
-      try { processResult = await executor.run(state.command, signal); }
+      try { processResult = await executor.run(state.command, signal, processHost); }
       catch { return fail("provider_failure", "Codex process execution failed"); }
-      let allProviderProcessesCloseConfirmed = processResult.terminationConfirmed === true;
       try {
         if (processResult.cancelled || signal.aborted) return fail("cancelled", "Codex execution was cancelled");
         if (processResult.timedOut) return fail("timeout", "Codex execution timed out");
@@ -911,9 +912,6 @@ export function createCodexExecReviewDriver(options: CodexExecReviewDriverOption
         publicResults.set(raw, publicResult);
         return raw;
       } catch (error) {
-        if (allProviderProcessesCloseConfirmed) {
-          throwDriverFailureWithConfirmedProcessClose(error);
-        }
         throw error;
       }
     },

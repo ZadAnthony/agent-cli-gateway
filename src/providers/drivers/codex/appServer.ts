@@ -16,6 +16,7 @@ import {
 import { ProtocolError } from "../../../protocol/framing.js";
 import { assertJsonValue } from "../../../protocol/jsonValues.js";
 import type { ProviderWarning } from "../../../types.js";
+import type { InvocationProcessHost } from "../../../process/invocationProcessHost.js";
 import {
   compatibilityEvidenceHashes,
   discoveryEvidenceFromMatch,
@@ -116,9 +117,12 @@ export interface CodexAppServerClientContext {
   cwd: string;
   requestTimeoutMs: number;
   signal: AbortSignal;
+  processHost?: InvocationProcessHost;
 }
 
-export type CodexAppServerClientFactory = (context: CodexAppServerClientContext) => CodexAppServerClient;
+export type CodexAppServerClientFactory = (
+  context: CodexAppServerClientContext
+) => CodexAppServerClient | Promise<CodexAppServerClient>;
 
 export interface CodexAppServerInput {
   method: string;
@@ -202,6 +206,7 @@ export interface CodexAppServerTurnContext {
   readonly requestTimeoutMs: number;
   readonly maxOutputBytes: number;
   readonly signal: AbortSignal;
+  readonly processHost?: InvocationProcessHost;
 }
 
 export interface CodexAppServerTurnResult {
@@ -673,8 +678,8 @@ function sanitizedProtocolFailure(error: unknown, message: string): CodexDriverE
 }
 
 export function createCodexJsonRpcClientFactory(options: CodexJsonRpcFactoryOptions = {}): CodexAppServerClientFactory {
-  return context => {
-    const client = new JsonRpcProcessClient({
+  return async context => {
+    const client = await JsonRpcProcessClient.create({
       executable: context.executable,
       argv: ["app-server"],
       cwd: context.cwd,
@@ -687,7 +692,9 @@ export function createCodexJsonRpcClientFactory(options: CodexJsonRpcFactoryOpti
       maxStderrBytes: options.maxStderrBytes,
       terminationGraceMs: options.terminationGraceMs,
       groupCloseTimeoutMs: options.groupCloseTimeoutMs,
-      wireFormat: "headerless_jsonrpc2"
+      wireFormat: "headerless_jsonrpc2",
+      signal: context.signal,
+      ...(context.processHost ? { processHost: context.processHost } : {})
     });
     let closed = false;
     return {
@@ -756,7 +763,7 @@ export function createCodexNativeControlProbe(
       let metadata: Record<string, unknown> | undefined;
       let failed = false;
       try {
-        client = clientFactory({
+        client = await clientFactory({
           executable,
           cwd,
           requestTimeoutMs: timeoutMs,
@@ -853,6 +860,7 @@ export function createCodexAppServerControlExecutor(
       readonly cwd: string;
       readonly timeoutMs: number;
       readonly signal: AbortSignal;
+      readonly processHost?: InvocationProcessHost;
     }
   ): Promise<Readonly<{ value: unknown; warnings: readonly ProviderWarning[] }>> => {
     if (!["account/read", "model/list"].includes(method)) {
@@ -861,11 +869,12 @@ export function createCodexAppServerControlExecutor(
     const validatedParams = validateParams(method, params);
     let client: CodexAppServerClient;
     try {
-      client = clientFactory({
+      client = await clientFactory({
         executable: context.executable,
         cwd: context.cwd,
         requestTimeoutMs: context.timeoutMs,
-        signal: context.signal
+        signal: context.signal,
+        ...(context.processHost ? { processHost: context.processHost } : {})
       });
     } catch {
       return fail("provider_failure", "Codex control client could not be created");
@@ -1156,11 +1165,12 @@ export function createCodexAppServerTurnExecutor(
       let client: CodexAppServerClient;
       try {
         deadline.remaining("client creation");
-        client = clientFactory({
+        client = await clientFactory({
           executable: context.executable,
           cwd: context.cwd,
           requestTimeoutMs: context.requestTimeoutMs,
-          signal: lifecycleController.signal
+          signal: lifecycleController.signal,
+          ...(context.processHost ? { processHost: context.processHost } : {})
         });
       } catch (error) {
         context.signal.removeEventListener("abort", abortLifecycle);
@@ -1534,7 +1544,12 @@ export function createCodexAppServerDriver(options: CreateCodexAppServerDriverOp
       }));
       return invocation;
     },
-    async execute(invocation, sink: DriverEventSink, signal: AbortSignal): Promise<DriverRawResult> {
+    async execute(
+      invocation,
+      sink: DriverEventSink,
+      signal: AbortSignal,
+      processHost?: InvocationProcessHost
+    ): Promise<DriverRawResult> {
       const state = preparedStates.get(invocation as object);
       if (!state || invocation.command !== state.command) return fail("capability_drift", "Codex app-server invocation is not owned");
       if (executed.has(invocation as object)) return fail("capability_drift", "Codex app-server invocation is single-use");
@@ -1542,11 +1557,12 @@ export function createCodexAppServerDriver(options: CreateCodexAppServerDriverOp
       if (signal.aborted) return fail("cancelled", "Codex app-server call was cancelled before start");
       let client: CodexAppServerClient;
       try {
-        client = clientFactory({
+        client = await clientFactory({
           executable,
           cwd: state.command.cwd,
           requestTimeoutMs,
-          signal
+          signal,
+          ...(processHost ? { processHost } : {})
         });
       } catch {
         return fail("provider_failure", "Codex app-server client could not be created");

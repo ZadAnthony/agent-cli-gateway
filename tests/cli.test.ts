@@ -1,6 +1,7 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join, relative } from "node:path";
 import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
@@ -19,8 +20,197 @@ import { normalizeGatewayConfig } from "../src/config/schema.js";
 import { JobRepository } from "../src/jobs/repository.js";
 import { createGatewayServer, type GatewayServer } from "../src/server.js";
 import { openFixtureStateStore } from "../src/state/testing.js";
+import { executableOnPath, withHermeticTestEnvironment } from "../scripts/run-hermetic-tests.mjs";
+
+function runPathCommand(command: string, env: NodeJS.ProcessEnv): Promise<number | null> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, ["--version"], { env, stdio: "ignore" });
+    child.once("error", reject);
+    child.once("close", code => resolve(code));
+  });
+}
+
+function runCommand(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<number | null> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd: process.cwd(), env, stdio: "ignore" });
+    child.once("error", reject);
+    child.once("close", code => resolve(code));
+  });
+}
+
+function runCommandCaptured(
+  command: string,
+  args: string[],
+  env: NodeJS.ProcessEnv
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd: process.cwd(), env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", chunk => { stdout += chunk.toString(); });
+    child.stderr.on("data", chunk => { stderr += chunk.toString(); });
+    child.once("error", reject);
+    child.once("close", code => resolve({ code, stdout, stderr }));
+  });
+}
+
+function waitForChild(child: ReturnType<typeof spawn>): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  return new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (code, signal) => resolve({ code, signal }));
+  });
+}
 
 describe("cli", () => {
+  it("provisions and removes an isolated HOME, XDG state, and temporary directory", async () => {
+    const restrictedEnvironmentKeys = [
+      "AGENT_CLI_GATEWAY_CONFIG",
+      "AGENT_CLI_GATEWAY_MCP_SMOKE",
+      "AGENT_CLI_GATEWAY_LIVE_GROK",
+      "AGENT_CLI_GATEWAY_CLIENT_SMOKE_SERVER",
+      "AGENT_CLI_GATEWAY_SMOKE_STATE_DIR",
+      "AGENT_CLI_GATEWAY_INTERNAL_STATE_PATH"
+    ] as const;
+    const originalEnvironment = new Map(restrictedEnvironmentKeys.map(key => [key, process.env[key]]));
+    let root = "";
+    try {
+      process.env.AGENT_CLI_GATEWAY_CONFIG = "/non-hermetic/config.json";
+      process.env.AGENT_CLI_GATEWAY_MCP_SMOKE = "1";
+      process.env.AGENT_CLI_GATEWAY_LIVE_GROK = "1";
+      process.env.AGENT_CLI_GATEWAY_CLIENT_SMOKE_SERVER = "1";
+      process.env.AGENT_CLI_GATEWAY_SMOKE_STATE_DIR = "/non-hermetic/smoke-state";
+      process.env.AGENT_CLI_GATEWAY_INTERNAL_STATE_PATH = "/non-hermetic/internal-state.sqlite";
+      await withHermeticTestEnvironment(async environment => {
+        root = environment.root;
+        const isolatedPaths = [
+          environment.env.HOME,
+          environment.env.XDG_CONFIG_HOME,
+          environment.env.XDG_CACHE_HOME,
+          environment.env.XDG_DATA_HOME,
+          environment.env.TMPDIR,
+          environment.env.npm_config_cache
+        ];
+        for (const path of isolatedPaths) {
+          expect(path).toBeDefined();
+          expect(relative(root, path!)).not.toMatch(/^\.\.(?:\/|$)/u);
+          await expect(access(path!)).resolves.toBeUndefined();
+        }
+        expect(environment.env.PATH?.split(delimiter)[0]).toBe(environment.bin);
+        expect(environment.env.AGENT_CLI_GATEWAY_CONFIG).toBeUndefined();
+        expect(environment.env.AGENT_CLI_GATEWAY_MCP_SMOKE).toBeUndefined();
+        expect(Object.keys(environment.env).filter(key => key.startsWith("AGENT_CLI_GATEWAY_")))
+          .toEqual(["AGENT_CLI_GATEWAY_HERMETIC_TEST_ROOT"]);
+        for (const provider of ["claude", "codex", "grok", "agy"]) {
+          await expect(executableOnPath(provider, environment.env.PATH!)).resolves.toBeUndefined();
+        }
+        for (const command of ["node", "npm", "npx", "git"]) {
+          await expect(executableOnPath(command, environment.env.PATH!)).resolves.toBeDefined();
+        }
+        for (const command of ["node", "npm", "git"]) {
+          await expect(runPathCommand(command, environment.env)).resolves.toBe(0);
+        }
+      });
+    } finally {
+      for (const [key, value] of originalEnvironment) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+
+    await expect(access(root)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("keeps the ordinary npm parent lifecycle out of HOME for the actual default test command", { timeout: 30_000 }, async () => {
+    const boundary = await mkdtemp(join(tmpdir(), "agent-cli-gateway-npm-parent-"));
+    const home = join(boundary, "home");
+    const temporary = join(boundary, "tmp");
+    await Promise.all([mkdir(home), mkdir(temporary)]);
+    const env = { ...process.env };
+    for (const key of [
+      "npm_config_cache",
+      "npm_config_userconfig",
+      "npm_config_update_notifier",
+      "XDG_CONFIG_HOME",
+      "XDG_CACHE_HOME",
+      "XDG_DATA_HOME"
+    ]) delete env[key];
+    Object.assign(env, {
+      HOME: home,
+      TMPDIR: temporary,
+      TMP: temporary,
+      TEMP: temporary
+    });
+    try {
+      await expect(runCommand("npm", ["test", "--", "tests/hermetic-parent-smoke.test.ts"], env))
+        .resolves.toBe(0);
+      expect(await readdir(home)).toEqual([]);
+      expect((await readdir(temporary)).some(entry => entry.startsWith("agent-cli-gateway-test-")))
+        .toBe(false);
+    } finally {
+      await rm(boundary, { recursive: true, force: true });
+    }
+  });
+
+  it("forwards interruption, awaits the child, and removes the hermetic root", { timeout: 30_000 }, async () => {
+    const boundary = await mkdtemp(join(tmpdir(), "agent-cli-gateway-interrupt-"));
+    const temporary = join(boundary, "tmp");
+    await mkdir(temporary);
+    const child = spawn(process.execPath, [
+      join(process.cwd(), "scripts", "run-hermetic-tests.mjs"),
+      "tests/hermetic-interrupt-smoke.test.ts"
+    ], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        TMPDIR: temporary,
+        TMP: temporary,
+        TEMP: temporary,
+        AGENT_CLI_GATEWAY_HERMETIC_INTERRUPT_PROBE: "1"
+      },
+      stdio: "ignore"
+    });
+    const completion = waitForChild(child);
+    try {
+      let roots: string[] = [];
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        roots = (await readdir(temporary)).filter(entry => entry.startsWith("agent-cli-gateway-test-"));
+        if (roots.length > 0) break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      expect(roots).toHaveLength(1);
+      expect(child.kill("SIGINT")).toBe(true);
+      await expect(completion).resolves.toMatchObject({ code: 130, signal: null });
+      expect((await readdir(temporary)).filter(entry => entry.startsWith("agent-cli-gateway-test-")))
+        .toEqual([]);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await rm(boundary, { recursive: true, force: true });
+    }
+  });
+
+  it("scrubs ambient smoke-server flags before test modules can create external state", { timeout: 30_000 }, async () => {
+    const boundary = await mkdtemp(join(tmpdir(), "agent-cli-gateway-smoke-env-"));
+    const externalState = join(boundary, "ambient-state");
+    const env = {
+      ...process.env,
+      AGENT_CLI_GATEWAY_CLIENT_SMOKE_SERVER: "1",
+      AGENT_CLI_GATEWAY_SMOKE_STATE_DIR: externalState,
+      AGENT_CLI_GATEWAY_SMOKE_LEDGER: join(boundary, "ambient-ledger.jsonl"),
+      AGENT_CLI_GATEWAY_SMOKE_CWD: process.cwd()
+    };
+    try {
+      const nested = await runCommandCaptured(process.execPath, [
+        join(process.cwd(), "scripts", "run-hermetic-tests.mjs"),
+        "tests/hermetic-smoke-env.test.ts"
+      ], env);
+      expect(nested.code, `${nested.stdout}\n${nested.stderr}`).toBe(0);
+      await expect(access(externalState)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(access(join(boundary, "ambient-ledger.jsonl"))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(boundary, { recursive: true, force: true });
+    }
+  });
+
   it("preserves UTF-8 characters split across delayed stdin chunks", async () => {
     const input = new PassThrough();
     const encoded = Buffer.from("处理输入\n", "utf8");
@@ -119,8 +309,7 @@ describe("cli", () => {
     try {
       const config = normalizeGatewayConfig({
         version: 1,
-        stateBaseDir: join(directory, "state"),
-        artifactBaseDir: join(directory, "artifacts")
+        stateBaseDir: join(directory, "state")
       });
       await expect(startMcpRuntime(config, {
         createRuntime: options => {
@@ -168,7 +357,7 @@ describe("cli", () => {
     expect(() => JSON.parse(stdout.join(""))).not.toThrow();
   });
 
-  it("passes configured exact models through the default CLI doctor live refresh", { timeout: 30_000 }, async () => {
+  it("rejects global configured models and keeps doctor on the provider default", { timeout: 30_000 }, async () => {
     const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-cli-doctor-model-"));
     const binary = join(directory, "grok-fixture");
     const configPath = join(directory, "config.json");
@@ -188,9 +377,8 @@ describe("cli", () => {
       ].join("\n"), { mode: 0o755 });
 
       const writeConfig = async (model?: string): Promise<void> => writeFile(configPath, JSON.stringify({
-        version: 1,
+        version: 2,
         stateBaseDir: join(directory, "state"),
-        artifactBaseDir: join(directory, "artifacts"),
         providers: {
           claude: { enabled: false },
           codex: { enabled: false },
@@ -208,17 +396,16 @@ describe("cli", () => {
         env: {} as NodeJS.ProcessEnv
       });
       const invalid = JSON.parse(invalidOutput.join(""));
-      expect(invalidCode).toBe(1);
-      expect(invalid.catalogs).toMatchObject({ source: "live", ready: false });
-      expect(invalid.providers).toEqual(expect.arrayContaining([
-        expect.objectContaining({
-          provider: "grok",
-          requestedModel: "invalid",
-          requestEligibility: "blocked",
-          summary: "blocked (invalid requested model)",
-          nextStep: expect.stringContaining("providers.grok.model")
-        })
-      ]));
+      expect(invalidCode).toBe(2);
+      expect(invalid).toMatchObject({
+        ok: false,
+        status: "runtime_error",
+        config: {
+          valid: false,
+          error: expect.stringContaining("providers.grok.model is unsupported")
+        },
+        warnings: [expect.stringContaining("providers.grok.model is unsupported")]
+      });
 
       await writeConfig();
       const defaultOutput: string[] = [];
@@ -628,9 +815,9 @@ describe("cli", () => {
 
   it("scopes one-shot discovery to the explicitly selected provider", () => {
     const config = normalizeGatewayConfig({
-      version: 1,
+      version: 2,
       providers: {
-        codex: { enabled: true, model: "gpt-test" },
+        codex: { enabled: true },
         claude: { enabled: true },
         grok: { enabled: true },
         agy: { enabled: true }
@@ -649,20 +836,46 @@ describe("cli", () => {
   });
 
   it("adds the exact Grok X opt-in only to the scoped one-shot config", () => {
-    const config = normalizeGatewayConfig({ tools: { enabled: [], disabled: [] } });
+    const config = normalizeGatewayConfig({
+      version: 2,
+      tools: { experimental: [], disabled: [] }
+    });
 
-    const scoped = providerScopedConfig(config, "grok", undefined, undefined, "grok.x_search");
+    const scoped = providerScopedConfig(config, "grok", "cli-model", "low", "grok.x_search");
 
-    expect(scoped.tools.enabled).toContain("grok.x_search");
-    expect(config.tools.enabled).not.toContain("grok.x_search");
+    expect(scoped.tools.experimental).toContain("grok.x_search");
+    expect(scoped.providers.grok.model).toBeUndefined();
+    expect(scoped.providers.grok.effort).toBeUndefined();
+    expect(config.tools.experimental).not.toContain("grok.x_search");
+  });
+
+  it("rejects explicit model controls on provider-default Grok X search", async () => {
+    const stdout: string[] = [];
+    const code = await main([
+      "run", "--provider", "grok", "--operation", "grok.x_search", "--model", "grok-test"
+    ], {
+      stdout: text => stdout.push(text),
+      stderr: () => undefined,
+      env: {} as NodeJS.ProcessEnv,
+      stdin: async () => "from:OpenAI"
+    });
+
+    expect(code).toBe(2);
+    expect(JSON.parse(stdout.join(""))).toMatchObject({
+      operation: "grok_x_search",
+      provider: "grok",
+      ok: false,
+      code: "unsupported_field",
+      message: expect.stringContaining("provider default")
+    });
   });
 
   it("does not turn stable media operations into config opt-ins", () => {
-    const config = normalizeGatewayConfig({ tools: { enabled: [], disabled: [] } });
+    const config = normalizeGatewayConfig({ tools: { experimental: [], disabled: [] } });
 
     const scoped = providerScopedConfig(config, "grok", undefined, undefined, "grok.generate_video");
 
-    expect(scoped.tools.enabled).toEqual([]);
+    expect(scoped.tools.experimental).toEqual([]);
   });
 
   it("unwraps canonical compact tool text when structuredContent is absent", () => {
@@ -726,8 +939,7 @@ describe("cli", () => {
       const configPath = join(directory, "config.json");
       await writeFile(configPath, JSON.stringify({
         version: 1,
-        stateBaseDir: fixture.directory,
-        artifactBaseDir: join(directory, "artifacts")
+        stateBaseDir: fixture.directory
       }), "utf8");
       const jsonOutput: string[] = [];
       await main(["doctor", "--json", "--config", configPath], {
@@ -774,7 +986,7 @@ describe("cli", () => {
 
       expect(first).toBe(0);
       expect(second).toBe(0);
-      expect(JSON.parse(await readFile(path, "utf8"))).toEqual({ version: 1 });
+      expect(JSON.parse(await readFile(path, "utf8"))).toEqual({ version: 2 });
       expect(stdout.join("")).toContain("already exists");
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -882,6 +1094,22 @@ describe("cli", () => {
     expect(code).toBe(0);
     expect(stdout).toEqual([]);
     expect(events).toEqual(["stdout:0"]);
+  });
+
+  it("does not treat a bare --config as an MCP startup option", async () => {
+    const stderr: string[] = [];
+    const loadConfig = vi.fn();
+    const code = await main(["--config", "/tmp/gateway.json"], {
+      stdout: () => undefined,
+      stderr: text => stderr.push(text),
+      env: {} as NodeJS.ProcessEnv
+    }, {
+      loadConfig
+    });
+
+    expect(code).toBe(2);
+    expect(stderr.join("")).toContain("Unknown command: --config");
+    expect(loadConfig).not.toHaveBeenCalled();
   });
 
   it("treats a symlinked argv path as the CLI entrypoint", async () => {

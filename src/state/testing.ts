@@ -24,26 +24,18 @@ export function createFixtureDirectory(): string {
   return directory;
 }
 
-export function openFixtureStateStore(options: {
-  gatewayOwnedRootKinds?: readonly ("debug" | "residual")[];
-} = {}) {
+export function openFixtureStateStore() {
   const directory = createFixtureDirectory();
   const databasePath = join(directory, "state", "state.sqlite");
   const backupDirectory = join(directory, "backups");
-  const gatewayOwnedRoots = (options.gatewayOwnedRootKinds ?? []).map(kind => ({
-    kind,
-    path: join(directory, kind)
-  }));
   let now = NOW;
   const store = StateStore.open({
     path: databasePath,
     backupDirectory,
-    gatewayOwnedRoots,
     clock: () => new Date(now)
   });
   return {
     directory: join(directory, "state"), databasePath, backupDirectory,
-    gatewayOwnedRoots: [{ kind: "backup" as const, path: backupDirectory }, ...gatewayOwnedRoots],
     store,
     setNow: (value: string) => { now = value; },
     close: () => {
@@ -125,129 +117,6 @@ export function seedBackupCanaries(databasePath: string): void {
     database.prepare(
       "INSERT INTO artifacts(manifest_id, job_id, manifest_json, retention_class, purge_state) VALUES (?, ?, ?, ?, ?)"
     ).run("artifact-1", "job-backup", JSON.stringify({ body: "CANARY_ARTIFACT_BODY" }), "default", "not_required");
-  } finally {
-    database.close();
-  }
-}
-
-export function seedBindingDependents(databasePath: string, jobId: string): void {
-  const database = new DatabaseSync(databasePath);
-  try {
-    database.exec("PRAGMA foreign_keys = ON");
-    database.prepare("INSERT INTO job_events(job_id, sequence, event_json) VALUES (?, 1, '{}')").run(jobId);
-    database.prepare(`
-      INSERT INTO artifacts(manifest_id, job_id, manifest_json, retention_class, purge_state)
-      VALUES ('binding-artifact', ?, '{}', 'default', 'complete')
-    `).run(jobId);
-    database.prepare(`
-      INSERT INTO purge_audit(job_id, state, details_json, updated_at)
-      VALUES (?, 'complete', '{}', ?)
-    `).run(jobId, NOW);
-  } finally {
-    database.close();
-  }
-}
-
-export function updateJobSafetyState(
-  databasePath: string,
-  jobId: string,
-  values: {
-    state?: string;
-    leaseOwner?: string | null;
-    leaseExpiresAt?: string | null;
-    spawnIntentAt?: string | null;
-  }
-): void {
-  const database = new DatabaseSync(databasePath);
-  try {
-    database.prepare(`
-      UPDATE jobs SET state = COALESCE(?, state), lease_owner = ?, lease_expires_at = ?, spawn_intent_at = ?
-      WHERE job_id = ?
-    `).run(
-      values.state ?? null,
-      values.leaseOwner ?? null,
-      values.leaseExpiresAt ?? null,
-      values.spawnIntentAt ?? null,
-      jobId
-    );
-  } finally {
-    database.close();
-  }
-}
-
-export function seedPruneSafetyEvidence(
-  databasePath: string,
-  jobId: string,
-  suffix: string,
-  values: {
-    lockQuarantined?: 0 | 1;
-    artifactState?: string;
-    auditState?: string;
-  }
-): void {
-  const database = new DatabaseSync(databasePath);
-  try {
-    database.exec("PRAGMA foreign_keys = ON");
-    if (values.lockQuarantined !== undefined) {
-      database.prepare(`
-        INSERT INTO resource_locks(resource_type, resource_key, job_id, fence, quarantined)
-        VALUES ('workspace', ?, ?, 1, ?)
-      `).run(`lock-${suffix}`, jobId, values.lockQuarantined);
-    }
-    if (values.artifactState !== undefined) {
-      database.prepare(`
-        INSERT INTO artifacts(manifest_id, job_id, manifest_json, retention_class, purge_state)
-        VALUES (?, ?, '{}', 'default', ?)
-      `).run(`artifact-${suffix}`, jobId, values.artifactState);
-    }
-    if (values.auditState !== undefined) {
-      database.prepare(`
-        INSERT INTO purge_audit(job_id, state, details_json, updated_at)
-        VALUES (?, ?, '{}', ?)
-      `).run(jobId, values.auditState, NOW);
-    }
-  } finally {
-    database.close();
-  }
-}
-
-export function seedNullPurgeState(
-  databasePath: string,
-  jobId: string,
-  target: "artifact" | "audit"
-): void {
-  const database = new DatabaseSync(databasePath);
-  try {
-    if (target === "artifact") {
-      database.exec(`
-        DROP TABLE artifacts;
-        CREATE TABLE artifacts(
-          manifest_id TEXT PRIMARY KEY,
-          job_id TEXT,
-          manifest_json TEXT NOT NULL,
-          retention_class TEXT NOT NULL,
-          purge_state TEXT
-        );
-      `);
-      database.prepare(`
-        INSERT INTO artifacts(manifest_id, job_id, manifest_json, retention_class, purge_state)
-        VALUES ('artifact-null', ?, '{}', 'default', NULL)
-      `).run(jobId);
-    } else {
-      database.exec(`
-        DROP TABLE purge_audit;
-        CREATE TABLE purge_audit(
-          job_id TEXT PRIMARY KEY,
-          state TEXT,
-          details_json TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        );
-      `);
-      database.prepare(`
-        INSERT INTO purge_audit(job_id, state, details_json, updated_at)
-        VALUES (?, NULL, '{}', ?)
-      `).run(jobId, NOW);
-    }
   } finally {
     database.close();
   }

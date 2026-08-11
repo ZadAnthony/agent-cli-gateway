@@ -68,7 +68,7 @@ async function fixtureServices(options: {
   experimentalOptIns?: string[];
 } = {}): Promise<ControlToolServices> {
   const config = normalizeGatewayConfig({
-    tools: { enabled: options.experimentalOptIns ?? [], disabled: [] }
+    tools: { experimental: options.experimentalOptIns ?? [], disabled: [] }
   });
   const discovery = new DiscoveryManager({
     runner: options.runner ?? fixtureRunner(),

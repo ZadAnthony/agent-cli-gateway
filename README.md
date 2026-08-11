@@ -12,7 +12,7 @@ provider does not prevent the others from working. The Gateway does not require
 its own API keys, provider mapping, model configuration, or routing file for the
 normal path.
 
-> Status: experimental `0.1.2`. The first supported release target is macOS.
+> Status: experimental `0.2.0`. The first supported release target is macOS.
 > Current live provider evidence is from macOS arm64. Linux is CI-only, and
 > Windows is not supported.
 
@@ -36,7 +36,7 @@ Add this fixed server definition to your MCP client:
   "mcpServers": {
     "agent-cli-gateway": {
       "command": "npx",
-      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz"]
+      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz"]
     }
   }
 }
@@ -49,7 +49,7 @@ upgrade.
 Then check readiness:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz' doctor
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz' doctor
 ```
 
 `doctor` reports each provider independently and gives an install, login, or
@@ -154,22 +154,37 @@ provider account, CLI version, model, or upstream service is available.
 
 For `grok.x_search`, `read_only` describes the business operation: the Gateway
 does not treat it as a workspace or external business write. It does not mean
-provider-local zero persistence. Grok CLI creates a local session trace, whose
-location, contents, and lifecycle are controlled by that CLI; the Gateway reads
-the trace only to verify native X-search evidence. Uninstalling the Gateway does
-not delete provider-owned local data. Exact X search runs the provider process
-from a private Gateway-owned context directory rather than the canonical caller
-workspace; the caller cwd remains part of the request identity, but it is not
-the provider process cwd. The Gateway fails closed if the isolated directory is
-equal to or nested within the caller workspace. This cwd separation is not an
-OS sandbox and does not prove that global or provider-defined ancestor context
-is absent. Exact-operation tool allow/deny rules plus persisted-trace
-verification remain the fail-closed evidence boundary. If the first persisted
-trace contains zero native X-search calls and the original timeout still has
-positive time remaining, the Gateway may retry once with a fresh provider
-session. A successful retry includes the public
-`grok_x_search_native_retry` warning. Other trace, protocol, source, or process
-failures are not retried.
+provider-local zero persistence. Grok CLI may create a local session trace,
+whose location, contents, and lifecycle are controlled by that CLI. An optional
+maintainer-only parser can inspect that provider data, but it does not
+participate in normal compatibility success. Uninstalling the Gateway does not
+delete provider-owned local data.
+
+X search is Experimental and is registered only by the exact normalized
+`grok.x_search` opt-in. Each invocation uses a fresh Gateway-issued session and
+runs the provider from a private Gateway-owned context directory rather than
+the canonical caller workspace; the caller cwd remains part of request identity,
+but is not the provider process cwd. The Gateway fails closed if the isolated
+directory is equal to or nested within the caller workspace. This cwd
+separation is not an OS sandbox and does not prove that global or
+provider-defined ancestor context is absent.
+The operation uses the provider default model; configured or per-call model and
+effort preferences do not become X-search success gates. A provider session is
+published for continuation only when the output echoes the same bound session
+id. Valid direct structured output without a session id succeeds without
+creating a verified continuation identity.
+
+Compatibility success validates the bound query and limit, a non-empty closed
+structured result, and unique HTTPS X status URLs at the Gateway boundary. The
+provider must exit zero before the configured timeout and output cap; nonzero
+exit, timeout, or output overflow fails the operation. Compatibility does not
+pin a provider `--model`, use private trace/fan-out/capacity evidence as a
+normal success gate, or retry from trace contents. Runtime version/SHA drift is
+a structured warning in compatibility mode. The Grok CLI `0.2.106`
+qualification baseline belongs to compatibility X search only: strict product X
+search is currently unavailable because it has no independent accepted strict
+evidence. This is high-availability boundary validation, not end-to-end native
+provenance.
 
 ### Grok and Codex media
 
@@ -210,10 +225,10 @@ printf '%s\n' 'a minimal cobalt app icon' | agent-cli-gateway run \
 - Provider CLIs may send prompts and workspace context to their own provider
   services under those providers' terms.
 - SQLite can contain normalized job arguments, including prompt material,
-  routes, sessions, and events. Gateway artifacts are also stored locally.
-- There is currently no automatic age-based deletion for primary job, session,
-  or artifact state. Stop the Gateway before manually removing its state and
-  artifact directories. Bounded policy-denial date buckets are opportunistically
+  routes, sessions, and events.
+- There is currently no automatic age-based deletion for primary job or session
+  state. Stop the Gateway before manually removing its state directory. Bounded
+  policy-denial date buckets are opportunistically
   pruned on the next denial record, not by a wall-clock scheduler.
 - Antigravity is host-privileged. Workspace trust is not a sandbox.
 - **Sensitive and restricted execution is Gated** on the default product path.
@@ -231,19 +246,19 @@ enough to stop using the Gateway.
 For a global installation:
 
 ```bash
-npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz'
+npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz'
 npm uninstall -g agent-cli-gateway
 ```
 
-Uninstalling the npm package does not delete Gateway state, artifacts, provider
-CLI sessions, or provider-service data.
+Uninstalling the npm package does not delete Gateway state, provider CLI
+sessions, or provider-service data.
 
 ## Troubleshooting
 
 Start with:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.1.2/agent-cli-gateway-0.1.2.tgz' doctor
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz' doctor
 ```
 
 Common cases:

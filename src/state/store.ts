@@ -1,10 +1,9 @@
-import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
-  chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
-  readFileSync, realpathSync, unlinkSync, writeSync
+  chmodSync, mkdirSync, unlinkSync
 } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync as DatabaseSyncType, StatementSync } from "node:sqlite";
 
 import {
@@ -48,12 +47,6 @@ const ROUTE_PLAN_LIFETIME_MS = 5 * 60 * 1000;
 const TRUSTED_DURABLE_ROUTE_PLAN_STORES = new WeakSet<object>();
 const ALLOWED_PRAGMAS = new Set(["journal_mode", "foreign_keys", "busy_timeout", "secure_delete"]);
 const TOKEN = /^[A-Za-z0-9._:-]{1,256}$/u;
-const HMAC_HEX = /^[a-f0-9]{64}$/u;
-const PURGE_KEY_BYTES = 32;
-const PURGE_SALT_BYTES = 16;
-const MAX_PURGE_PROOFS = 256;
-const MAX_PURGE_PROOF_BYTES = 1024 * 1024;
-const MAX_PURGE_PROOF_LENGTHS = 64;
 const JOB_STATES = new Set([
   "queued", "dispatching", "running", "waiting_for_approval", "cancelling",
   "succeeded", "failed", "cancelled", "incompatible", "orphan_process_unknown"
@@ -77,7 +70,6 @@ export type StateStoreErrorCode =
   | "invalid_lease_ttl"
   | "stale_lease"
   | "post_commit_failure"
-  | "purge_invalid"
   | "transaction_closed"
   | "store_closed";
 
@@ -93,14 +85,7 @@ export interface StateStoreOpenOptions {
   busyTimeoutMs?: number;
   backupDirectory?: string;
   backupCanaries?: readonly string[];
-  gatewayOwnedRoots?: readonly GatewayOwnedRoot[];
-  purgeInspectionKeyPath?: string;
   clock?: () => Date;
-}
-
-export interface GatewayOwnedRoot {
-  kind: "backup" | "debug" | "residual";
-  path: string;
 }
 
 export interface StateRoutePlanAuthorityOptions {
@@ -142,28 +127,6 @@ export interface JobRecord {
   routeDecisionId?: string;
   createdAt: string;
   updatedAt: string;
-}
-
-export type SensitivePurgeState = "pending" | "complete" | "residual";
-
-export interface SensitivePurgeRecord {
-  jobId: string;
-  purgeState: SensitivePurgeState;
-  phase: "purging" | "checkpoint" | "complete" | "residual";
-  manifestIds: string[];
-  inspectionProof?: SensitiveInspectionProofSet;
-}
-
-export interface SensitiveInspectionProof {
-  byteLength: number;
-  digest: string;
-}
-
-export interface SensitiveInspectionProofSet {
-  proofVersion: 1;
-  keyId: string;
-  salt: string;
-  proofs: readonly SensitiveInspectionProof[];
 }
 
 export interface WalCheckpointResult {
@@ -224,7 +187,6 @@ export interface BindRouteAndCreateJobResult {
 export interface StateTransaction extends LeaseTransaction {
   bindRouteAndCreateJob(input: BindRouteAndCreateJobInput): BindRouteAndCreateJobResult;
   createIdempotentJob(input: CreateJobInput): CreateJobResult;
-  markSensitivePurgePending(jobId: string): void;
   assertLease(lease: Lease): void;
   onCommit(hook: () => void): void;
   onRollback(hook: () => void): void;
@@ -365,181 +327,6 @@ function decodeJsonObject(text: unknown, field: string): Record<string, JsonValu
     throw new StateStoreError("state_corrupt", `${field} must be an object`);
   }
   return value;
-}
-
-function collectJsonStrings(value: JsonValue, output: Set<string>): void {
-  if (typeof value === "string") {
-    if (value.length > 0) output.add(value);
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) collectJsonStrings(item, output);
-    return;
-  }
-  if (value && typeof value === "object") {
-    for (const item of Object.values(value)) collectJsonStrings(item, output);
-  }
-}
-
-function collectEventPayloadStrings(value: JsonValue, output: Set<string>): void {
-  if (!value || Array.isArray(value) || typeof value !== "object") {
-    collectJsonStrings(value, output);
-    return;
-  }
-  for (const [key, item] of Object.entries(value)) {
-    if (key === "type" || key === "status" || key === "id" || key === "sequence") continue;
-    collectJsonStrings(item, output);
-  }
-}
-
-function secureCanonicalRoot(root: GatewayOwnedRoot, create: boolean): GatewayOwnedRoot {
-  if (!root || !["backup", "debug", "residual"].includes(root.kind) ||
-      typeof root.path !== "string" || !isAbsolute(root.path)) {
-    throw new StateStoreError("purge_invalid", "invalid authoritative inspection roots");
-  }
-  const path = resolve(root.path);
-  if (create) mkdirSync(path, { recursive: true, mode: 0o700 });
-  const metadata = lstatSync(path);
-  if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
-    throw new StateStoreError("purge_invalid", "invalid authoritative inspection roots");
-  }
-  chmodSync(path, 0o700);
-  return Object.freeze({ kind: root.kind, path: realpathSync(path) });
-}
-
-function canonicalRootSet(roots: readonly GatewayOwnedRoot[], create: boolean): readonly GatewayOwnedRoot[] {
-  if (!Array.isArray(roots)) throw new StateStoreError("purge_invalid", "invalid authoritative inspection roots");
-  const normalized = roots.map(root => secureCanonicalRoot(root, create));
-  if (new Set(normalized.map(root => root.path)).size !== normalized.length ||
-      new Set(normalized.map(root => `${root.kind}:${root.path}`)).size !== normalized.length) {
-    throw new StateStoreError("purge_invalid", "invalid authoritative inspection roots");
-  }
-  return Object.freeze(normalized.sort((left, right) =>
-    left.kind.localeCompare(right.kind) || left.path.localeCompare(right.path)
-  ));
-}
-
-function pinPurgeRoots(roots: readonly GatewayOwnedRoot[]): ReadonlyMap<string, number> {
-  const descriptors = new Map<string, number>();
-  try {
-    for (const root of roots) {
-      const descriptor = openSync(
-        root.path,
-        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
-      );
-      try {
-        const pinned = fstatSync(descriptor);
-        const current = lstatSync(root.path);
-        if (!pinned.isDirectory() || current.isSymbolicLink() || !current.isDirectory() ||
-            pinned.dev !== current.dev || pinned.ino !== current.ino) {
-          throw new StateStoreError("purge_invalid", "invalid authoritative inspection roots");
-        }
-        descriptors.set(root.path, descriptor);
-      } catch (error) {
-        closeSync(descriptor);
-        throw error;
-      }
-    }
-    return descriptors;
-  } catch (error) {
-    for (const descriptor of descriptors.values()) {
-      try { closeSync(descriptor); } catch { /* retain the original validation error */ }
-    }
-    throw new StateStoreError("purge_invalid", "invalid authoritative inspection roots", { cause: error });
-  }
-}
-
-function loadOrCreatePurgeKey(path: string): Buffer {
-  if (!isAbsolute(path)) throw new StateStoreError("purge_invalid", "invalid purge inspection key path");
-  const canonical = resolve(path);
-  mkdirSync(dirname(canonical), { recursive: true, mode: 0o700 });
-  let descriptor: number | undefined;
-  try {
-    descriptor = openSync(canonical, "wx", 0o600);
-    const key = randomBytes(PURGE_KEY_BYTES);
-    writeSync(descriptor, key);
-    fsyncSync(descriptor);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-  } finally {
-    if (descriptor !== undefined) closeSync(descriptor);
-  }
-  const metadata = lstatSync(canonical);
-  if (metadata.isSymbolicLink() || !metadata.isFile()) {
-    throw new StateStoreError("purge_invalid", "invalid purge inspection key path");
-  }
-  chmodSync(canonical, 0o600);
-  const key = readFileSync(canonical);
-  if (key.byteLength !== PURGE_KEY_BYTES) throw new StateStoreError("purge_invalid", "invalid purge inspection key");
-  return key;
-}
-
-function proofDigest(key: Buffer, salt: Buffer, bytes: Uint8Array): string {
-  return createHmac("sha256", key).update(salt).update(Uint8Array.of(0)).update(bytes).digest("hex");
-}
-
-function createInspectionProof(values: ReadonlySet<string>, key: Buffer, keyId: string): SensitiveInspectionProofSet {
-  const buffers = [...values].map(value => Buffer.from(value, "utf8"));
-  if (buffers.length === 0 || buffers.length > MAX_PURGE_PROOFS ||
-      buffers.some(value => value.byteLength === 0 || value.byteLength > MAX_PURGE_PROOF_BYTES) ||
-      new Set(buffers.map(value => value.byteLength)).size > MAX_PURGE_PROOF_LENGTHS) {
-    throw new StateStoreError("purge_invalid", "sensitive purge inspection material exceeds proof bounds");
-  }
-  const salt = randomBytes(PURGE_SALT_BYTES);
-  const proofs = buffers.map(bytes => ({
-    byteLength: bytes.byteLength,
-    digest: proofDigest(key, salt, bytes)
-  }));
-  const deduplicated = [...new Map(proofs.map(proof => [`${proof.byteLength}:${proof.digest}`, proof])).values()];
-  return Object.freeze({
-    proofVersion: 1 as const,
-    keyId,
-    salt: salt.toString("hex"),
-    proofs: Object.freeze(deduplicated)
-  });
-}
-
-function parseInspectionProof(details: Record<string, JsonValue>, expectedKeyId: string): SensitiveInspectionProofSet | undefined {
-  if (details.proofVersion === undefined && details.proofs === undefined && details.salt === undefined && details.keyId === undefined) {
-    return undefined;
-  }
-  if (details.proofVersion !== 1 || details.keyId !== expectedKeyId || typeof details.salt !== "string" ||
-      !/^[a-f0-9]{32}$/u.test(details.salt) || !Array.isArray(details.proofs) ||
-      details.proofs.length === 0 || details.proofs.length > MAX_PURGE_PROOFS) {
-    throw new StateStoreError("purge_invalid", "invalid durable purge inspection proof");
-  }
-  const proofs = details.proofs.map(value => {
-    if (!value || Array.isArray(value) || typeof value !== "object" ||
-        Object.keys(value).some(key => key !== "byteLength" && key !== "digest") ||
-        !Number.isInteger(value.byteLength) || Number(value.byteLength) <= 0 ||
-        Number(value.byteLength) > MAX_PURGE_PROOF_BYTES || typeof value.digest !== "string" ||
-        !HMAC_HEX.test(value.digest)) {
-      throw new StateStoreError("purge_invalid", "invalid durable purge inspection proof");
-    }
-    return { byteLength: Number(value.byteLength), digest: value.digest };
-  });
-  if (new Set(proofs.map(proof => proof.byteLength)).size > MAX_PURGE_PROOF_LENGTHS ||
-      new Set(proofs.map(proof => `${proof.byteLength}:${proof.digest}`)).size !== proofs.length) {
-    throw new StateStoreError("purge_invalid", "invalid durable purge inspection proof");
-  }
-  return Object.freeze({
-    proofVersion: 1 as const,
-    keyId: expectedKeyId,
-    salt: details.salt,
-    proofs: Object.freeze(proofs)
-  });
-}
-
-function purgeDetails(phase: SensitivePurgeRecord["phase"], proof?: SensitiveInspectionProofSet): Record<string, unknown> {
-  return {
-    phase,
-    ...(proof ? {
-      proofVersion: proof.proofVersion,
-      keyId: proof.keyId,
-      salt: proof.salt,
-      proofs: proof.proofs
-    } : {})
-  };
 }
 
 function freezeCopy<T>(value: T): T {
@@ -823,26 +610,6 @@ class StateTransactionImpl implements StateTransaction {
       throw new StateStoreError("route_binding_incomplete");
     }
     return this.#insertJob(input);
-  }
-
-  markSensitivePurgePending(jobId: string): void {
-    this.assertActive();
-    requireInputToken(jobId, "jobId");
-    const eligible = this.database.prepare(`
-      SELECT EXISTS(
-        SELECT 1 FROM jobs j JOIN job_payloads p ON p.job_id = j.job_id
-        WHERE j.job_id = ? AND j.state IN ('succeeded', 'failed', 'cancelled', 'incompatible')
-          AND p.sensitivity IN ('sensitive', 'restricted')
-      ) AS eligible
-    `).get(jobId) as { eligible: number };
-    if (!eligible.eligible) throw new StateStoreError("purge_invalid", "job is not eligible for sensitive purge");
-    this.database.prepare(`
-      INSERT INTO purge_audit(job_id, state, details_json, updated_at)
-      VALUES (?, 'pending', '{"phase":"purging"}', ?)
-      ON CONFLICT(job_id) DO UPDATE SET state = 'pending', details_json = excluded.details_json,
-        updated_at = excluded.updated_at
-    `).run(jobId, this.routeTransactionNow);
-    this.database.prepare("UPDATE artifacts SET purge_state = 'pending' WHERE job_id = ?").run(jobId);
   }
 
   #createBoundJob(input: BoundCreateJobInput): CreateJobResult {
@@ -1210,7 +977,6 @@ function publicTransactionFacade(transaction: StateTransactionImpl): StateTransa
   return Object.freeze(Object.assign(Object.create(null) as StateTransaction, {
     bindRouteAndCreateJob: (input: BindRouteAndCreateJobInput) => transaction.bindRouteAndCreateJob(input),
     createIdempotentJob: (input: CreateJobInput) => transaction.createIdempotentJob(input),
-    markSensitivePurgePending: (jobId: string) => transaction.markSensitivePurgePending(jobId),
     acquireLease: (name: string, owner: string, ttlMs: number) => transaction.acquireLease(name, owner, ttlMs),
     renewLease: (lease: Lease, ttlMs: number) => transaction.renewLease(lease, ttlMs),
     releaseLease: (lease: Lease) => transaction.releaseLease(lease),
@@ -1223,20 +989,15 @@ function publicTransactionFacade(transaction: StateTransactionImpl): StateTransa
 export class StateStore implements DurableRoutePlanRepository {
   readonly storageKind = "durable" as const;
   readonly leases: LeaseRepository;
-  private readonly purgeRootDescriptors: ReadonlyMap<string, number>;
   private inTransaction = false;
   private closed = false;
 
   private constructor(
     private readonly database: DatabaseSyncType,
     private readonly clock: () => Date,
-    readonly databasePath: string,
-    private readonly purgeKey: Buffer,
-    private readonly purgeKeyId: string,
-    private readonly purgeRoots: readonly GatewayOwnedRoot[]
+    readonly databasePath: string
   ) {
     this.leases = new LeaseRepository(this);
-    this.purgeRootDescriptors = pinPurgeRoots(purgeRoots);
   }
 
   static open(options: StateStoreOpenOptions): StateStore {
@@ -1249,18 +1010,11 @@ export class StateStore implements DurableRoutePlanRepository {
     mkdirSync(parent, { recursive: true, mode: 0o700 });
     chmodSync(parent, 0o700);
     const database = new DatabaseSync(databasePath);
-    let purgeKey: Buffer | undefined;
     try {
       const clock = options.clock ?? (() => new Date());
       const now = clock();
       if (!(now instanceof Date) || !Number.isFinite(now.getTime())) throw new StateStoreError("state_corrupt", "invalid store clock");
       const backupDirectory = resolve(options.backupDirectory ?? join(parent, "backups"));
-      const purgeRoots = canonicalRootSet([
-        { kind: "backup", path: backupDirectory },
-        ...(options.gatewayOwnedRoots ?? [])
-      ], true);
-      purgeKey = loadOrCreatePurgeKey(resolve(options.purgeInspectionKeyPath ?? join(parent, "purge-inspection.key")));
-      const purgeKeyId = `sha256:${createHash("sha256").update(purgeKey).digest("hex")}`;
       chmodSync(databasePath, 0o600);
       database.exec(`
         PRAGMA foreign_keys = ON;
@@ -1276,9 +1030,8 @@ export class StateStore implements DurableRoutePlanRepository {
         validateState: version => validateStateDatabase(database, version)
       });
       pruneBackups(backupDirectory, now);
-      return new StateStore(database, clock, databasePath, purgeKey, purgeKeyId, purgeRoots);
+      return new StateStore(database, clock, databasePath);
     } catch (error) {
-      purgeKey?.fill(0);
       try { database.close(); } catch { /* retain the original initialization error */ }
       throw error;
     }
@@ -1491,218 +1244,6 @@ export class StateStore implements DurableRoutePlanRepository {
     return this.runTransaction(transaction => transaction["getRouteDecisionRecord"](routeDecisionId));
   }
 
-  configuredPurgeInspectionRoots(): readonly GatewayOwnedRoot[] {
-    this.assertOpen();
-    return this.purgeRoots.map(root => ({ ...root }));
-  }
-
-  assertAuthoritativePurgeInspectionRoots(roots: readonly GatewayOwnedRoot[]): readonly GatewayOwnedRoot[] {
-    this.assertOpen();
-    let actual: readonly GatewayOwnedRoot[];
-    try {
-      actual = canonicalRootSet(roots, false);
-      const current = canonicalRootSet(this.purgeRoots, false);
-      for (const root of current) {
-        const descriptor = this.purgeRootDescriptors.get(root.path);
-        const pinned = descriptor === undefined ? undefined : fstatSync(descriptor);
-        const currentMetadata = lstatSync(root.path);
-        if (!pinned || pinned.dev !== currentMetadata.dev || pinned.ino !== currentMetadata.ino) {
-          throw new StateStoreError("purge_invalid", "invalid authoritative inspection roots");
-        }
-      }
-    } catch (error) {
-      throw new StateStoreError("purge_invalid", "invalid authoritative inspection roots", { cause: error });
-    }
-    const expectedIdentity = this.purgeRoots.map(root => `${root.kind}:${root.path}`);
-    const actualIdentity = actual.map(root => `${root.kind}:${root.path}`);
-    if (JSON.stringify(actualIdentity) !== JSON.stringify(expectedIdentity)) {
-      throw new StateStoreError("purge_invalid", "invalid authoritative inspection roots");
-    }
-    return actual;
-  }
-
-  matchesSensitiveInspectionProof(bytes: Uint8Array, proof: SensitiveInspectionProofSet): boolean {
-    this.assertOpen();
-    const parsed = parseInspectionProof(purgeDetails("checkpoint", proof) as Record<string, JsonValue>, this.purgeKeyId);
-    if (!parsed) throw new StateStoreError("purge_invalid", "missing durable purge inspection proof");
-    const salt = Buffer.from(parsed.salt, "hex");
-    for (const item of parsed.proofs) {
-      if (item.byteLength > bytes.byteLength) continue;
-      for (let offset = 0; offset <= bytes.byteLength - item.byteLength; offset += 1) {
-        const candidate = bytes.subarray(offset, offset + item.byteLength);
-        if (proofDigest(this.purgeKey, salt, candidate) === item.digest) return true;
-      }
-    }
-    return false;
-  }
-
-  beginSensitivePurge(jobId: string, lease: Lease): SensitivePurgeRecord {
-    requireInputToken(jobId, "jobId");
-    if (lease.name !== `purge:${jobId}`) throw new StateStoreError("purge_invalid", "purge lease mismatch");
-    return this.runTransaction(transaction => {
-      transaction.assertLease(lease);
-      const job = this.database.prepare("SELECT state FROM jobs WHERE job_id = ?").get(jobId) as
-        | { state: string }
-        | undefined;
-      if (!job) throw new StateStoreError("purge_invalid", "purge job missing");
-      const existing = this.database.prepare("SELECT state, details_json FROM purge_audit WHERE job_id = ?").get(jobId) as
-        | { state: string; details_json: string }
-        | undefined;
-      if (!existing) {
-        const payload = this.database.prepare(`
-          SELECT COUNT(*) AS count,
-            SUM(CASE WHEN sensitivity IN ('sensitive', 'restricted') THEN 0 ELSE 1 END) AS invalid
-          FROM job_payloads WHERE job_id = ?
-        `).get(jobId) as { count: number; invalid: number | null };
-        if (!["succeeded", "failed", "cancelled", "incompatible"].includes(job.state) ||
-            payload.count < 1 || Number(payload.invalid ?? 0) !== 0) {
-          throw new StateStoreError("purge_invalid", "job is not eligible for sensitive purge");
-        }
-      }
-      const state: SensitivePurgeState = existing?.state === "complete" ? "complete" : "pending";
-      const existingDetails = existing ? decodeJsonObject(existing.details_json, "purge audit details") : undefined;
-      const existingPhase = existingDetails?.phase;
-      const phase: SensitivePurgeRecord["phase"] = state === "complete"
-        ? "complete"
-        : existingPhase === "checkpoint"
-          ? "checkpoint"
-          : "purging";
-      let inspectionProof = existingDetails ? parseInspectionProof(existingDetails, this.purgeKeyId) : undefined;
-      if (!inspectionProof && phase === "checkpoint") {
-        throw new StateStoreError("purge_invalid", "checkpoint purge is missing durable inspection proof");
-      }
-      if (!inspectionProof && phase === "purging") {
-        const inspectionValues = new Set<string>();
-        const payloadRows = this.database.prepare(
-          "SELECT payload_json AS value FROM job_payloads WHERE job_id = ?"
-        ).all(jobId) as Array<{ value: string }>;
-        for (const row of payloadRows) {
-          collectJsonStrings(decodeJson(row.value, "purge payload inspection material"), inspectionValues);
-        }
-        const eventRows = this.database.prepare(
-          "SELECT event_json AS value FROM job_events WHERE job_id = ?"
-        ).all(jobId) as Array<{ value: string }>;
-        for (const row of eventRows) {
-          collectEventPayloadStrings(decodeJson(row.value, "purge event inspection material"), inspectionValues);
-        }
-        inspectionProof = createInspectionProof(inspectionValues, this.purgeKey, this.purgeKeyId);
-      }
-      if (state === "pending") {
-        const pendingDetails = encodeJsonObject(purgeDetails(phase, inspectionProof), "purge audit details");
-        this.database.prepare(`
-          INSERT INTO purge_audit(job_id, state, details_json, updated_at)
-          VALUES (?, 'pending', ?, ?)
-          ON CONFLICT(job_id) DO UPDATE SET state = 'pending', details_json = excluded.details_json,
-            updated_at = excluded.updated_at
-        `).run(jobId, pendingDetails, transaction.routeTransactionNow);
-        this.database.prepare("UPDATE artifacts SET purge_state = 'pending' WHERE job_id = ?").run(jobId);
-      }
-      const rows = this.database.prepare(
-        "SELECT manifest_id FROM artifacts WHERE job_id = ? ORDER BY manifest_id"
-      ).all(jobId) as Array<{ manifest_id: string }>;
-      return {
-        jobId,
-        purgeState: state,
-        phase,
-        manifestIds: rows.map(row => requireToken(row.manifest_id, "manifestId")),
-        inspectionProof
-      };
-    });
-  }
-
-  deleteSensitivePurgeData(jobId: string, lease: Lease): void {
-    requireInputToken(jobId, "jobId");
-    if (lease.name !== `purge:${jobId}`) throw new StateStoreError("purge_invalid", "purge lease mismatch");
-    this.runTransaction(transaction => {
-      transaction.assertLease(lease);
-      const audit = this.database.prepare("SELECT details_json FROM purge_audit WHERE job_id = ?").get(jobId) as
-        | { details_json: string }
-        | undefined;
-      const details = audit ? decodeJsonObject(audit.details_json, "purge audit details") : undefined;
-      const proof = details ? parseInspectionProof(details, this.purgeKeyId) : undefined;
-      if (!proof) throw new StateStoreError("purge_invalid", "sensitive purge proof missing before deletion");
-      this.database.prepare("DELETE FROM job_payloads WHERE job_id = ?").run(jobId);
-      this.database.prepare("DELETE FROM job_events WHERE job_id = ?").run(jobId);
-      this.database.prepare("UPDATE artifacts SET manifest_json = '{}', purge_state = 'pending' WHERE job_id = ?")
-        .run(jobId);
-      this.database.prepare(`
-        INSERT INTO purge_audit(job_id, state, details_json, updated_at)
-        VALUES (?, 'pending', ?, ?)
-        ON CONFLICT(job_id) DO UPDATE SET state = 'pending', details_json = excluded.details_json,
-          updated_at = excluded.updated_at
-      `).run(jobId, encodeJsonObject(purgeDetails("checkpoint", proof), "purge audit details"), transaction.routeTransactionNow);
-    });
-  }
-
-  setSensitivePurgeState(jobId: string, state: SensitivePurgeState, lease: Lease): void {
-    requireInputToken(jobId, "jobId");
-    if ((state !== "pending" && state !== "residual") || lease.name !== `purge:${jobId}`) {
-      throw new StateStoreError("purge_invalid");
-    }
-    this.runTransaction(transaction => {
-      transaction.assertLease(lease);
-      const current = this.database.prepare("SELECT details_json FROM purge_audit WHERE job_id = ?").get(jobId) as
-        | { details_json: string }
-        | undefined;
-      const details = current ? decodeJsonObject(current.details_json, "purge audit details") : undefined;
-      const proof = details ? parseInspectionProof(details, this.purgeKeyId) : undefined;
-      if (!proof) throw new StateStoreError("purge_invalid", "sensitive purge proof missing");
-      const changed = changes(this.database.prepare(`
-        UPDATE purge_audit SET state = ?, details_json = ?, updated_at = ? WHERE job_id = ?
-      `), state, encodeJsonObject(purgeDetails(
-        details?.phase === "checkpoint" ? "checkpoint" : "purging",
-        proof
-      ), "purge audit details"), transaction.routeTransactionNow, jobId);
-      if (changed !== 1) throw new StateStoreError("purge_invalid", "purge audit missing");
-      this.database.prepare("UPDATE artifacts SET purge_state = ? WHERE job_id = ?").run(state, jobId);
-    });
-  }
-
-  completeSensitivePurge(jobId: string, lease: Lease): void {
-    requireInputToken(jobId, "jobId");
-    if (lease.name !== `purge:${jobId}`) throw new StateStoreError("purge_invalid", "purge lease mismatch");
-    this.runTransaction(transaction => {
-      transaction.assertLease(lease);
-      const unsafe = this.database.prepare(`
-        SELECT
-          EXISTS(SELECT 1 FROM job_payloads WHERE job_id = ?) AS has_payload,
-          EXISTS(SELECT 1 FROM job_events WHERE job_id = ?) AS has_events,
-          EXISTS(
-            SELECT 1 FROM artifacts
-            WHERE job_id = ? AND (manifest_json <> '{}' OR purge_state <> 'pending')
-          ) AS has_artifacts,
-          EXISTS(
-            SELECT 1 FROM purge_audit WHERE job_id = ? AND state <> 'pending'
-          ) AS invalid_audit
-      `).get(jobId, jobId, jobId, jobId) as {
-        has_payload: number; has_events: number; has_artifacts: number; invalid_audit: number;
-      };
-      if (unsafe.has_payload || unsafe.has_events || unsafe.has_artifacts || unsafe.invalid_audit) {
-        throw new StateStoreError("purge_invalid", "sensitive purge completion preconditions not met");
-      }
-      const changed = changes(this.database.prepare(`
-        UPDATE purge_audit SET state = 'complete', details_json = '{"phase":"complete"}', updated_at = ?
-        WHERE job_id = ?
-      `), transaction.routeTransactionNow, jobId);
-      if (changed !== 1) throw new StateStoreError("purge_invalid", "purge audit missing");
-      this.database.prepare("UPDATE artifacts SET purge_state = 'complete' WHERE job_id = ?").run(jobId);
-      if (!transaction.releaseLease(lease)) throw new StateStoreError("stale_lease");
-    });
-  }
-
-  getSensitivePurgeState(jobId: string): SensitivePurgeState | undefined {
-    requireInputToken(jobId, "jobId");
-    this.assertOpen();
-    const row = this.database.prepare("SELECT state FROM purge_audit WHERE job_id = ?").get(jobId) as
-      | { state: string }
-      | undefined;
-    if (!row) return undefined;
-    if (row.state !== "pending" && row.state !== "complete" && row.state !== "residual") {
-      throw new StateStoreError("state_corrupt", "invalid purge state");
-    }
-    return row.state;
-  }
-
   checkpointTruncate(): WalCheckpointResult {
     this.assertOpen();
     if (this.inTransaction) throw new StateStoreError("nested_transaction");
@@ -1731,66 +1272,6 @@ export class StateStore implements DurableRoutePlanRepository {
     });
   }
 
-  pruneRouteConsumptionMarkers(limit = 100): number {
-    if (!Number.isInteger(limit) || limit <= 0 || limit > 10_000) throw new RangeError("invalid marker prune limit");
-    return this.runTransaction(transaction => {
-      const graphs = this.database.prepare(`
-        SELECT c.route_plan_id, d.route_decision_id, j.job_id
-        FROM route_plan_consumptions c
-        JOIN route_decisions d ON d.route_plan_id = c.route_plan_id
-        JOIN jobs j ON j.route_decision_id = d.route_decision_id
-        WHERE c.retain_until_ms <= ?
-          AND j.state IN ('succeeded', 'failed', 'cancelled', 'incompatible')
-          AND j.state <> 'orphan_process_unknown'
-          AND j.lease_owner IS NULL
-          AND j.lease_expires_at IS NULL
-          AND j.spawn_intent_at IS NULL
-          AND NOT EXISTS (SELECT 1 FROM resource_locks l WHERE l.job_id = j.job_id)
-          AND NOT EXISTS (
-            SELECT 1 FROM artifacts a
-            WHERE a.job_id = j.job_id
-              AND (a.purge_state IS NULL OR a.purge_state NOT IN ('complete', 'not_required'))
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM artifacts a
-            WHERE a.job_id = j.job_id AND a.purge_state = 'complete'
-              AND NOT EXISTS (
-                SELECT 1 FROM purge_audit p WHERE p.job_id = j.job_id AND p.state = 'complete'
-              )
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM purge_audit p
-            WHERE p.job_id = j.job_id
-              AND (p.state IS NULL OR p.state NOT IN ('complete', 'not_required'))
-          )
-        ORDER BY c.retain_until_ms, c.route_plan_id
-        LIMIT ?
-      `).all(transaction.nowMs, limit) as Array<{
-        route_plan_id: string; route_decision_id: string; job_id: string;
-      }>;
-      for (const graph of graphs) {
-        this.database.prepare("DELETE FROM job_events WHERE job_id = ?").run(graph.job_id);
-        this.database.prepare("DELETE FROM resource_locks WHERE job_id = ?").run(graph.job_id);
-        this.database.prepare("DELETE FROM job_payloads WHERE job_id = ?").run(graph.job_id);
-        this.database.prepare("DELETE FROM artifacts WHERE job_id = ?").run(graph.job_id);
-        this.database.prepare("DELETE FROM purge_audit WHERE job_id = ?").run(graph.job_id);
-        this.database.prepare("DELETE FROM idempotency_keys WHERE job_id = ?").run(graph.job_id);
-        this.database.prepare("DELETE FROM jobs WHERE job_id = ?").run(graph.job_id);
-        this.database.prepare("DELETE FROM route_decisions WHERE route_decision_id = ?").run(graph.route_decision_id);
-        this.database.prepare("DELETE FROM route_plan_consumptions WHERE route_plan_id = ?").run(graph.route_plan_id);
-        this.database.prepare("DELETE FROM route_plans WHERE route_plan_id = ?").run(graph.route_plan_id);
-      }
-      changes(this.database.prepare(`
-        DELETE FROM idempotency_keys WHERE rowid IN (
-          SELECT rowid FROM idempotency_keys
-          WHERE route_decision_id IS NULL AND retain_until_ms <= ?
-          ORDER BY retain_until_ms, key LIMIT ?
-        )
-      `), transaction.nowMs, limit);
-      return graphs.length;
-    });
-  }
-
   close(): void {
     if (this.closed) return;
     if (this.inTransaction) throw new StateStoreError("nested_transaction", "cannot close during transaction");
@@ -1800,14 +1281,6 @@ export class StateStore implements DurableRoutePlanRepository {
     } catch (error) {
       closeError = error;
     }
-    for (const descriptor of this.purgeRootDescriptors.values()) {
-      try {
-        closeSync(descriptor);
-      } catch (error) {
-        closeError ??= error;
-      }
-    }
-    this.purgeKey.fill(0);
     this.closed = true;
     if (closeError) throw closeError;
   }

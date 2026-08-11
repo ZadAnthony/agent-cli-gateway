@@ -47,14 +47,13 @@ export class SessionService {
   }
 
   beginContinuation(gatewaySessionId: string): SessionContinuationLease {
-    const owner = `session:${randomUUID()}`;
-    return this.repository.acquireContinuation({ gatewaySessionId }, owner, this.continuationLeaseMs);
+    return this.repository.acquireContinuation({ gatewaySessionId }, randomUUID(), this.continuationLeaseMs);
   }
 
   beginContinueLatest(provider: ProviderId, workspaceIdentity: string): SessionContinuationLease {
     return this.repository.acquireContinuation(
       { provider, workspaceIdentity },
-      `session:${randomUUID()}`,
+      randomUUID(),
       this.continuationLeaseMs
     );
   }
@@ -67,11 +66,14 @@ export class SessionService {
     handle: SessionContinuationLease,
     identity: { nativeSessionId?: string; nativeConversationId?: string; verified: boolean }
   ): PersistentSession {
-    return this.repository.commitContinuationNativeIdentity(
-      handle.lease,
-      handle.session.gatewaySessionId,
-      identity
-    );
+    return this.repository.commitContinuationNativeIdentity(handle, identity);
+  }
+
+  commitFork(
+    handle: SessionContinuationLease,
+    target: CreatePersistentSessionInput
+  ): PersistentSession {
+    return this.repository.commitFork(handle, target);
   }
 
   endContinuation(handle: SessionContinuationLease): boolean {

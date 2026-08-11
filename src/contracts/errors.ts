@@ -20,7 +20,6 @@ export const GatewayErrorCodeSchema = z.enum([
   "idempotency_conflict",
   "workspace_invalid",
   "workspace_untrusted",
-  "context_budget_exceeded",
   "input_changed",
   "provider_busy",
   "orphan_process_unknown",

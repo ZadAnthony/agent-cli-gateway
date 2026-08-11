@@ -1,6 +1,6 @@
 {
   "name": "agent-cli-gateway",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Experimental local stdio MCP gateway so agents can call installed claude/codex/grok/agy CLIs (model, effort, multi-turn, Grok media).",
   "type": "module",
   "license": "MIT",
@@ -55,7 +55,7 @@
   },
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.json && rm -rf dist/verification",
-    "test": "vitest run --maxWorkers=1 --minWorkers=1",
+    "test": "node scripts/run-hermetic-tests.mjs",
     "dev": "tsx src/cli.ts",
     "verify": "npm test && npm run build && npm audit",
     "verify:product": "npm run verify",
@@ -63,10 +63,7 @@
     "pack:dry-run": "npm pack --dry-run",
     "smoke:mcp": "AGENT_CLI_GATEWAY_MCP_SMOKE=1 vitest run tests/e2e/mcp-smoke.test.ts --testTimeout 600000",
     "scan:secrets:git": "gitleaks git --redact --no-banner --config .gitleaks.toml .",
-    "scan:secrets:dir": "gitleaks dir --redact --no-banner --config .gitleaks.toml .",
-    "source:export": "node scripts/export-public-source.mjs",
-    "source:manifest": "node scripts/generate-public-root-manifest.mjs",
-    "source:verify": "node scripts/verify-public-source.mjs"
+    "scan:secrets:dir": "gitleaks dir --redact --no-banner --config .gitleaks.toml ."
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",

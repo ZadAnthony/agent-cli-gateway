@@ -1,23 +1,18 @@
 import { createHash } from "node:crypto";
-import { appendFile, readFile } from "node:fs/promises";
+import { appendFile, readFile, realpath, stat } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 
-import Ajv from "ajv";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import { normalizeGatewayConfig } from "../config/schema.js";
-import type { DiscoverySnapshot, ProviderDiscovery } from "../discovery/types.js";
+import type { BinaryIdentity, DiscoverySnapshot, ProviderDiscovery } from "../discovery/types.js";
 import { PROVIDER_ADAPTER_REVISION } from "../jobs/runtimeRevisions.js";
 import { driverEnforcementMatrix } from "../policy/enforcementMatrix.js";
+import { runOwnedProcess } from "../process/runner.js";
 import type { ProviderDriver } from "../providers/drivers/types.js";
 import { createGatewayServer, type ExecutionBoundProviderSpec } from "../server.js";
 import type { ProviderId, PreparedCommand } from "../types.js";
-import {
-  toolSchemaHash,
-  verifyToolContractManifest,
-  type ToolContractManifest
-} from "../surface/toolContract.js";
 
 export const CLIENT_SMOKE_SERVER_ENV = "AGENT_CLI_GATEWAY_CLIENT_SMOKE_SERVER";
 
@@ -32,24 +27,6 @@ export interface ClientConfigurationProfile {
 export interface ClientConfigurationVerification {
   ok: boolean;
   issues: string[];
-}
-
-export interface GenericClientCompatibilityReport {
-  ok: boolean;
-  stableTools: string[];
-  compatibilityTools: string[];
-  listingFailures: string[];
-  manifestFailures: string[];
-  gatedToolsPresent: string[];
-  absentToolsPresent: string[];
-  callCoverageFailures: string[];
-  schemaFailures: string[];
-  resultSchemaFailures: string[];
-  compactTextFailures: string[];
-  canonicalFailures: string[];
-  errorCodes: string[];
-  cursorVerified: boolean;
-  cursorPages: number[][];
 }
 
 export function clientConfigurationProfiles(): ClientConfigurationProfile[] {
@@ -94,248 +71,6 @@ export function verifyClientConfiguration(
   return { ok: issues.length === 0, issues };
 }
 
-interface SchemaValidator {
-  (value: unknown): boolean;
-}
-
-interface SchemaCompiler {
-  compile(schema: object): SchemaValidator;
-}
-
-const AjvConstructor = Ajv as unknown as new (options: { strict: boolean; allErrors: boolean }) => SchemaCompiler;
-
-function schemaCompiles(ajv: SchemaCompiler, schema: unknown): boolean {
-  try {
-    ajv.compile(schema as object);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function compactTextMatches(result: Awaited<ReturnType<Client["callTool"]>>): boolean {
-  const content = result.content as Array<{ type?: string; text?: string }>;
-  return content.length === 1 && content[0]?.type === "text" &&
-    content[0].text === JSON.stringify(result.structuredContent);
-}
-
-export async function runGenericClientCompatibility(
-  client: Client,
-  options: { cursorJobId: string; manifest: ToolContractManifest }
-): Promise<GenericClientCompatibilityReport> {
-  const listing = await client.listTools();
-  const tools = [...listing.tools].sort((left, right) => left.name.localeCompare(right.name));
-  const listedNames = tools.map(tool => tool.name);
-  const listedSet = new Set(listedNames);
-  const expectedNames = options.manifest.tools.map(tool => tool.name);
-  const expectedByName = new Map(options.manifest.tools.map(tool => [tool.name, tool]));
-  const stableTools = listedNames.filter(name => expectedByName.get(name)?.contractClass === "stable");
-  const compatibilityTools = listedNames.filter(name => expectedByName.get(name)?.contractClass === "compatibility");
-  const listingFailures = [
-    ...expectedNames.filter(name => !listedSet.has(name)).map(name => `missing:${name}`),
-    ...listedNames.filter(name => !expectedByName.has(name)).map(name => `unexpected:${name}`),
-    ...(new Set(listedNames).size === listedNames.length ? [] : ["duplicate_tool_name"])
-  ];
-  const manifestFailures = verifyToolContractManifest(options.manifest);
-  const absentToolsPresent = options.manifest.absentTools
-    .map(tool => tool.name)
-    .filter(name => listedSet.has(name));
-  const gatedToolsPresent = options.manifest.absentTools
-    .filter(tool => tool.maturity === "gated" && listedSet.has(tool.name))
-    .map(tool => tool.name);
-  const ajv = new AjvConstructor({ strict: false, allErrors: true });
-  const schemaFailures: string[] = [];
-  for (const tool of tools) {
-    const expected = expectedByName.get(tool.name);
-    if (!schemaCompiles(ajv, tool.inputSchema)) schemaFailures.push(`${tool.name}:input_compile`);
-    if (tool.outputSchema !== undefined && !schemaCompiles(ajv, tool.outputSchema)) {
-      schemaFailures.push(`${tool.name}:output_compile`);
-    }
-    if (!expected) continue;
-    if (toolSchemaHash(tool.inputSchema) !== expected.inputSchemaHash) {
-      schemaFailures.push(`${tool.name}:input_hash`);
-    }
-    if (toolSchemaHash(tool.outputSchema) !== expected.outputSchemaHash) {
-      schemaFailures.push(`${tool.name}:output_hash`);
-    }
-    if (expected.contractClass === "stable" && expected.outputSchemaHash === null) {
-      schemaFailures.push(`${tool.name}:stable_output_missing`);
-    }
-  }
-
-  const compactTextFailures: string[] = [];
-  const resultSchemaFailures: string[] = [];
-  const canonicalFailures: string[] = [];
-  const errorCodes: string[] = [];
-  const callCoverageFailures: string[] = [];
-  const toolsByName = new Map(tools.map(tool => [tool.name, tool]));
-  const called = new Set<string>();
-
-  const callAndVerify = async (
-    name: string,
-    args: Record<string, unknown>,
-    expected: { ok: boolean; code?: string },
-    label = name
-  ): Promise<Awaited<ReturnType<Client["callTool"]>>> => {
-    called.add(name);
-    const result = await client.callTool({ name, arguments: args });
-    const definition = toolsByName.get(name);
-    const outputSchema = definition?.outputSchema;
-    if (!outputSchema || !ajv.compile(outputSchema as object)(result.structuredContent)) {
-      resultSchemaFailures.push(label);
-    }
-    if (!compactTextMatches(result)) compactTextFailures.push(label);
-    const structured = result.structuredContent as { ok?: unknown; operation?: unknown; code?: unknown } | undefined;
-    if (structured?.ok !== expected.ok || structured.operation !== name || Boolean(result.isError) === expected.ok) {
-      canonicalFailures.push(label);
-    }
-    if (expected.code !== undefined) {
-      if (typeof structured?.code === "string") errorCodes.push(structured.code);
-      if (structured?.code !== expected.code) canonicalFailures.push(`${label}:${expected.code}`);
-    }
-    return result;
-  };
-
-  const stableFixtures: Readonly<Record<string, {
-    args: Record<string, unknown>;
-    expected: { ok: boolean; code?: string };
-  }>> = {
-    gateway_status: { args: {}, expected: { ok: true } },
-    provider_catalog: { args: {}, expected: { ok: true } },
-    model_catalog: { args: {}, expected: { ok: true } },
-    capability_catalog: { args: {}, expected: { ok: true } },
-    route_plan: { args: {}, expected: { ok: false, code: "unsupported_field" } },
-    discovery_refresh: { args: {}, expected: { ok: true } },
-    agent_run: { args: {}, expected: { ok: false, code: "unsupported_field" } },
-    agent_continue: { args: {}, expected: { ok: false, code: "unsupported_field" } },
-    agent_fork: { args: {}, expected: { ok: false, code: "unsupported_field" } },
-    job_list: { args: {}, expected: { ok: true } },
-    job_status: {
-      args: { jobId: "missing-client-compat-job" },
-      expected: { ok: false, code: "unsupported_field" }
-    },
-    job_result: {
-      args: { jobId: "missing-client-compat-job" },
-      expected: { ok: false, code: "unsupported_field" }
-    },
-    job_cancel: {
-      args: { jobId: "missing-client-compat-job" },
-      expected: { ok: false, code: "unsupported_field" }
-    },
-    provider_native_invoke: {
-      args: { operationId: "forbidden.arbitrary_method", inputSchemaVersion: "1", input: {} },
-      expected: { ok: false, code: "capability_unavailable" }
-    }
-  };
-  for (const name of options.manifest.stableTools.filter(name => name !== "job_events")) {
-    const fixture = stableFixtures[name];
-    if (!fixture) {
-      callCoverageFailures.push(`stable_fixture_missing:${name}`);
-      continue;
-    }
-    await callAndVerify(name, fixture.args, fixture.expected);
-  }
-
-  for (const entry of options.manifest.tools.filter(tool =>
-    tool.contractClass === "compatibility" && tool.canonicalResult
-  )) {
-    if (entry.operationId) {
-      await callAndVerify(entry.name, {
-        prompt: `deterministic compatibility validation: ${entry.name}`,
-        idempotencyKey: `client-compat-${entry.name}`
-      }, {
-        ok: false,
-        code: "capability_unavailable"
-      });
-    } else if (entry.name === "job_start") {
-      await callAndVerify(entry.name, {}, { ok: false, code: "unsupported_field" });
-    } else {
-      callCoverageFailures.push(`compatibility_fixture_missing:${entry.name}`);
-    }
-  }
-
-  const unavailableOperations = new Map(
-    [...options.manifest.absentTools, ...options.manifest.nonExposedOperations]
-      .map(entry => [entry.operationId, entry] as const)
-  );
-  // Advanced tools may be hidden from default ListTools; only exercise when listed.
-  if (listedSet.has("provider_native_invoke")) {
-    for (const entry of unavailableOperations.values()) {
-      const operationId = entry.operationId;
-      const expectedCode = entry.maturity === "gated" ? "capability_gated" : "capability_unavailable";
-      await callAndVerify("provider_native_invoke", {
-        operationId,
-        inputSchemaVersion: "1",
-        input: {}
-      }, { ok: false, code: expectedCode }, `provider_native_invoke:${operationId}`);
-    }
-  }
-
-  let cursorPages: number[][] = [];
-  let cursorVerified = true;
-  if (listedSet.has("job_events")) {
-    const first = await callAndVerify("job_events", {
-      jobId: options.cursorJobId,
-      limit: 2
-    }, { ok: true });
-    const firstValue = (first.structuredContent as {
-      value?: { events?: Array<{ sequence?: number }>; nextCursor?: number | null };
-    } | undefined)?.value;
-    const firstSequences = firstValue?.events?.map(event => event.sequence).filter((value): value is number => typeof value === "number") ?? [];
-    const cursor = firstValue?.nextCursor;
-    let secondSequences: number[] = [];
-    let finalCursor: number | null | undefined;
-    if (typeof cursor === "number") {
-      const second = await callAndVerify("job_events", {
-        jobId: options.cursorJobId,
-        afterSequence: cursor,
-        limit: 2
-      }, { ok: true });
-      const secondValue = (second.structuredContent as {
-        value?: { events?: Array<{ sequence?: number }>; nextCursor?: number | null };
-      } | undefined)?.value;
-      secondSequences = secondValue?.events?.map(event => event.sequence)
-        .filter((value): value is number => typeof value === "number") ?? [];
-      finalCursor = secondValue?.nextCursor;
-    }
-    cursorPages = [firstSequences, secondSequences];
-    cursorVerified = firstSequences.length === 2 && secondSequences.length === 1 &&
-      firstSequences.every((sequence, index) => index === 0 || sequence > firstSequences[index - 1]!) &&
-      secondSequences[0]! > firstSequences.at(-1)! && new Set(cursorPages.flat()).size === 3 &&
-      finalCursor === null;
-  }
-  const requiredCalls = options.manifest.tools
-    .filter(tool => tool.contractClass === "stable" || tool.canonicalResult)
-    .map(tool => tool.name);
-  for (const name of requiredCalls) {
-    if (!called.has(name)) callCoverageFailures.push(`not_called:${name}`);
-  }
-  const report = {
-    stableTools,
-    compatibilityTools,
-    listingFailures,
-    manifestFailures,
-    gatedToolsPresent,
-    absentToolsPresent,
-    callCoverageFailures,
-    schemaFailures,
-    resultSchemaFailures,
-    compactTextFailures,
-    canonicalFailures,
-    errorCodes,
-    cursorVerified,
-    cursorPages
-  };
-  return {
-    ok: listingFailures.length === 0 && manifestFailures.length === 0 &&
-      gatedToolsPresent.length === 0 && absentToolsPresent.length === 0 &&
-      callCoverageFailures.length === 0 && schemaFailures.length === 0 &&
-      resultSchemaFailures.length === 0 && compactTextFailures.length === 0 &&
-      canonicalFailures.length === 0 && cursorVerified,
-    ...report
-  };
-}
-
 export async function waitForTerminalJob(
   client: Client,
   jobId: string,
@@ -374,7 +109,10 @@ function missingProvider(provider: ProviderId): ProviderDiscovery {
   };
 }
 
-function exactProvider(provider: "claude" | "codex" | "agy", binarySha256: string): ProviderDiscovery {
+function exactProvider(
+  provider: "claude" | "codex" | "agy",
+  binaryIdentity: BinaryIdentity
+): ProviderDiscovery {
   return {
     provider,
     binary: "present",
@@ -383,13 +121,7 @@ function exactProvider(provider: "claude" | "codex" | "agy", binarySha256: strin
     requestedModel: "unknown",
     policy: "eligible",
     requestEligibility: "eligible",
-    binaryIdentity: {
-      realpath: process.execPath,
-      version: `node ${process.versions.node}`,
-      size: 1,
-      mtimeMs: 0,
-      sha256: binarySha256
-    },
+    binaryIdentity: { ...binaryIdentity },
     fingerprints: {},
     models: [],
     evidence: [],
@@ -402,7 +134,7 @@ async function appendLedger(ledgerPath: string, value: Record<string, unknown>):
 }
 
 function preparedPrompt(command: PreparedCommand): string {
-  const prompt = command.argv[1];
+  const prompt = command.argv[2];
   if (!prompt) throw new Error("client_smoke_prompt_missing");
   return prompt;
 }
@@ -410,7 +142,8 @@ function preparedPrompt(command: PreparedCommand): string {
 function smokeDriver(
   provider: "claude" | "codex" | "agy",
   binarySha256: string,
-  ledgerPath: string
+  ledgerPath: string,
+  config: ReturnType<typeof normalizeGatewayConfig>
 ): ProviderDriver {
   const isAgy = provider === "agy";
   const isCodex = provider === "codex";
@@ -448,7 +181,7 @@ function smokeDriver(
       sessions: {
         callerSuppliedId: true,
         gatewayCreated: !isAgy,
-        nativeIdCapture: false,
+        nativeIdCapture: isCodex,
         fork: isCodex
       },
       ephemeralCrashContainment: "unverified",
@@ -469,20 +202,24 @@ function smokeDriver(
         kind: "process",
         command: {
           executable: process.execPath,
-          argv: [spec.operationId, prompt],
+          argv: ["-e", "setTimeout(() => process.exit(0), 120)", prompt],
           cwd: spec.executionCwd,
           env: {},
-          timeoutMs: 5_000,
-          maxOutputBytes: 4_096,
+          timeoutMs: config.timeouts.requestMs,
+          maxOutputBytes: config.output.maxBytes,
           stdin: "ignore",
           expectedOutputFormat: "text"
         }
       };
     },
-    execute: async invocation => {
+    execute: async (invocation, _sink, signal, processHost) => {
+      if (!processHost) throw new Error("client_smoke_process_host_required");
       const key = preparedPrompt(invocation.command);
       await appendLedger(ledgerPath, { phase: "start", key, provider, pid: process.pid, at: Date.now() });
-      await delay(120);
+      const completed = await runOwnedProcess(invocation.command, processHost.processOptions(signal));
+      if (completed.exitCode !== 0 || !completed.termination.closeConfirmed) {
+        throw new Error("client_smoke_owned_process_failed");
+      }
       await appendLedger(ledgerPath, { phase: "end", key, provider, pid: process.pid, at: Date.now() });
       return { value: { text: `smoke:${key}` }, events: [] };
     },
@@ -491,6 +228,9 @@ function smokeDriver(
       driverId,
       operationId: normalizedOperationId,
       text: (raw.value as { text: string }).text,
+      ...(isCodex && normalizedOperationId === "codex.fork_session"
+        ? { nativeSessionId: "task18-smoke-codex-forked-conversation" }
+        : {}),
       warnings: []
     })
   };
@@ -498,43 +238,54 @@ function smokeDriver(
 
 async function runClientSmokeServer(): Promise<void> {
   const stateBaseDir = process.env.AGENT_CLI_GATEWAY_SMOKE_STATE_DIR;
-  const artifactBaseDir = process.env.AGENT_CLI_GATEWAY_SMOKE_ARTIFACT_DIR;
   const ledgerPath = process.env.AGENT_CLI_GATEWAY_SMOKE_LEDGER;
   const cwd = process.env.AGENT_CLI_GATEWAY_SMOKE_CWD;
-  if (!stateBaseDir || !artifactBaseDir || !ledgerPath || !cwd) {
+  if (!stateBaseDir || !ledgerPath || !cwd) {
     throw new Error("client_smoke_environment_incomplete");
   }
-  const binarySha256 = createHash("sha256").update(await readFile(process.execPath)).digest("hex");
+  const executable = await realpath(process.execPath);
+  const [binaryContents, binaryMetadata] = await Promise.all([readFile(executable), stat(executable)]);
+  const binarySha256 = createHash("sha256").update(binaryContents).digest("hex");
+  const binaryIdentity: BinaryIdentity = {
+    realpath: executable,
+    version: `node ${process.versions.node}`,
+    size: binaryMetadata.size,
+    mtimeMs: binaryMetadata.mtimeMs,
+    sha256: binarySha256
+  };
   const snapshot: DiscoverySnapshot = {
     revision: "task18-client-smoke-discovery",
     observedAt: "2026-07-14T00:00:00.000Z",
     providers: {
-      claude: exactProvider("claude", binarySha256),
-      codex: exactProvider("codex", binarySha256),
+      claude: exactProvider("claude", binaryIdentity),
+      codex: exactProvider("codex", binaryIdentity),
       grok: missingProvider("grok"),
-      agy: exactProvider("agy", binarySha256)
+      agy: exactProvider("agy", binaryIdentity)
     }
   };
-  const runtime = createGatewayServer({
-    config: normalizeGatewayConfig({
-      version: 1,
+  const config = normalizeGatewayConfig({
+      version: 2,
       stateBaseDir,
-      artifactBaseDir,
+      // This shared-process fixture exercises advanced facades including
+      // agent_fork; make that test-only surface choice explicit.
+      tools: { surface: "full" },
       providers: {
         claude: { binary: process.execPath },
         codex: { binary: process.execPath },
         grok: { binary: process.execPath },
         agy: { binary: process.execPath }
       }
-    }),
+    });
+  const runtime = createGatewayServer({
+    config,
     discovery: {
       startup: async () => snapshot,
       current: () => snapshot
     } as never,
     executionDrivers: [
-      smokeDriver("claude", binarySha256, ledgerPath),
-      smokeDriver("codex", binarySha256, ledgerPath),
-      smokeDriver("agy", binarySha256, ledgerPath)
+      smokeDriver("claude", binarySha256, ledgerPath, config),
+      smokeDriver("codex", binarySha256, ledgerPath, config),
+      smokeDriver("agy", binarySha256, ledgerPath, config)
     ]
   });
   await runtime.startup();

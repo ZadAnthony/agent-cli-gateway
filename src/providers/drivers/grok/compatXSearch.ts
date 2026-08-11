@@ -20,7 +20,6 @@ import { GROK_X_SEARCH_SCHEMA, type GrokXSearchResult } from "./xSearch.js";
 export const GROK_COMPAT_X_SEARCH_VERSION = "grok 0.2.106 (bde89716f679)" as const;
 export const GROK_COMPAT_X_SEARCH_BINARY_SHA256 =
   "7229f5e2a69b05832c86db82bebda541e92b5c24958fbfacf5c8f463394d3027" as const;
-export const GROK_COMPAT_X_SEARCH_MODEL = "grok-4.5" as const;
 export const GROK_COMPAT_X_SEARCH_POSITIVE_EVIDENCE_SHA256 =
   "6697be7c52c9c7cb3ae08162a37d763ed6b9b566b225179117ec49bddaf4de7e" as const;
 export const GROK_COMPAT_X_SEARCH_NEGATIVE_EVIDENCE_SHA256 =
@@ -53,7 +52,7 @@ export interface GrokCompatXSearchRuntimeCheck {
 
 export interface GrokCompatXSearchTerminal {
   readonly source: Record<string, unknown>;
-  readonly terminalSessionId: string;
+  readonly terminalSessionId?: string;
 }
 
 function fail(
@@ -126,12 +125,23 @@ export function assertGrokCompatXSearchRuntime(
       ...(identity ? { actualVersion, actualSha256 } : {})
     })
   });
-  if (!identity) {
+  if (!identity && mode === "strict") {
     throw new DriverRuntimeError(
       "capability_unavailable",
       "Grok X search requires a discovered CLI runtime identity",
       details
     );
+  }
+  if (!identity) {
+    return Object.freeze({
+      warnings: Object.freeze([Object.freeze({
+        code: "grok_x_search_runtime_identity_unavailable",
+        message:
+          "The installed Grok build identity could not be recorded; compatibility execution continued " +
+          "because the bounded request and structured-result contract remained valid.",
+        details: details.identity
+      })])
+    });
   }
   const drifted = identity.version !== GROK_COMPAT_X_SEARCH_VERSION ||
     identity.sha256 !== GROK_COMPAT_X_SEARCH_BINARY_SHA256;
@@ -149,10 +159,8 @@ export function assertGrokCompatXSearchRuntime(
     warnings: Object.freeze([Object.freeze({
       code: "grok_x_search_runtime_identity_drift",
       message:
-        `Grok X-search runtime identity drifted from the live-verified baseline; ` +
-        `execution remains fail-closed on the per-request native trace. ` +
-        `Expected version=${GROK_COMPAT_X_SEARCH_VERSION} sha256=${GROK_COMPAT_X_SEARCH_BINARY_SHA256}; ` +
-        `actual version=${actualVersion} sha256=${actualSha256}.`,
+        "The installed Grok build differs from the last qualified build; compatibility execution " +
+        "continued because the bounded request and structured-result contract remained valid.",
       details: details.identity
     })])
   });
@@ -243,10 +251,9 @@ export function bindGrokCompatXSearch(
 
 export function buildGrokCompatXSearchPrompt(binding: GrokCompatXSearchBinding): string {
   return [
-    "Use the provider-native X backend in Latest mode in one model action.",
+    "Use the provider-native X backend in Latest mode.",
     `The exact query is ${JSON.stringify(binding.query)}.`,
     `The maximum result count is ${binding.limit}.`,
-    "The provider may use a bounded fan-out of at most three calls only when every call keeps the same query, mode, and limit.",
     "Do not use web search, browsers, MCP, shell, files, skills, plugins, or subagents.",
     "Return only sources obtained from that native X action.",
     "The JSON response must preserve the exact query and conform to the supplied closed schema."
@@ -264,7 +271,6 @@ export function argvForGrokCompatXSearch(binding: GrokCompatXSearchBinding): str
     "--no-subagents",
     "--disallowed-tools", "Agent,search_tool,use_tool,run_terminal_cmd,search_replace",
     "--deny", "MCPTool(*)",
-    "--model", GROK_COMPAT_X_SEARCH_MODEL,
     "--session-id", binding.sessionId
   ];
 }
@@ -345,6 +351,10 @@ function readBoundedRegularFile(path: string, rootPath: string): string {
   }
 }
 
+/**
+ * Maintainer-only evidence parser. Compatibility execution deliberately does
+ * not depend on provider-private trace shape, fan-out, or result capacity.
+ */
 export function verifyGrokCompatXSearchTrace(
   binding: GrokCompatXSearchBinding,
   cwd: string,
@@ -474,10 +484,7 @@ export function parseGrokCompatXSearchTerminal(
       Object.hasOwn(direct, "query") &&
       Object.hasOwn(direct, "results")) {
     return Object.freeze({
-      source: direct,
-      // The command binds a fresh Gateway-issued session id and the
-      // persisted trace verifier independently proves that same path.
-      terminalSessionId: binding.sessionId
+      source: direct
     });
   }
   if (direct && !Object.hasOwn(direct, "type") &&
@@ -526,6 +533,9 @@ export function parseGrokCompatXSearchTerminal(
   }
   if (!terminal) fail("protocol_incompatible", "Grok emitted no terminal frame");
   const terminalSessionId = requiredText(terminal.sessionId, "Grok terminal session id", 128);
+  if (terminalSessionId !== binding.sessionId) {
+    fail("protocol_incompatible", "Grok terminal session id did not preserve the bound session");
+  }
   const source = plain(terminal.structuredOutput, "Grok X-search structured output");
   return Object.freeze({
     source,
@@ -536,17 +546,17 @@ export function parseGrokCompatXSearchTerminal(
 export function normalizeGrokCompatXSearchTerminal(
   terminal: GrokCompatXSearchTerminal,
   binding: GrokCompatXSearchBinding
-): { readonly result: GrokXSearchResult; readonly terminalSessionId: string } {
+): { readonly result: GrokXSearchResult; readonly terminalSessionId?: string } {
   return Object.freeze({
     result: normalizeGrokCompatXSearchResult(terminal.source, binding),
-    terminalSessionId: terminal.terminalSessionId
+    ...(terminal.terminalSessionId ? { terminalSessionId: terminal.terminalSessionId } : {})
   });
 }
 
 export function parseGrokCompatXSearchOutput(
   stdout: string,
   binding: GrokCompatXSearchBinding
-): { readonly result: GrokXSearchResult; readonly terminalSessionId: string } {
+): { readonly result: GrokXSearchResult; readonly terminalSessionId?: string } {
   return normalizeGrokCompatXSearchTerminal(
     parseGrokCompatXSearchTerminal(stdout, binding),
     binding

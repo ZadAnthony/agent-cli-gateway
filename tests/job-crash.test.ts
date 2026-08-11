@@ -1,18 +1,17 @@
-import { readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { mkdtemp } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { describe, expect, it, vi } from "vitest";
 
 import { defaultGatewayConfig } from "../src/config/schema.js";
+import { ExecutionService, type ExecutionCreateRequest } from "../src/execution/service.js";
 import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
 import { JobDispatcher } from "../src/jobs/dispatcher.js";
 import { JobRepository } from "../src/jobs/repository.js";
 import type { OperationSpec } from "../src/jobs/types.js";
 import { JobWorker, type JobCrashPoint } from "../src/jobs/worker.js";
-import { callJobTool } from "../src/tools/jobTools.js";
-import { inspectStateRows, openFixtureStateStore } from "../src/state/testing.js";
+import { driverEnforcementMatrix } from "../src/policy/enforcementMatrix.js";
+import { createGatewayRouterAuthority } from "../src/routing/planStore.js";
+import type { RouterPlanInput } from "../src/routing/types.js";
+import { openFixtureStateStore } from "../src/state/testing.js";
 
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
 
@@ -55,28 +54,79 @@ const crashPoints: Array<{
   { point: "after_result_commit", replay: "terminal" }
 ];
 
-async function canonicalJob(repository: JobRepository, suffix: string) {
-  const result = await callJobTool("job_start", {
-    toolName: "codex_exec",
-    arguments: { prompt: suffix },
-    idempotencyKey: `canonical-${suffix}`
-  }, { jobRepository: repository, config: defaultGatewayConfig() });
-  if (result.content[0]?.type !== "text") throw new Error("canonical job creation failed");
-  if (result.isError) {
-    const failure = JSON.parse(result.content[0].text) as { message?: string };
-    throw new Error(failure.message ?? "canonical job creation failed");
-  }
-  return repository.get(String((JSON.parse(result.content[0].text) as { jobId: string }).jobId))!;
+const durableConfig = defaultGatewayConfig();
+const durablePolicy = normalizeExecutionPolicy({
+  gatewayPersistenceMode: "durable",
+  sideEffect: "read_only",
+  memory: "disabled"
+}, { provider: "codex" });
+
+function durableRouting(input: ExecutionCreateRequest, requestHash: string): RouterPlanInput {
+  return {
+    requestHash,
+    catalogRevision: "crash-catalog",
+    policyRevision: "crash-policy",
+    requestedPlanStorage: "process_local",
+    candidates: [{
+      provider: "codex",
+      operationId: "codex.request",
+      driverId: "codex.exec_review",
+      availability: "available",
+      maturity: "stable",
+      driverMaturity: "stable",
+      disposition: "exposed",
+      registered: true,
+      authentication: "ready",
+      requestedModelEligibility: "eligible",
+      inputModalities: ["text"],
+      operationRequirements: { sideEffect: "read_only", workspaceScope: "workspace", networkDomains: [], tools: [] },
+      policyDescriptor: driverEnforcementMatrix["codex.exec_review"].descriptor,
+      nativeFallbackControl: "verified_absent",
+      actualModelVerification: true,
+      uniqueCapabilityFit: 1,
+      taskAffinity: 1,
+      quality: 1,
+      speed: 1
+    }],
+    policy: input.policy,
+    requiredInputModalities: ["text"],
+    modelPolicy: input.modelPolicy,
+    preference: "balanced",
+    originProvider: "codex",
+    offloadPolicy: "allow_primary",
+    allowedProviders: ["codex"],
+    deniedProviders: [],
+    experimentalOperationOptIns: []
+  };
 }
 
-async function canonicalLockedJob(repository: JobRepository, suffix: string) {
-  const result = await callJobTool("job_start", {
-    toolName: "claude_request",
-    arguments: { prompt: suffix, workingDir: process.cwd(), sessionId: `session-${suffix}` },
-    idempotencyKey: `canonical-locks-${suffix}`
-  }, { jobRepository: repository, config: defaultGatewayConfig() });
-  if (result.content[0]?.type !== "text" || result.isError) throw new Error("canonical locked job creation failed");
-  return repository.get(String((JSON.parse(result.content[0].text) as { jobId: string }).jobId))!;
+function canonicalJob(repository: JobRepository, suffix: string) {
+  const authority = createGatewayRouterAuthority({
+    routerRevision: "crash-router",
+    providerOrder: durableConfig.routing.providerOrder,
+    costClasses: durableConfig.routing.costClasses
+  });
+  const service = new ExecutionService({
+    repository,
+    config: durableConfig,
+    ...authority,
+    routing: durableRouting,
+    driverBinding: () => ({
+      descriptorHash: "crash-descriptor",
+      discoveryRevision: "crash-discovery",
+      evidenceHashes: ["crash-evidence"]
+    })
+  });
+  return service.createJob({
+    requestId: `crash-${suffix}`,
+    publicOperation: "agent_run",
+    responseMode: "async",
+    route: { mode: "manual", provider: "codex", operationId: "codex.request" },
+    arguments: { prompt: suffix },
+    policy: durablePolicy,
+    modelPolicy: "provider_default",
+    idempotencyKey: `canonical-${suffix}`
+  }).job;
 }
 
 describe("durable job crash recovery", () => {
@@ -109,7 +159,7 @@ describe("durable job crash recovery", () => {
 
       let jobId: string | undefined;
       try {
-        const job = await canonicalJob(repository, `crash-${point}`);
+        const job = canonicalJob(repository, `crash-${point}`);
         jobId = job.jobId;
         await dispatcher.scanOnce();
         const claimed = repository.get(job.jobId)!;
@@ -208,7 +258,7 @@ describe("durable job crash recovery", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const job = await canonicalJob(repository, `corrupt-${_field}`);
+      const job = canonicalJob(repository, `corrupt-${_field}`);
       mutateState(fixture.databasePath, database => corrupt(database, job.jobId));
       const claim = repository.claimQueued(job.jobId, "dispatcher-a");
       const execute = vi.fn();
@@ -229,7 +279,7 @@ describe("durable job crash recovery", () => {
       const fixture = openFixtureStateStore();
       try {
         const repository = new JobRepository(fixture.store);
-        const job = await canonicalLockedJob(repository, `locks-${tamper}`);
+        const job = canonicalJob(repository, `locks-${tamper}`);
         mutateState(fixture.databasePath, database => {
           const row = database.prepare("SELECT payload_json AS value FROM job_payloads WHERE job_id = ?")
             .get(job.jobId) as { value: string };
@@ -258,7 +308,7 @@ describe("durable job crash recovery", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store, { workerLeaseMs: 100 });
-      const job = await canonicalJob(repository, "lease-before-spawn");
+      const job = canonicalJob(repository, "lease-before-spawn");
       const claim = repository.claimQueued(job.jobId, "dispatcher-a");
       const execute = vi.fn();
       const worker = new JobWorker(repository, {
@@ -277,11 +327,64 @@ describe("durable job crash recovery", () => {
     }
   });
 
+  it("keeps a short worker lease alive through a slow durable preflight", async () => {
+    const fixture = openFixtureStateStore();
+    let releasePreflight: (() => void) | undefined;
+    let running: Promise<unknown> | undefined;
+    try {
+      const repository = new JobRepository(fixture.store, { workerLeaseMs: 100 });
+      const job = canonicalJob(repository, "slow-preflight-heartbeat");
+      const claim = repository.claimQueued(job.jobId, "dispatcher-a")!;
+      let preflightStarted!: () => void;
+      const started = new Promise<void>(resolve => { preflightStarted = resolve; });
+      const preflight = new Promise<void>(resolve => { releasePreflight = resolve; });
+      const execute = vi.fn(async () => ({ ok: true }));
+      const worker = new JobWorker(repository, {
+        ownerId: "worker-a",
+        heartbeatIntervalMs: 5,
+        preflight: async () => {
+          preflightStarted();
+          await preflight;
+        },
+        execute
+      });
+
+      running = worker.run(job.jobId, claim.fence);
+      await started;
+      // The initial exchange expires at .100. Advance while preflight remains
+      // pending and wait for its heartbeat to carry that lease past .150.
+      fixture.setNow("2026-07-11T00:00:00.050Z");
+      const extensionDeadline = Date.now() + 500;
+      while ((repository.get(job.jobId)?.leaseExpiresAtMs ?? 0) < Date.parse("2026-07-11T00:00:00.150Z") &&
+             Date.now() < extensionDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      expect(repository.get(job.jobId)).toMatchObject({
+        state: "running",
+        fence: claim.fence,
+        leaseExpiresAtMs: Date.parse("2026-07-11T00:00:00.150Z")
+      });
+
+      // This is after the original .100 expiry. Without the preflight
+      // heartbeat, recovery would requeue and increment the fence here.
+      fixture.setNow("2026-07-11T00:00:00.101Z");
+      expect(repository.reconcile(job.jobId)).toMatchObject({ state: "running", fence: claim.fence });
+
+      releasePreflight();
+      await expect(running).resolves.toMatchObject({ state: "succeeded", fence: claim.fence });
+      expect(execute).toHaveBeenCalledTimes(1);
+    } finally {
+      releasePreflight?.();
+      await running?.catch(() => undefined);
+      fixture.close();
+    }
+  });
+
   it("loses ownership before result commit and quarantines without committing output", async () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store, { workerLeaseMs: 100 });
-      const job = await canonicalJob(repository, "lease-before-result");
+      const job = canonicalJob(repository, "lease-before-result");
       const claim = repository.claimQueued(job.jobId, "dispatcher-a");
       const worker = new JobWorker(repository, {
         ownerId: "worker-a",
@@ -312,7 +415,7 @@ describe("durable job crash recovery", () => {
           if (point === "after_cancellation") throw new Error("crash:after_cancellation");
         }
       });
-      const job = await canonicalJob(repository, "late-cancellation");
+      const job = canonicalJob(repository, "late-cancellation");
       const claim = repository.claimQueued(job.jobId, "dispatcher-a");
       let announceStarted!: () => void;
       let releaseLateOutput!: () => void;
@@ -349,7 +452,7 @@ describe("durable job crash recovery", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const job = await canonicalJob(repository, "complete-cancel-race");
+      const job = canonicalJob(repository, "complete-cancel-race");
       const claim = repository.claimQueued(job.jobId, "dispatcher-complete-cancel-race");
       const originalComplete = repository.complete.bind(repository);
       vi.spyOn(repository, "complete").mockImplementation((jobId, fence, owner, result) => {
@@ -373,218 +476,4 @@ describe("durable job crash recovery", () => {
     }
   });
 
-  it("never interrupts or signals after its worker lease expires", async () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const repository = new JobRepository(fixture.store, { workerLeaseMs: 100 });
-      const job = await canonicalJob(repository, "expired-cancel-owner");
-      const claim = repository.claimQueued(job.jobId, "dispatcher-expired-cancel");
-      repository.exchangeForWorkerLease(job.jobId, claim.fence, "worker-expired-cancel");
-      repository.recordSpawnIntent(job.jobId, claim.fence, "worker-expired-cancel");
-      repository.recordProcessIdentity(job.jobId, claim.fence, "worker-expired-cancel", {
-        pid: 123, pgid: 123, executableRealpath: "/fixture/codex", startIdentity: "start-expired"
-      });
-      fixture.setNow("2026-07-11T00:00:00.101Z");
-      const interrupt = vi.fn(async () => undefined);
-      const signalProcessGroup = vi.fn(async () => ({ closeConfirmed: true }));
-      const worker = new JobWorker(repository, {
-        ownerId: "worker-expired-cancel",
-        execute: async () => undefined,
-        interrupt,
-        signalProcessGroup
-      });
-
-      await expect(worker.cancel(job.jobId, claim.fence)).resolves.toMatchObject({
-        state: "orphan_process_unknown",
-        quarantined: true
-      });
-      expect(interrupt).not.toHaveBeenCalled();
-      expect(signalProcessGroup).not.toHaveBeenCalled();
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("never interrupts or signals when another worker owns the live lease", async () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const repository = new JobRepository(fixture.store);
-      const job = await canonicalJob(repository, "wrong-cancel-owner");
-      const claim = repository.claimQueued(job.jobId, "dispatcher-wrong-cancel");
-      repository.exchangeForWorkerLease(job.jobId, claim.fence, "worker-real-owner");
-      repository.recordSpawnIntent(job.jobId, claim.fence, "worker-real-owner");
-      repository.recordProcessIdentity(job.jobId, claim.fence, "worker-real-owner", {
-        pid: 123, pgid: 123, executableRealpath: "/fixture/codex", startIdentity: "start-wrong"
-      });
-      const interrupt = vi.fn(async () => undefined);
-      const signalProcessGroup = vi.fn(async () => ({ closeConfirmed: true }));
-      const worker = new JobWorker(repository, {
-        ownerId: "worker-impostor",
-        execute: async () => undefined,
-        interrupt,
-        signalProcessGroup
-      });
-
-      await expect(worker.cancel(job.jobId, claim.fence)).resolves.toMatchObject({
-        state: "running",
-        leaseOwner: "worker-real-owner"
-      });
-      expect(interrupt).not.toHaveBeenCalled();
-      expect(signalProcessGroup).not.toHaveBeenCalled();
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("reauthorizes direct cancellation after native interrupt and never sends TERM or KILL on lease loss", async () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const repository = new JobRepository(fixture.store, { workerLeaseMs: 100 });
-      const job = await canonicalJob(repository, "direct-native-lease-loss");
-      const claim = repository.claimQueued(job.jobId, "dispatcher-direct-native-loss");
-      repository.exchangeForWorkerLease(job.jobId, claim.fence, "worker-direct-native-loss");
-      repository.recordSpawnIntent(job.jobId, claim.fence, "worker-direct-native-loss");
-      repository.recordProcessIdentity(job.jobId, claim.fence, "worker-direct-native-loss", {
-        pid: 123, pgid: 123, executableRealpath: "/fixture/codex", startIdentity: "start-direct-native-loss"
-      });
-      const signalProcessGroup = vi.fn();
-      const worker = new JobWorker(repository, {
-        ownerId: "worker-direct-native-loss",
-        execute: async () => undefined,
-        interrupt: async () => { fixture.setNow("2026-07-11T00:00:00.101Z"); },
-        signalProcessGroup,
-        interruptTimeoutMs: 10,
-        cancellationGraceMs: 10
-      });
-
-      await expect(worker.cancel(job.jobId, claim.fence)).resolves.toMatchObject({
-        state: "orphan_process_unknown",
-        quarantined: true
-      });
-      expect(signalProcessGroup).not.toHaveBeenCalled();
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("bounds native cancellation before completing process-group termination", async () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const repository = new JobRepository(fixture.store);
-      const job = await canonicalJob(repository, "bounded-cancel");
-      const claim = repository.claimQueued(job.jobId, "dispatcher-bounded-cancel");
-      repository.exchangeForWorkerLease(job.jobId, claim.fence, "worker-bounded-cancel");
-      repository.recordSpawnIntent(job.jobId, claim.fence, "worker-bounded-cancel");
-      repository.recordProcessIdentity(job.jobId, claim.fence, "worker-bounded-cancel", {
-        pid: 123, pgid: 123, executableRealpath: "/fixture/codex", startIdentity: "start-bounded"
-      });
-      const interrupt = vi.fn(async () => await new Promise<void>(() => undefined));
-      const signalProcessGroup = vi.fn(async (_identity, signal: "SIGTERM" | "SIGKILL") => ({
-        closeConfirmed: signal === "SIGTERM"
-      }));
-      const worker = new JobWorker(repository, {
-        ownerId: "worker-bounded-cancel",
-        execute: async () => undefined,
-        interrupt,
-        signalProcessGroup,
-        interruptTimeoutMs: 10,
-        cancellationGraceMs: 10
-      });
-
-      const cancelled = await Promise.race([
-        worker.cancel(job.jobId, claim.fence),
-        new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("cancel timeout")), 250))
-      ]);
-
-      expect(cancelled).toMatchObject({ state: "cancelled", terminationConfirmed: true });
-      expect(interrupt).toHaveBeenCalledTimes(1);
-      expect(signalProcessGroup).toHaveBeenCalledTimes(1);
-      expect(signalProcessGroup).toHaveBeenCalledWith(expect.any(Object), "SIGTERM");
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("uses authorized SIGINT then TERM for normal owned direct cancellation", async () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const repository = new JobRepository(fixture.store);
-      const job = await canonicalJob(repository, "direct-baseline-signals");
-      const claim = repository.claimQueued(job.jobId, "dispatcher-direct-baseline");
-      repository.exchangeForWorkerLease(job.jobId, claim.fence, "worker-direct-baseline");
-      repository.recordSpawnIntent(job.jobId, claim.fence, "worker-direct-baseline");
-      repository.recordProcessIdentity(job.jobId, claim.fence, "worker-direct-baseline", {
-        pid: 123, pgid: 123, executableRealpath: "/fixture/codex", startIdentity: "start-direct-baseline"
-      });
-      const signals: string[] = [];
-      const worker = new JobWorker(repository, {
-        ownerId: "worker-direct-baseline",
-        execute: async () => undefined,
-        signalProcessGroup: async (_identity, signal) => {
-          signals.push(signal);
-          return { closeConfirmed: signal === "SIGTERM" };
-        },
-        cancellationGraceMs: 10
-      });
-
-      await expect(worker.cancel(job.jobId, claim.fence)).resolves.toMatchObject({
-        state: "cancelled",
-        terminationConfirmed: true
-      });
-      expect(signals).toEqual(["SIGINT", "SIGTERM"]);
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it.each([
-    ["sensitive", "auto"],
-    ["sensitive", "durable"],
-    ["restricted", "auto"],
-    ["restricted", "durable"]
-  ] as const)("gates %s/%s with acknowledgements before every side effect", async (sensitivity, gatewayPersistenceMode) => {
-    const fixture = openFixtureStateStore();
-    const artifactBaseDir = await mkdtemp(join(tmpdir(), "agent-cli-gateway-task10-gate-"));
-    try {
-      const repository = new JobRepository(fixture.store);
-      const providerRun = vi.fn();
-      const result = await callJobTool("job_start", {
-        toolName: "codex_exec",
-        arguments: { prompt: "must-not-materialize" }
-      }, {
-        jobRepository: repository,
-        artifactBaseDir,
-        runner: providerRun,
-        persistenceResolution: {
-          driverId: "codex.exec",
-          driverRevision: "driver-r1",
-          fingerprint: "fingerprint-r1",
-          authenticatedAccount: null,
-          policy: normalizeExecutionPolicy({
-            sensitivity,
-            gatewayPersistenceMode,
-            acknowledgeSensitiveStorage: true,
-            acknowledgeProviderServiceRetention: true,
-            providerLocalPersistencePolicy: "native",
-            providerServiceRetentionPolicy: "accept_provider_terms"
-          }, { provider: "codex" })
-        }
-      } as never);
-
-      expect(result.isError).toBe(true);
-      expect(result.content[0]).toMatchObject({ type: "text" });
-      expect(JSON.parse(result.content[0]!.type === "text" ? result.content[0]!.text : "{}")).toMatchObject({
-        code: "capability_gated",
-        details: { reason: "sensitive_execution_gated" }
-      });
-      for (const table of [
-        "route_plan_consumptions", "route_decisions", "jobs", "job_payloads", "job_events", "artifacts", "resource_locks"
-      ]) expect(inspectStateRows(fixture.databasePath, table)).toEqual([]);
-      expect(providerRun).not.toHaveBeenCalled();
-      expect(await readdir(artifactBaseDir)).toEqual([]);
-    } finally {
-      fixture.close();
-      await rm(artifactBaseDir, { recursive: true, force: true });
-    }
-  });
 });

@@ -2,6 +2,36 @@
 
 All notable user-visible changes are recorded here.
 
+## 0.2.0 - 2026-08-11
+
+- Simplified the default product path around the installed provider CLIs:
+  compatibility mode now uses the executable currently configured or found on
+  `PATH`, reports incompatible upgrades as normal typed failures, and no longer
+  treats exact private traces or a qualification SHA as a general success gate.
+- Added resident CLI hot refresh. A new request observes an in-place binary,
+  `PATH` target, or symlink replacement, refreshes only that provider, and
+  binds the observed canonical entrypoint without requiring a Gateway restart.
+  Concurrent installer changes remain an external CLI-installation boundary;
+  finish the upgrade and retry so the next request observes the stable install.
+- Reworked provider execution around one durable invocation runtime with
+  pre-spawn binding checks, process-group ownership, atomic Codex fork session
+  commits, and consistent in-process and detached-worker behavior.
+- Reduced the public configuration to fields that have observable runtime
+  effects. Configuration version 2 separates experimental operation opt-ins
+  from tool allowlists and rejects removed or ambiguous legacy fields with
+  migration guidance.
+- Made runtime discovery memory-only; disk discovery cache is now a diagnostic
+  `doctor` concern instead of a startup dependency.
+- Removed uncalled artifact/purge runtime, context-builder/policy-merge,
+  generated source-manifest, surface-snapshot, and related maintainer-only
+  machinery while preserving durable database compatibility and migration
+  recovery.
+- Kept ordinary Grok read-only requests able to use provider-native search
+  while continuing to deny subagents, shell, and file mutation tools. Grok X
+  Search remains an explicit experimental opt-in with boundary validation.
+- Unified package, MCP handshake, worker, and status display identity on the
+  package version without using patch-version drift as a durable job gate.
+
 ## 0.1.2 - 2026-07-25
 
 - Hardened purge-root identity checks against same-path directory replacement

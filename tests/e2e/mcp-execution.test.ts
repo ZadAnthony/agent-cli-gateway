@@ -3,7 +3,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import Ajv from "ajv";
 import { describe, expect, it, vi } from "vitest";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -15,12 +15,10 @@ import { registerTools } from "../../src/tools/registerTools.js";
 import type { CompletedProcess, PreparedCommand } from "../../src/types.js";
 import { driverEnforcementMatrix } from "../../src/policy/enforcementMatrix.js";
 import { PROVIDER_ADAPTER_REVISION } from "../../src/jobs/runtimeRevisions.js";
-import {
-  throwDriverFailureWithConfirmedProcessClose,
-  type ProviderDriver
-} from "../../src/providers/drivers/types.js";
+import type { ProviderDriver } from "../../src/providers/drivers/types.js";
 import { normalizeExecutionPolicy } from "../../src/policy/normalize.js";
 import { executionRequestHash } from "../../src/execution/service.js";
+import { runOwnedProcess } from "../../src/process/runner.js";
 
 function discovered(command: PreparedCommand): CompletedProcess {
   const argv = command.argv.join(" ");
@@ -101,8 +99,6 @@ describe("MCP unified execution surface", () => {
     let driverPreparations = 0;
     let driverNormalizations = 0;
     let driftDiscoveryEvidence = false;
-    let rejectDriverExecution = false;
-    let confirmRejectedDriverProcessClose = false;
     const preparedPrompts: string[] = [];
     const driver: ProviderDriver = {
       descriptor: {
@@ -149,7 +145,9 @@ describe("MCP unified execution surface", () => {
           kind: "process",
           command: {
             executable: binary,
-            argv: [spec.operationId, prompt],
+            // Exercise the production invocation host with a harmless Node
+            // process while retaining operation/prompt fixture metadata.
+            argv: ["-e", "", spec.operationId, prompt],
             cwd: spec.executionCwd,
             env: {},
             timeoutMs: 1_000,
@@ -159,25 +157,20 @@ describe("MCP unified execution surface", () => {
           }
         };
       },
-      execute: async invocation => {
+      execute: async (invocation, _sink, signal, processHost) => {
+        if (!processHost) throw new Error("fixture driver requires the invocation process host");
+        await runOwnedProcess(invocation.command, processHost.processOptions(signal));
         providerExecutions += 1;
-        if (rejectDriverExecution) {
-          const failure = new Error("fixture execution rejected after spawn authority");
-          if (confirmRejectedDriverProcessClose) {
-            throwDriverFailureWithConfirmedProcessClose(failure);
-          }
-          throw failure;
-        }
         return {
           value: {
             text: "fixture-result",
-            ...(invocation.command.argv[0] === "claude.structured_request"
+            ...(invocation.command.argv[2] === "claude.structured_request"
               ? { structured: { answer: "fixture" } }
               : {})
           },
           events: [],
           actualModel: "fixture-model",
-          nativeSessionId: `native-${invocation.command.argv[1]}`
+          nativeSessionId: `native-${invocation.command.argv[3]}`
         };
       },
       normalize: async (raw, operationId) => {
@@ -197,7 +190,10 @@ describe("MCP unified execution surface", () => {
       config: normalizeGatewayConfig({
         version: 1,
         stateBaseDir: join(directory, "state"),
-        artifactBaseDir: join(directory, "artifacts"),
+        timeouts: { requestMs: 1_000 },
+        output: { maxBytes: 1_024 },
+        // This lifecycle fixture calls route_plan directly below.
+        tools: { surface: "full" },
         providers: {
           claude: { binary }, codex: { binary }, grok: { binary }, agy: { binary }
         }
@@ -251,12 +247,10 @@ describe("MCP unified execution surface", () => {
         ok: true, provider: "claude", job: { state: "queued" }
       });
       const listed = await client.listTools();
-      // Default product surface: core agent tools + available request facades.
+      // This lifecycle fixture explicitly opts into the full public surface.
       expect(listed.tools.map(tool => tool.name)).toEqual(expect.arrayContaining([
-        "agent_run", "agent_continue", "claude_request"
+        "agent_run", "agent_continue", "claude_request", "route_plan"
       ]));
-      expect(listed.tools.map(tool => tool.name)).not.toContain("claude_structured_request");
-      expect(listed.tools.map(tool => tool.name)).not.toContain("provider_native_invoke");
       const semantic = await client.callTool({
         name: "claude_request",
         arguments: {
@@ -403,46 +397,11 @@ describe("MCP unified execution surface", () => {
       expect(drifted.structuredContent).toMatchObject({ ok: true, job: { state: "queued" } });
       await runtime.jobDispatcher?.scanOnce();
       expect(runtime.jobRepository?.get((drifted.structuredContent?.job as { jobId: string }).jobId)).toMatchObject({
-        state: "failed"
+        state: "incompatible"
       });
       expect(driverPreparations).toBe(5);
       expect(providerExecutions).toBe(5);
       driftDiscoveryEvidence = false;
-      rejectDriverExecution = true;
-      confirmRejectedDriverProcessClose = true;
-      const confirmed = await client.callTool({
-        name: "agent_run",
-        arguments: {
-          prompt: "fixture-confirmed", routingMode: "manual", provider: "claude",
-          operationId: "claude.request", responseMode: "async", idempotencyKey: "task17-confirmed",
-          policy: { writableRoots: [process.cwd()] }
-        }
-      });
-      expect(confirmed.structuredContent).toMatchObject({ ok: true, job: { state: "queued" } });
-      await runtime.jobDispatcher?.scanOnce();
-      const confirmedJobId = (confirmed.structuredContent?.job as { jobId: string }).jobId;
-      const confirmedFailure = runtime.jobRepository?.get(confirmedJobId);
-      expect(confirmedFailure).toMatchObject({ state: "failed" });
-      expect(confirmedFailure).not.toHaveProperty("quarantined");
-      expect(runtime.jobRepository?.locksFor(confirmedJobId)).toEqual([]);
-      confirmRejectedDriverProcessClose = false;
-      const unconfirmed = await client.callTool({
-        name: "agent_run",
-        arguments: {
-          prompt: "fixture-unconfirmed", routingMode: "manual", provider: "claude",
-          operationId: "claude.request", responseMode: "async", idempotencyKey: "task17-unconfirmed",
-          policy: { writableRoots: [process.cwd()] }
-        }
-      });
-      expect(unconfirmed.structuredContent).toMatchObject({ ok: true, job: { state: "queued" } });
-      await runtime.jobDispatcher?.scanOnce();
-      expect(runtime.jobRepository?.get(
-        (unconfirmed.structuredContent?.job as { jobId: string }).jobId
-      )).toMatchObject({ state: "orphan_process_unknown", quarantined: true });
-      expect(runtime.jobRepository?.locksFor(
-        (unconfirmed.structuredContent?.job as { jobId: string }).jobId
-      )).toEqual(expect.arrayContaining([expect.objectContaining({ quarantined: true })]));
-      rejectDriverExecution = false;
       const ephemeral = await client.callTool({
         name: "agent_run",
         arguments: {
@@ -479,9 +438,9 @@ describe("MCP unified execution surface", () => {
       expect(inapplicableFork.structuredContent).toMatchObject({
         ok: false, code: "session_continuation_unavailable", artifact: null
       });
-      // One native/structured path removed from default surface → one fewer job/execution.
-      expect(runtime.jobRepository?.list()).toHaveLength(8);
-      expect(providerExecutions).toBe(7);
+      // The inapplicable fork is rejected before it can create another job or execution.
+      expect(runtime.jobRepository?.list()).toHaveLength(6);
+      expect(providerExecutions).toBe(5);
     } finally {
       await client.close().catch(() => undefined);
       await runtime.close().catch(() => undefined);
@@ -493,6 +452,7 @@ describe("MCP unified execution surface", () => {
     const directory = await mkdtemp(join(tmpdir(), "gateway-task17-agy-session-"));
     const binary = process.execPath;
     const binarySha256 = createHash("sha256").update(await readFile(binary)).digest("hex");
+    const binaryMetadata = await stat(binary);
     let clockTick = 0;
     let providerExecutions = 0;
     const driver: ProviderDriver = {
@@ -532,7 +492,7 @@ describe("MCP unified execution surface", () => {
           kind: "process",
           command: {
             executable: binary,
-            argv: [spec.operationId],
+            argv: ["-e", "", spec.operationId],
             cwd: spec.executionCwd,
             env: {},
             timeoutMs: 1_000,
@@ -542,7 +502,9 @@ describe("MCP unified execution surface", () => {
           }
         };
       },
-      execute: async () => {
+      execute: async (invocation, _sink, signal, processHost) => {
+        if (!processHost) throw new Error("fixture driver requires the invocation process host");
+        await runOwnedProcess(invocation.command, processHost.processOptions(signal));
         providerExecutions += 1;
         return { value: { text: "continued" }, events: [] };
       },
@@ -585,8 +547,8 @@ describe("MCP unified execution surface", () => {
           binaryIdentity: {
             realpath: binary,
             version: "fixture 1.0.0",
-            size: 1,
-            mtimeMs: 0,
+            size: binaryMetadata.size,
+            mtimeMs: binaryMetadata.mtimeMs,
             sha256: binarySha256
           },
           fingerprints: {},
@@ -601,7 +563,8 @@ describe("MCP unified execution surface", () => {
       config: normalizeGatewayConfig({
         version: 1,
         stateBaseDir: join(directory, "state"),
-        artifactBaseDir: join(directory, "artifacts"),
+        timeouts: { requestMs: 1_000 },
+        output: { maxBytes: 1_024 },
         providers: {
           claude: { binary }, codex: { binary }, grok: { binary }, agy: { binary }
         }

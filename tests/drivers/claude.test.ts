@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { DiscoverySnapshot, ProviderDiscovery } from "../../src/discovery/types.js";
 import { fingerprint } from "../../src/discovery/fingerprint.js";
+import { GATEWAY_PACKAGE_VERSION } from "../../src/jobs/runtimeRevisions.js";
 import type { OperationSpec } from "../../src/jobs/types.js";
 import { normalizeExecutionPolicy } from "../../src/policy/normalize.js";
 import { ClaudeProvider, claudeOperationDescriptors } from "../../src/providers/claude.js";
@@ -42,7 +43,6 @@ import {
   normalizeClaudeOutput
 } from "../../src/providers/drivers/claude/normalize.js";
 import { DriverRegistry } from "../../src/providers/drivers/registry.js";
-import { driverFailureProcessCloseConfirmed } from "../../src/providers/drivers/types.js";
 
 const fixturePath = (name: string): string => fileURLToPath(new URL(`../fixtures/claude/${name}`, import.meta.url));
 const hash = (label: string): string => fingerprint({ fixture: label });
@@ -643,37 +643,6 @@ describe("Claude headless command and execution", () => {
     expect(executor.run).toHaveBeenCalledTimes(1);
   });
 
-  it.each([true, false])(
-    "carries process-close evidence on a rejected execution only when the executor confirms it: %s",
-    async terminationConfirmed => {
-      const driver = createClaudeHeadlessDriver({
-        evidence: headlessEvidence(),
-        inputResolver: async () => input(),
-        executor: {
-          async run() {
-            return {
-              exitCode: null,
-              signal: null,
-              stdout: "",
-              timedOut: true,
-              cancelled: false,
-              outputOverflow: false,
-              terminationConfirmed
-            };
-          }
-        }
-      });
-      const prepared = await driver.prepare(operation(), {
-        policy: normalizeExecutionPolicy({}, { provider: "claude" })
-      });
-      const failure = await driver.execute(prepared, { emit() {} }, new AbortController().signal)
-        .then(() => undefined, error => error as unknown);
-
-      expect(failure).toMatchObject({ code: "timeout" });
-      expect(driverFailureProcessCloseConfirmed(failure)).toBe(terminationConfirmed);
-    }
-  );
-
   it("discovers only the accepted baseline snapshot and fails closed on drift", async () => {
     const evidence = headlessEvidence();
     const driver = createClaudeHeadlessDriver({
@@ -880,14 +849,21 @@ describe("Claude structural normalization", () => {
   });
 });
 
-function fakeMcpClient(pages: readonly unknown[]): ClaudeMcpClient & { calls: string[]; closed: boolean; terminated: boolean } {
+function fakeMcpClient(pages: readonly unknown[]): ClaudeMcpClient & {
+  calls: string[];
+  initializeParams: unknown[];
+  closed: boolean;
+  terminated: boolean;
+} {
   let page = 0;
   return {
     calls: [],
+    initializeParams: [],
     closed: false,
     terminated: false,
-    async initialize() {
+    async initialize(params) {
       this.calls.push("initialize");
+      this.initializeParams.push(params);
       return { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "claude-code", version: "fixture" } };
     },
     notify(method) { this.calls.push(method); },
@@ -911,6 +887,11 @@ describe("Claude Experimental MCP driver", () => {
     ]);
     const result = await inspectClaudeMcpTools(() => client);
     expect(result).toEqual({ tools: acceptedTools, toolListHash: computeClaudeMcpToolListHash(acceptedTools) });
+    expect(client.initializeParams).toEqual([{
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "agent-cli-gateway", version: GATEWAY_PACKAGE_VERSION }
+    }]);
     expect(client.calls).toEqual([
       CLAUDE_MCP_CLIENT_INITIALIZE_METHOD,
       CLAUDE_MCP_CLIENT_INITIALIZED_NOTIFICATION,

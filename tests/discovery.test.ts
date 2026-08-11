@@ -94,6 +94,29 @@ function fixtureDiscoveryManager(
 }
 
 describe("deterministic discovery", () => {
+  it("keeps the default startup snapshot in memory when the XDG cache path is unusable", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-discovery-memory-"));
+    const unusableCacheHome = join(directory, "not-a-directory");
+    await writeFile(unusableCacheHome, "not a directory");
+    vi.stubEnv("XDG_CACHE_HOME", unusableCacheHome);
+    try {
+      const manager = new DiscoveryManager({
+        runner: fixtureRunner(),
+        nativeControlProbe: new FixtureNativeControlProbe(),
+        platform: "linux",
+        architecture: "x64"
+      });
+
+      const snapshot = await manager.startup();
+
+      expect(manager.current()).toBe(snapshot);
+      expect(snapshot.providers.grok.binary).toBe("present");
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("startup discovery never executes a model-shaped command", async () => {
     const seen: PreparedCommand[] = [];
     await fixtureDiscoveryManager(fixtureRunner(seen)).startup();

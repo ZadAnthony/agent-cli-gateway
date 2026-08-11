@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { normalizeGatewayConfig } from "../src/config/schema.js";
-import type { OperationSpec } from "../src/jobs/types.js";
+import type { OperationSpec, ProcessIdentity } from "../src/jobs/types.js";
 import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
+import { InvocationProcessHost } from "../src/process/invocationProcessHost.js";
 import { createBuiltInExecutionDrivers } from "../src/providers/drivers/builtins.js";
 
 function processAlive(pid: number): boolean {
@@ -44,13 +45,13 @@ describe.skipIf(process.platform === "win32")("Grok compatibility process lifecy
     const ready = join(directory, "ready");
     let leaderPid = 0;
     let childPid = 0;
+    let spawnedIdentity: ProcessIdentity | undefined;
     try {
       await writeFile(executable, [
         "#!/bin/sh",
         "sleep 30 &",
         "child=$!",
-        `pgid=$(ps -o pgid= -p $$ | tr -d ' ')`,
-        `printf '%s %s %s\\n' "$$" "$child" "$pgid" > ${JSON.stringify(ready)}`,
+        `printf '%s %s\\n' "$$" "$child" > ${JSON.stringify(ready)}`,
         "wait \"$child\""
       ].join("\n"), "utf8");
       await chmod(executable, 0o700);
@@ -106,21 +107,34 @@ describe.skipIf(process.platform === "win32")("Grok compatibility process lifecy
       const execution = driver.execute(
         invocation,
         { emit() {} },
-        new AbortController().signal
+        new AbortController().signal,
+        new InvocationProcessHost({
+          authorizeSpawn: () => true,
+          authorizeControlStage: () => true,
+          onSpawn: identity => { spawnedIdentity = identity; }
+        })
       ).then(
         () => ({ error: undefined }),
         error => ({ error })
       );
-      const processRecord = (await waitForFile(ready)).trim().split(/\s+/u).map(Number);
+      let processRecord: number[];
+      try {
+        processRecord = (await waitForFile(ready)).trim().split(/\s+/u).map(Number);
+      } catch (error) {
+        const outcome = await execution;
+        throw new Error(
+          `provider did not reach the ready marker: ${String(outcome.error)}`,
+          { cause: error }
+        );
+      }
       leaderPid = processRecord[0] ?? 0;
       childPid = processRecord[1] ?? 0;
-      const pgid = processRecord[2] ?? 0;
       await expect(execution).resolves.toMatchObject({
         error: expect.objectContaining({ code: "timeout" })
       });
 
       await waitForExit(childPid);
-      expect(pgid).toBe(leaderPid);
+      expect(spawnedIdentity).toMatchObject({ pid: leaderPid, pgid: leaderPid });
       expect(processAlive(leaderPid)).toBe(false);
       expect(processAlive(childPid)).toBe(false);
     } finally {

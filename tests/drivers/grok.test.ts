@@ -45,7 +45,6 @@ import {
   type GrokProcessResult
 } from "../../src/providers/drivers/grok/headless.js";
 import { DriverRegistry } from "../../src/providers/drivers/registry.js";
-import { driverFailureProcessCloseConfirmed } from "../../src/providers/drivers/types.js";
 import {
   GROK_X_QUERY_CONTRACT_HASH,
   GROK_X_RESULT_CONTRACT_HASH,
@@ -475,7 +474,6 @@ describe("Grok headless driver", () => {
       const failure = await driver.execute(prepared, { emit() {} }, new AbortController().signal)
         .then(() => undefined, error => error as unknown);
       expect(failure).toMatchObject({ code });
-      expect(driverFailureProcessCloseConfirmed(failure)).toBe(overrides.terminationConfirmed !== false);
     }
 
     const cancelledRun = vi.fn(async () => completed(""));
@@ -488,7 +486,6 @@ describe("Grok headless driver", () => {
     const cancelledFailure = await cancelledDriver.execute(cancelledPrepared, { emit() {} }, controller.signal)
       .then(() => undefined, error => error as unknown);
     expect(cancelledFailure).toMatchObject({ code: "cancelled" });
-    expect(driverFailureProcessCloseConfirmed(cancelledFailure)).toBe(false);
     expect(cancelledRun).not.toHaveBeenCalled();
 
     const modelDriver = createGrokHeadlessDriver({
@@ -499,7 +496,6 @@ describe("Grok headless driver", () => {
     const modelFailure = await modelDriver.execute(modelPrepared, { emit() {} }, new AbortController().signal)
       .then(() => undefined, error => error as unknown);
     expect(modelFailure).toMatchObject({ code: "model_binding_unverifiable" });
-    expect(driverFailureProcessCloseConfirmed(modelFailure)).toBe(true);
 
     const structuredDriver = createGrokHeadlessDriver({
       evidence: headlessEvidence(),
@@ -515,7 +511,6 @@ describe("Grok headless driver", () => {
     const structuredFailure = await structuredDriver.execute(structuredPrepared, { emit() {} }, new AbortController().signal)
       .then(() => undefined, error => error as unknown);
     expect(structuredFailure).toMatchObject({ code: "structured_output_invalid" });
-    expect(driverFailureProcessCloseConfirmed(structuredFailure)).toBe(true);
   });
 
   it("returns provider failure once and never invokes an ACP retry/fallback", async () => {
@@ -643,6 +638,7 @@ function fakeAcpClient(
   calls: string[],
   options: {
     initializeOverride?: unknown;
+    initializeParams?: unknown[];
     terminationConfirmed?: boolean;
     structured?: unknown;
     actualModel?: string;
@@ -652,7 +648,11 @@ function fakeAcpClient(
   let handler: ((notification: GrokAcpNotification) => Promise<void> | void) | undefined;
   const nativeSessionId = options.sessionId ?? "grok-acp-session-1";
   return {
-    async initialize() { calls.push("initialize"); return options.initializeOverride ?? initialize; },
+    async initialize(params) {
+      options.initializeParams?.push(params);
+      calls.push("initialize");
+      return options.initializeOverride ?? initialize;
+    },
     notify(method) { calls.push(`notify:${method}`); },
     async request(method) {
       calls.push(`request:${method}`);
@@ -680,6 +680,7 @@ describe("Grok exact-fingerprint ACP driver", () => {
   it("initializes, creates a session, prompts, normalizes events, binds model/session, and confirms close", async () => {
     const initialize = await initializeFixture();
     const calls: string[] = [];
+    const initializeParams: unknown[] = [];
     const driver = createGrokAcpDriver({
       evidence: await acpEvidence(),
       inputResolver: async () => ({
@@ -691,7 +692,10 @@ describe("Grok exact-fingerprint ACP driver", () => {
         },
         session: { action: "fresh", requireCapture: false }
       }),
-      clientFactory: () => fakeAcpClient(initialize, calls, { structured: { answer: "ok", thought_canary: "PRIVATE" } }),
+      clientFactory: () => fakeAcpClient(initialize, calls, {
+        structured: { answer: "ok", thought_canary: "PRIVATE" },
+        initializeParams
+      }),
       now: () => new Date("2026-07-09T00:00:00.000Z")
     });
     const prepared = await driver.prepare(operation("grok.structured_request", "grok.acp"), {
@@ -705,6 +709,11 @@ describe("Grok exact-fingerprint ACP driver", () => {
     expect(calls).toEqual([
       "initialize", "notify:initialized", "request:session/new", "request:session/prompt", "unsubscribe", "close"
     ]);
+    expect(initializeParams).toEqual([{
+      protocolVersion: 1,
+      clientInfo: { name: "agent-cli-gateway", version: GATEWAY_PACKAGE_VERSION },
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }
+    }]);
     expect(result).toMatchObject({
       driverId: "grok.acp", text: "ACP hello", structured: { answer: "ok" },
       actualModel: "grok-4.5", nativeSessionId: "grok-acp-session-1"

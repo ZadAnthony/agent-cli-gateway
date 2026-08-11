@@ -1,16 +1,21 @@
-import { chmodSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import { RouteDecisionSchema } from "../src/contracts/index.js";
 import { defaultGatewayConfig } from "../src/config/schema.js";
+import { ExecutionService, type ExecutionCreateRequest } from "../src/execution/service.js";
 import { JobRepository } from "../src/jobs/repository.js";
+import { driverEnforcementMatrix } from "../src/policy/enforcementMatrix.js";
+import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
 import {
   InMemoryRoutePlanRepository,
   InMemoryRoutePlanStore,
+  createGatewayRouterAuthority,
   routeBindingHash
 } from "../src/routing/planStore.js";
+import type { RouterPlanInput } from "../src/routing/types.js";
 import { pruneBackups } from "../src/state/backup.js";
 import { StateStore, StateStoreError, type BindRouteAndCreateJobInput } from "../src/state/store.js";
 import {
@@ -22,14 +27,9 @@ import {
   inspectStateRows,
   openFixtureStateStore,
   processRouteFixture,
-  seedBindingDependents,
   seedBackupCanaries,
-  seedPruneSafetyEvidence,
-  seedNullPurgeState,
-  untrustedDurableRouteFixture,
-  updateJobSafetyState
+  untrustedDurableRouteFixture
 } from "../src/state/testing.js";
-import { callJobTool } from "../src/tools/jobTools.js";
 
 function bindingInput(
   route: ReturnType<typeof durableRouteFixture>,
@@ -58,6 +58,81 @@ function bindingInput(
       idempotencyKey
     }
   };
+}
+
+const backupConfig = defaultGatewayConfig();
+const backupPolicy = normalizeExecutionPolicy({
+  gatewayPersistenceMode: "durable",
+  sideEffect: "read_only",
+  memory: "disabled"
+}, { provider: "codex" });
+
+function backupRouting(input: ExecutionCreateRequest, requestHash: string): RouterPlanInput {
+  return {
+    requestHash,
+    catalogRevision: "backup-catalog",
+    policyRevision: "backup-policy",
+    requestedPlanStorage: "process_local",
+    candidates: [{
+      provider: "codex",
+      operationId: "codex.request",
+      driverId: "codex.exec_review",
+      availability: "available",
+      maturity: "stable",
+      driverMaturity: "stable",
+      disposition: "exposed",
+      registered: true,
+      authentication: "ready",
+      requestedModelEligibility: "eligible",
+      inputModalities: ["text"],
+      operationRequirements: { sideEffect: "read_only", workspaceScope: "workspace", networkDomains: [], tools: [] },
+      policyDescriptor: driverEnforcementMatrix["codex.exec_review"].descriptor,
+      nativeFallbackControl: "verified_absent",
+      actualModelVerification: true,
+      uniqueCapabilityFit: 1,
+      taskAffinity: 1,
+      quality: 1,
+      speed: 1
+    }],
+    policy: input.policy,
+    requiredInputModalities: ["text"],
+    modelPolicy: input.modelPolicy,
+    preference: "balanced",
+    originProvider: "codex",
+    offloadPolicy: "allow_primary",
+    allowedProviders: ["codex"],
+    deniedProviders: [],
+    experimentalOperationOptIns: []
+  };
+}
+
+function v2BackupJob(repository: JobRepository, prompt: string) {
+  const authority = createGatewayRouterAuthority({
+    routerRevision: "backup-router",
+    providerOrder: backupConfig.routing.providerOrder,
+    costClasses: backupConfig.routing.costClasses
+  });
+  const service = new ExecutionService({
+    repository,
+    config: backupConfig,
+    ...authority,
+    routing: backupRouting,
+    driverBinding: () => ({
+      descriptorHash: "backup-descriptor",
+      discoveryRevision: "backup-discovery",
+      evidenceHashes: ["backup-evidence"]
+    })
+  });
+  return service.createJob({
+    requestId: "backup-v2-operation",
+    publicOperation: "agent_run",
+    responseMode: "async",
+    route: { mode: "manual", provider: "codex", operationId: "codex.request" },
+    arguments: { prompt },
+    policy: backupPolicy,
+    modelPolicy: "provider_default",
+    idempotencyKey: "backup-v2-operation"
+  }).job;
 }
 
 describe("StateStore", () => {
@@ -172,7 +247,7 @@ describe("StateStore", () => {
         expect(Object.getPrototypeOf(tx)).toBeNull();
         expect(reflected).toEqual([
           "acquireLease", "assertLease", "bindRouteAndCreateJob", "createIdempotentJob",
-          "markSensitivePurgePending", "onCommit", "onRollback", "releaseLease", "renewLease"
+          "onCommit", "onRollback", "releaseLease", "renewLease"
         ]);
         const unsafe = tx as any;
         for (const method of [
@@ -530,13 +605,8 @@ describe("StateStore", () => {
     const prompt = "BACKUP_V2_PROMPT_SECRET";
     try {
       const repository = new JobRepository(fixture.store);
-      const started = await callJobTool("job_start", {
-        toolName: "codex_exec",
-        arguments: { prompt },
-        idempotencyKey: "backup-v2-operation"
-      }, { jobRepository: repository, config: defaultGatewayConfig() });
-      if (started.isError || started.content[0]?.type !== "text") throw new Error("v2 job creation failed");
-      const jobId = String((JSON.parse(started.content[0].text) as { jobId: string }).jobId);
+      const job = v2BackupJob(repository, prompt);
+      const jobId = job.jobId;
       const spec = repository.get(jobId)!.operationSpec as Record<string, unknown>;
 
       const backupPath = fixture.store.createSanitizedBackup(fixture.backupDirectory, {
@@ -626,160 +696,6 @@ describe("StateStore", () => {
     }
   });
 
-  it("retains markers and replay through the full default idempotency lifetime", () => {
-    const fixture = openFixtureStateStore();
-    const route = durableRouteFixture(fixture.store);
-    try {
-      const initial = bindingInput(route, "marker");
-      initial.job.payload = { retainedUntilGraphPrune: true };
-      fixture.store.transaction(tx => tx.bindRouteAndCreateJob(initial));
-      seedBindingDependents(fixture.databasePath, "job-marker");
-      updateJobSafetyState(fixture.databasePath, "job-marker", { state: "succeeded" });
-      const [marker] = inspectStateRows(fixture.databasePath, "route_plan_consumptions");
-      expect(marker).toMatchObject({
-        claim_type: "durable",
-        request_hash: route.command.requestHash,
-        expires_at_ms: Date.parse("2026-07-11T00:05:00.000Z")
-      });
-      expect(Number(marker.retain_until_ms)).toBeGreaterThanOrEqual(Date.parse("2026-08-10T00:00:00.000Z"));
-      fixture.setNow("2026-07-19T00:00:00.000Z");
-      expect(fixture.store.pruneRouteConsumptionMarkers(1)).toBe(0);
-      let planTouched = false;
-      const replay = fixture.store.transaction(tx => tx.bindRouteAndCreateJob({
-        ...bindingInput(route, "marker-retry", "key-marker"),
-        routePlanStore: {
-          reserveForBinding: () => {
-            planTouched = true;
-            throw new Error("must not touch plan");
-          }
-        }
-      }));
-      expect(replay.replayed).toBe(true);
-      expect(planTouched).toBe(false);
-      fixture.setNow("2026-08-11T00:00:00.000Z");
-      expect(fixture.store.pruneRouteConsumptionMarkers(1)).toBe(1);
-      expect(fixture.store.pruneRouteConsumptionMarkers(1)).toBe(0);
-      for (const table of [
-        "route_plan_consumptions", "route_decisions", "jobs", "job_payloads", "idempotency_keys",
-        "job_events", "resource_locks", "artifacts", "purge_audit", "route_plans"
-      ]) expect(inspectStateRows(fixture.databasePath, table)).toEqual([]);
-
-      fixture.store.close();
-      const reopened = StateStore.open({
-        path: fixture.databasePath,
-        backupDirectory: fixture.backupDirectory,
-        clock: () => new Date("2026-08-11T00:00:00.000Z")
-      });
-      try {
-        let touched = false;
-        expect(() => reopened.transaction(tx => tx.bindRouteAndCreateJob({
-          ...bindingInput(route, "after-prune", "key-marker"),
-          routePlanStore: {
-            reserveForBinding: () => {
-              touched = true;
-              throw new Error("route_stale");
-            }
-          }
-        }))).toThrow("route_stale");
-        expect(touched).toBe(false);
-      } finally {
-        reopened.close();
-      }
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("preserves every binding graph with unresolved pruning safety state", () => {
-    const cases: Array<{
-      name: string;
-      job: Parameters<typeof updateJobSafetyState>[2];
-      evidence?: Parameters<typeof seedPruneSafetyEvidence>[3];
-    }> = [
-      { name: "queued", job: {} },
-      { name: "running", job: { state: "running" } },
-      { name: "active-lease", job: {
-        state: "succeeded", leaseOwner: "worker-1", leaseExpiresAt: "2026-09-01T00:00:00.000Z"
-      } },
-      { name: "orphan", job: { state: "orphan_process_unknown" } },
-      { name: "spawn-intent", job: { state: "succeeded", spawnIntentAt: "2026-07-11T00:00:00.000Z" } },
-      { name: "active-lock", job: { state: "succeeded" }, evidence: { lockQuarantined: 0 } },
-      { name: "quarantined-lock", job: { state: "succeeded" }, evidence: { lockQuarantined: 1 } },
-      { name: "pending-artifact", job: { state: "succeeded" }, evidence: {
-        artifactState: "pending", auditState: "pending"
-      } },
-      { name: "residual-artifact", job: { state: "succeeded" }, evidence: {
-        artifactState: "residual", auditState: "residual"
-      } },
-      { name: "unknown-audit", job: { state: "succeeded" }, evidence: {
-        artifactState: "complete", auditState: "unknown"
-      } },
-      { name: "malformed-artifact", job: { state: "succeeded" }, evidence: {
-        artifactState: "", auditState: "complete"
-      } },
-      { name: "malformed-audit", job: { state: "succeeded" }, evidence: {
-        artifactState: "complete", auditState: ""
-      } },
-      { name: "unconfirmed-body", job: { state: "succeeded" }, evidence: {
-        artifactState: "complete"
-      } }
-    ];
-    for (const item of cases) {
-      const fixture = openFixtureStateStore();
-      const route = durableRouteFixture(fixture.store, `blocked-${item.name}`);
-      const jobId = `job-blocked-${item.name}`;
-      try {
-        fixture.store.transaction(tx => tx.bindRouteAndCreateJob(
-          bindingInput(route, `blocked-${item.name}`)
-        ));
-        updateJobSafetyState(fixture.databasePath, jobId, item.job);
-        if (item.evidence) seedPruneSafetyEvidence(
-          fixture.databasePath, jobId, item.name, item.evidence
-        );
-        fixture.setNow("2026-08-11T00:00:00.000Z");
-        expect(fixture.store.pruneRouteConsumptionMarkers(1), item.name).toBe(0);
-        expect(inspectStateRows(fixture.databasePath, "route_plan_consumptions"), item.name).toHaveLength(1);
-        expect(inspectStateRows(fixture.databasePath, "jobs"), item.name).toHaveLength(1);
-        if (item.evidence?.lockQuarantined !== undefined) {
-          expect(inspectStateRows(fixture.databasePath, "resource_locks"), item.name).toHaveLength(1);
-        }
-        if (item.evidence?.artifactState !== undefined) {
-          expect(inspectStateRows(fixture.databasePath, "artifacts"), item.name).toHaveLength(1);
-        }
-      } finally {
-        fixture.close();
-      }
-    }
-  });
-
-  it("treats NULL artifact and audit purge states as blocking evidence", () => {
-    for (const target of ["artifact", "audit"] as const) {
-      const fixture = openFixtureStateStore();
-      const suffix = `null-${target}`;
-      const route = durableRouteFixture(fixture.store, suffix);
-      const jobId = `job-${suffix}`;
-      try {
-        fixture.store.transaction(tx => tx.bindRouteAndCreateJob(bindingInput(route, suffix)));
-        updateJobSafetyState(fixture.databasePath, jobId, { state: "succeeded" });
-        seedNullPurgeState(fixture.databasePath, jobId, target);
-        fixture.setNow("2026-08-11T00:00:00.000Z");
-        expect(fixture.store.pruneRouteConsumptionMarkers(1), target).toBe(0);
-        expect(inspectStateRows(fixture.databasePath, "route_plan_consumptions"), target).toHaveLength(1);
-        expect(inspectStateRows(fixture.databasePath, target === "artifact" ? "artifacts" : "purge_audit"), target)
-          .toHaveLength(1);
-
-        fixture.store.close();
-        expect(() => StateStore.open({
-          path: fixture.databasePath,
-          backupDirectory: fixture.backupDirectory,
-          clock: () => new Date("2026-08-11T00:00:00.000Z")
-        })).toThrowError(expect.objectContaining({ code: expect.stringMatching(/schema|metadata/u) }));
-      } finally {
-        fixture.close();
-      }
-    }
-  });
-
   it("prunes backups after the seven-day default", () => {
     const fixture = openFixtureStateStore();
     try {
@@ -789,6 +705,28 @@ describe("StateStore", () => {
       expect(pruneBackups(fixture.backupDirectory, new Date("2026-07-11T00:00:00Z"))).toContain(old);
       expect(() => statSync(old)).toThrow();
     } finally {
+      fixture.close();
+    }
+  });
+
+  it("does not recreate purge startup files or a backup directory for current schema state", () => {
+    const fixture = openFixtureStateStore();
+    let reopened: StateStore | undefined;
+    try {
+      fixture.store.close();
+      rmSync(fixture.backupDirectory, { recursive: true, force: true });
+      rmSync(join(fixture.directory, "purge-inspection.key"), { force: true });
+
+      reopened = StateStore.open({
+        path: fixture.databasePath,
+        backupDirectory: fixture.backupDirectory,
+        clock: () => new Date("2026-07-11T00:00:00.000Z")
+      });
+
+      expect(existsSync(fixture.backupDirectory)).toBe(false);
+      expect(existsSync(join(fixture.directory, "purge-inspection.key"))).toBe(false);
+    } finally {
+      reopened?.close();
       fixture.close();
     }
   });

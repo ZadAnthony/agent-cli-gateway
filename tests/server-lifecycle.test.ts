@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { normalizeGatewayConfig } from "../src/config/schema.js";
 import { JobRepository } from "../src/jobs/repository.js";
@@ -57,13 +57,36 @@ describe("Gateway durable lifecycle", () => {
     }
   });
 
+  it("starts with fake probes and retains discovery in memory when XDG cache storage is unusable", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-memory-startup-"));
+    const unusableCacheHome = join(directory, "not-a-directory");
+    await writeFile(unusableCacheHome, "not a directory");
+    vi.stubEnv("XDG_CACHE_HOME", unusableCacheHome);
+    const runtime = createGatewayServer({
+      config: normalizeGatewayConfig({
+        version: 1,
+        stateBaseDir: join(directory, "state")
+      }),
+      discoveryRunner
+    });
+    try {
+      const snapshot = await runtime.startup();
+
+      expect(runtime.discovery.current()).toBe(snapshot);
+      expect(snapshot.providers.codex.binary).toBe("present");
+    } finally {
+      await runtime.close().catch(() => undefined);
+      vi.unstubAllEnvs();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("constructs without durable I/O, exposes jobs only after startup, and closes owned state idempotently", async () => {
     const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-lifecycle-"));
     const stateBaseDir = join(directory, "state");
     const config = normalizeGatewayConfig({
       version: 1,
-      stateBaseDir,
-      artifactBaseDir: join(directory, "artifacts")
+      stateBaseDir
     });
     const runtime = createGatewayServer({
       config,

@@ -1,7 +1,11 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { isAbsolute, normalize, resolve } from "node:path";
 
-import { normalizeGatewayConfig, type NormalizedGatewayConfig } from "../config/schema.js";
+import {
+  normalizeGatewayConfig,
+  normalizeQueuedV1GatewayConfig,
+  type NormalizedGatewayConfig
+} from "../config/schema.js";
 import { fingerprint } from "../discovery/fingerprint.js";
 import { canonicalJson } from "./idempotency.js";
 import { POLICY_REVISION_SEED } from "./runtimeRevisions.js";
@@ -15,6 +19,19 @@ export interface InternalWorkerBootstrap {
   statePath: string;
   config: NormalizedGatewayConfig;
   policyRevision: string;
+}
+
+/**
+ * A v2 worker bootstrap that still contains the removed artifact runtime
+ * cannot satisfy the current execution-revision contract. Its envelope is
+ * verified before this is surfaced so the caller can terminalize the leased
+ * job without loading a provider or reviving the removed runtime.
+ */
+export class LegacyV2ArtifactBootstrapIncompatibleError extends Error {
+  constructor(readonly statePath: string) {
+    super("Historical v2 artifact bootstrap is incompatible with this Gateway runtime");
+    this.name = "LegacyV2ArtifactBootstrapIncompatibleError";
+  }
 }
 
 export type InternalWorkerBootstrapEnv = Record<
@@ -38,27 +55,26 @@ function equalFingerprint(actual: string, expected: string): boolean {
 }
 
 export function executionConfigProjection(config: NormalizedGatewayConfig): Record<string, unknown> {
+  if (config.version === 1) return { ...config.legacyV1ExecutionProjection };
   return {
-    version: 1,
-    artifactBaseDir: config.artifactBaseDir,
+    version: 2,
+    executionMode: config.executionMode,
     stateBaseDir: config.stateBaseDir,
-    providers: config.providers,
+    // CLI invocations may add a model or effort to the in-memory config while
+    // constructing a one-shot request. Those are invocation inputs, not v2
+    // configuration fields, so never serialize them into a durable bootstrap.
+    providers: Object.fromEntries(Object.entries(config.providers).map(([provider, value]) => [provider, {
+      enabled: value.enabled,
+      binary: value.binary
+    }])),
     tools: config.tools,
     routing: {
-      ...(config.routing.primaryProvider === null ? {} : { primaryProvider: config.routing.primaryProvider }),
-      offloadPolicy: config.routing.offloadPolicy,
       providerOrder: config.routing.providerOrder,
       costClasses: config.routing.costClasses
     },
-    context: config.context,
-    access: config.access,
-    network: config.network,
-    sideEffects: config.sideEffects,
-    persistence: config.persistence,
-    concurrency: config.concurrency,
+    sideEffects: { hostPrivilegedRouting: config.sideEffects.hostPrivilegedRouting },
     timeouts: config.timeouts,
-    output: config.output,
-    transport: { kind: "stdio" }
+    output: config.output
   };
 }
 
@@ -83,13 +99,21 @@ export function internalWorkerStatePath(value: string): string {
 }
 
 export function computeJobPolicyRevision(config: NormalizedGatewayConfig): string {
+  const routing = config.version === 1
+    ? {
+        ...config.legacyV1ExecutionProjection.routing,
+        // Historic v1 policy canonicalization included this default even when
+        // execution projection omitted an unset optional field.
+        primaryProvider: config.legacyV1ExecutionProjection.routing.primaryProvider ?? null
+      }
+    : config.routing;
   return fingerprint({
     revision: POLICY_REVISION_SEED,
     access: config.access,
     network: config.network,
     sideEffects: config.sideEffects,
     persistence: config.persistence,
-    routing: config.routing
+    routing
   });
 }
 
@@ -112,6 +136,35 @@ export function createInternalWorkerBootstrapEnv(
   };
 }
 
+function isCanonicalLegacyV2ArtifactBootstrap(
+  parsed: Record<string, unknown>,
+  statePath: string,
+  configValue: string,
+  fingerprintValue: string
+): boolean {
+  const legacyConfig = parsed.config;
+  if (!isRecord(legacyConfig) || legacyConfig.version !== 2 ||
+      typeof legacyConfig.artifactBaseDir !== "string" || legacyConfig.artifactBaseDir.length === 0) {
+    return false;
+  }
+  const { artifactBaseDir, ...currentConfig } = legacyConfig;
+  let normalized: NormalizedGatewayConfig;
+  try {
+    normalized = normalizeGatewayConfig(currentConfig);
+  } catch {
+    return false;
+  }
+  if (computeJobPolicyRevision(normalized) !== parsed.policyRevision) return false;
+  const expectedSerialized = canonicalJson({
+    version: 1,
+    statePath,
+    policyRevision: parsed.policyRevision,
+    config: { ...executionConfigProjection(normalized), artifactBaseDir }
+  });
+  return parsed.statePath === statePath && configValue === expectedSerialized &&
+    equalFingerprint(fingerprintValue, digest(expectedSerialized));
+}
+
 export function parseInternalWorkerBootstrap(env: NodeJS.ProcessEnv): InternalWorkerBootstrap | undefined {
   const stateValue = env[INTERNAL_WORKER_STATE_PATH_ENV];
   const configValue = env[INTERNAL_WORKER_CONFIG_ENV];
@@ -130,7 +183,12 @@ export function parseInternalWorkerBootstrap(env: NodeJS.ProcessEnv): InternalWo
       typeof parsed.policyRevision !== "string" || !isRecord(parsed.config)) {
     throw new Error("Invalid internal worker bootstrap");
   }
-  const config = normalizeGatewayConfig(parsed.config);
+  if (isCanonicalLegacyV2ArtifactBootstrap(parsed, statePath, configValue!, fingerprintValue!)) {
+    throw new LegacyV2ArtifactBootstrapIncompatibleError(statePath);
+  }
+  const config = isRecord(parsed.config) && parsed.config.version === 1
+    ? normalizeQueuedV1GatewayConfig(parsed.config)
+    : normalizeGatewayConfig(parsed.config);
   const policyRevision = computeJobPolicyRevision(config);
   if (policyRevision !== parsed.policyRevision) throw new Error("Internal worker policy revision mismatch");
   const expectedSerialized = canonicalJson({
