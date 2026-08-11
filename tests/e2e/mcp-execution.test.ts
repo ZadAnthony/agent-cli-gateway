@@ -205,6 +205,11 @@ describe("MCP unified execution surface", () => {
     const client = new Client({ name: "task17-runtime-client", version: "0.1.0" });
     try {
       await runtime.startup();
+      // Keep this fixture deterministic across fast and slow CI hosts. The
+      // assertions below explicitly drive one scan after all four jobs are
+      // queued; a live interval can otherwise hold the scanner lease while
+      // the explicit scan returns without doing work.
+      await runtime.jobDispatcher?.stop();
       await Promise.all([runtime.server.connect(serverTransport), client.connect(clientTransport)]);
       const unavailableTools = await client.listTools();
       const unavailableToolNames = unavailableTools.tools.map(tool => tool.name);
@@ -354,11 +359,24 @@ describe("MCP unified execution surface", () => {
           policy: { writableRoots: [process.cwd()] }
         }
       });
-      for (let attempt = 0; attempt < 100 && runtime.jobRepository!.list().length < 6; attempt += 1) {
-        await new Promise<void>(resolve => setImmediate(resolve));
+      const queuedDeadline = Date.now() + 500;
+      while (runtime.jobRepository!.list().length < 5 && Date.now() < queuedDeadline) {
+        await new Promise<void>(resolve => setTimeout(resolve, 5));
       }
+      const beforeSynchronousScan = runtime.jobRepository!.list().map(job => ({ jobId: job.jobId, state: job.state }));
+      expect(beforeSynchronousScan).toHaveLength(5);
       await runtime.jobDispatcher?.scanOnce();
       const synchronousResult = await synchronous;
+      if (synchronousResult.structuredContent?.ok !== true) {
+        throw new Error(JSON.stringify({
+          result: synchronousResult.structuredContent,
+          beforeSynchronousScan,
+          afterSynchronousScan: runtime.jobRepository!.list().map(job => ({ jobId: job.jobId, state: job.state })),
+          dispatcherError: runtime.jobDispatcher?.lastError instanceof Error
+            ? runtime.jobDispatcher.lastError.message
+            : runtime.jobDispatcher?.lastError
+        }));
+      }
       expect(synchronousResult).toMatchObject({
         structuredContent: {
           ok: true,
