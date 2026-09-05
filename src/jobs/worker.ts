@@ -245,6 +245,7 @@ export class JobWorker {
     let processObserved = false;
     let providerSpawnDeniedForCwd = false;
     let processCloseConfirmed = false;
+    let spawnIntentRecorded = false;
     try {
       const locks = operation.locks;
       if (locks.length > 0) this.repository.acquireLocks(jobId, leased.fence, this.options.ownerId, locks);
@@ -257,12 +258,34 @@ export class JobWorker {
         return cancelled;
       }
       this.repository.recordSpawnIntent(jobId, leased.fence, this.options.ownerId);
+      spawnIntentRecorded = true;
       this.crash("after_spawn_intent", jobId);
       if (this.repository.get(jobId)?.state === "cancelling") controller.abort();
     } catch (error) {
       this.controllers.delete(jobId);
       if (error instanceof JobError && error.code === "stale_fence") return this.repository.reconcile(jobId);
-      throw error;
+      // 已记录启动意图后的崩溃仍交给原有隔离路径，不能当作确定未启动的失败。
+      if (spawnIntentRecorded) throw error;
+      const current = this.repository.get(jobId);
+      if (current?.state === "cancelled") return current;
+      if (current?.state === "cancelling") {
+        return this.repository.markCancelled(jobId, leased.fence, this.options.ownerId, true);
+      }
+      if (error instanceof JobError && (error.code === "provider_busy" || error.code === "resource_busy") &&
+          current?.state === "running" && !current.spawnIntentAt && !current.cancellationRequestedAt) {
+        // Normal execution only locks a session identity.  A temporarily
+        // occupied identity remains queued behind its active turn instead of
+        // becoming a permanent failure before any provider process exists.
+        return this.repository.requeueUnspawned(jobId, leased.fence, this.options.ownerId);
+      }
+      const failure = sanitizedFailureDiagnostic(error);
+      return this.repository.fail(
+        jobId,
+        leased.fence,
+        this.options.ownerId,
+        failure.code,
+        failure.details
+      );
     }
     monitor = setInterval(() => {
       try {

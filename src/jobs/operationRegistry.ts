@@ -108,6 +108,7 @@ export class OperationRegistry {
     const route = decision as Record<string, unknown>;
     const revisions = route.revisions as Record<string, unknown> | undefined;
     const args = stored.arguments as Record<string, unknown>;
+    const sessionBinding = stored.sessionBinding;
     let validatedLocks: readonly JobLockRequest[];
     try {
       if (!Array.isArray(envelope.locks)) return undefined;
@@ -125,8 +126,12 @@ export class OperationRegistry {
         stored.toolName !== operation.requestToolName || !stored.arguments || Array.isArray(stored.arguments) ||
         typeof stored.arguments !== "object" ||
         (value.provider === "codex" && args.workingDir !== value.executionCwd) ||
-        JSON.stringify(validatedLocks) !== JSON.stringify(canonicalOperationLocks(value.provider, args, value.cwdIdentity)) ||
-        boundOperationDigest(value.provider, args, value.executionCwd, value.cwdIdentity) !== value.argumentDigest) return undefined;
+        (args.cwd !== undefined && args.cwd !== value.executionCwd) ||
+        JSON.stringify(validatedLocks) !== JSON.stringify(
+          canonicalOperationLocks(value.provider, args, value.cwdIdentity, sessionBinding)
+        ) ||
+        boundOperationDigest(value.provider, args, value.executionCwd, value.cwdIdentity, sessionBinding) !==
+          value.argumentDigest) return undefined;
     if (typeof revisions.catalog !== "string" || typeof revisions.router !== "string" ||
         typeof revisions.policy !== "string") return undefined;
     if (!executionCwdStillCanonical(value)) return undefined;

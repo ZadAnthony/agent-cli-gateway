@@ -1,7 +1,8 @@
 # Client Integration
 
-Local stdio MCP. Prefer **zero install** through the pinned, prebuilt GitHub
-Release asset with `npx` (Agent-friendly). Global bin is optional.
+Local stdio MCP. Prefer **zero install** through the pinned v0.3.0 GitHub
+Release tarball with `npx` (Agent-friendly). Global bin is optional. The
+release artifact channel is GitHub Releases, not the npm registry.
 
 Do not wrap the command with scripts that print banners or diagnostics to stdout.
 Client config only launches the Gateway — no driver resolvers, executors, or evidence objects.
@@ -25,14 +26,26 @@ execution/provider failure, and `2` for CLI input or bootstrap validation
 failure. Validate the canonical envelope first, then validate the value shape
 for the selected operation.
 
-## Generic MCP Client (recommended)
+For long research, select a caller-owned file with `run --config PATH` and set
+`timeouts.requestMs` there, or use `run --timeout-ms N` for one invocation.
+The default is 600 seconds of provider execution. `--timeout-ms` accepts a
+positive integer up to `2147483647` for normal and specialist operations. Set
+the caller's process/tool deadline above the Gateway's execution and settlement
+budgets, including startup and any queue wait; changing only the caller deadline
+leaves the Gateway budget unchanged. See
+[Request And Terminal Wait Budgets](CONFIGURATION.md#request-and-terminal-wait-budgets)
+for the configuration and timing contract. On caller cancellation, send
+`SIGTERM` to a one-shot Gateway and wait for its cleanup before escalating;
+`SIGKILL` cannot run the cancellation handler.
+
+## Generic MCP Client
 
 ```json
 {
   "mcpServers": {
     "agent-cli-gateway": {
       "command": "npx",
-      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz"]
+      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz"]
     }
   }
 }
@@ -50,29 +63,67 @@ If `agent-cli-gateway` is already on `PATH`:
 }
 ```
 
-## Codex CLI
+## Development checkout
+
+Build the checkout before using its local MCP surface:
+
+```bash
+cd /absolute/path/to/agent-cli-gateway
+npm ci
+npm run build
+```
+
+Point a development MCP client at the local build:
+
+```json
+{
+  "mcpServers": {
+    "agent-cli-gateway-local": {
+      "command": "node",
+      "args": ["/absolute/path/to/agent-cli-gateway/dist/cli.js"]
+    }
+  }
+}
+```
+
+## Codex CLI (v0.3.0 release target)
 
 Codex uses `~/.codex/config.toml`. Minimal entry with npx:
 
 ```toml
 [mcp_servers.agent_cli_gateway]
 command = "npx"
-args = ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz"]
+args = ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz"]
 startup_timeout_sec = 30
-tool_timeout_sec = 180
+tool_timeout_sec = 75
 ```
 
-Or install the pinned GitHub release globally and use the binary
+This timeout is for the default asynchronous workflow: `agent_run` returns a
+durable job, and each `job_wait` call waits at most 60 seconds. For an explicit
+synchronous call, set the client timeout above queue wait + execution budget +
+`idleMs` + startup/routing margin. The default fixed budgets alone total 1230
+seconds; a per-request execution override can require more.
+
+Codex's MCP approval rules still apply. With `approval_policy = "never"`, a
+tool that requires approval can be rejected before the Gateway creates a job.
+For an already authorized unattended task, `codex exec --approve-for-me`
+routes approvals to Codex's automatic reviewer and selects its workspace-write
+sandbox. Use the host's normal approval controls for interactive tasks.
+
+Or install the pinned GitHub release tarball globally and use the binary
 (`command = "agent-cli-gateway"`, no args):
 
 ```bash
-npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz'
+npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz'
 ```
 
-Optional: narrow `enabled_tools` if the client should not see every tool. When the
-corresponding CLI is ready, Codex image generation (`codex_generate_image`) and Grok
-media tools (`grok_generate_image` / `grok_edit_image` / `grok_generate_video`)
-appear in the tool list. Multi-turn uses `agent_continue` with a gateway `sessionId`
+Optional: narrow `enabled_tools` if the client should not see every tool. The
+default surface contains the core status, model discovery, agent, session, and
+job tools. `tools.surface: "full"` preserves legacy and specialist provider
+interfaces, including the retained Grok compatibility facades
+`grok_generate_image`, `grok_edit_image`, and `grok_generate_video`. They are
+for older full-surface consumers; normal prompt work uses `agent_run` and
+`agent_continue`. Multi-turn uses `agent_continue` with a gateway `sessionId`
 from a prior `agent_run` (Claude, Codex, Grok, Agy).
 
 ## Claude Code / Claude CLI
@@ -80,7 +131,7 @@ from a prior `agent_run` (Claude, Codex, Grok, Agy).
 Register once for the current project (npx, no global install):
 
 ```bash
-claude mcp add --transport stdio agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz'
+claude mcp add --transport stdio agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz'
 ```
 
 Or with a global bin:
@@ -92,7 +143,7 @@ claude mcp add --transport stdio agent-cli-gateway -- agent-cli-gateway
 Register for all projects:
 
 ```bash
-claude mcp add --transport stdio --scope user agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz'
+claude mcp add --transport stdio --scope user agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz'
 ```
 
 Check connection:
@@ -115,7 +166,7 @@ For immediate use, use this **manual development configuration** if your Claude 
   "mcpServers": {
     "agent-cli-gateway": {
       "command": "npx",
-      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.2.0/agent-cli-gateway-0.2.0.tgz"]
+      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz"]
     }
   }
 }
@@ -127,7 +178,7 @@ Packaging this server as `.mcpb` is a later candidate for a first-class Desktop 
 
 ## Development Checkout
 
-Use source-path commands only when running from a local repository checkout during development:
+Use the built local entry point when running from a repository checkout:
 
 ```bash
 cd /path/to/agent-cli-gateway
@@ -135,35 +186,152 @@ npm ci
 npm run build
 ```
 
-Direct source command:
+The local MCP command is:
 
 ```bash
-./node_modules/.bin/tsx ./src/cli.ts
+node /path/to/agent-cli-gateway/dist/cli.js
 ```
 
 ## Recommended First Calls
 
 Use `gateway_status` with `{}` to verify the MCP connection without invoking a
-model. Then make the smallest read-only request:
+model. `agent_run` requires both `provider` and `prompt`, starts
+asynchronously by default, and uses `workspace_write` for a coding task unless
+`access: "read_only"` is explicit:
 
 ```text
-agent_run({ "prompt": "Reply with the name of the provider CLI you are using." })
+agent_run({
+  "provider": "codex",
+  "prompt": "Create a short implementation plan for this repository.",
+  "cwd": "/absolute/workspace",
+  "access": "workspace_write"
+})
 ```
 
-For a synchronous read-only request, no caller-supplied `idempotencyKey` is
-needed. Asynchronous or write-capable requests require one. Poll async work
-with `job_status`, then call `job_result`; `job_events` is available when the
-optional full tool surface is enabled. Catalog tools, `job_list`, `job_events`,
-and `agent_fork` are also full-surface controls rather than default tools.
-`agent_continue` requires a verified durable Gateway session identity returned
-by an earlier call.
+`cwd` is the task working directory. `workspace_write` requests native CLI edit
+permission; it is not a blanket per-root containment guarantee. Use the
+separately supported explicit `writableRoots` policy boundary when the caller
+needs a stronger declared write scope.
 
-## Experimental Grok X Search
+For unattended Antigravity file and command tasks, use `provider: "agy"` with
+`access: "full_access"`. Only the compatibility Agy adapter translates this to
+native approval of all tools; the default remains `workspace_write`, and no
+other provider receives that approval.
 
-`grok_x_search` is not registered by default. The exact normalized
-Experimental opt-in id `grok.x_search` in the Gateway `tools.experimental` config is
-required. The facade name `grok_x_search` is not a valid opt-in id. With the
-exact opt-in, the facade is listed and routed through the unified driver.
+Save `job.jobId`, then call `job_wait` to wait for up to 60 seconds:
+
+```text
+job_wait({ "jobId": "<jobId>", "timeoutMs": 60000 })
+```
+
+A successful `job_wait` or `job_result` returns
+`value: { job, result }`. `result` is `null` until there is a stored result;
+otherwise it contains `ok` and any text, structured data, model, error,
+session, file, or link fields. Stored failures include a concise
+Gateway-authored message and bounded `details.stage` and `details.reason` when
+available; raw provider stderr is never returned. Reaching the wait limit does
+not cancel the job. `job_list` returns the latest 100 jobs in descending order
+by default; pass a positive `limit` to request another count. Use
+`agent_sessions` plus `agent_read` for a session and its bounded history. The
+latter returns `value: { session, jobs }`; it does not otherwise expose raw
+native provider IDs.
+
+When a completed `job_result` includes
+`value.result.session.gatewaySessionId`, continue it with:
+
+```text
+agent_continue({
+  "sessionId": "<gatewaySessionId>",
+  "prompt": "Turn the plan into the first implementation step."
+})
+```
+
+That Gateway session id is distinct from the native provider session.
+`agent_continue` requires `sessionId` and `prompt`, accepts the same optional
+task fields as `agent_run` except `provider`, and preserves the bound provider.
+When continuation fields are omitted, it uses the latest job's `cwd` and the
+explicit model, effort, and access choices from the new session.
+The inherited access fields and per-invocation memory behavior are defined in
+[Configuration](CONFIGURATION.md#defaults-and-enums).
+
+For a verified active session with a recoverable execution directory, the
+session object can also contain `nativeResume: { id, cwd, executable, argv }`.
+This is an optional direct-CLI handoff, not a replacement for the distinct
+Gateway `sessionId` used by `agent_continue`. The field can appear in
+`agent_sessions`, `agent_read`, synchronous agent results, and a stored
+`job_wait` or `job_result` result. Use the supplied `cwd` and argument array;
+if a consumer turns the array into a shell command, it must quote each value.
+See [Native CLI handoff](../README.md#native-cli-handoff) for the fixed
+per-provider argument forms.
+
+`timeoutMs` on `agent_run` or `agent_continue` selects a positive execution
+budget up to `2147483647` milliseconds for that job. When omitted, the
+configured ten-minute default applies. The job retains its selected budget
+across restart. A synchronous response can wait through execution and cleanup;
+`job_wait` remains a separate observation tool capped at 60 seconds and does
+not cancel work. Use `job_cancel` when cancellation is intended.
+
+New clients should use `agent_continue` for continuation. Legacy provider
+continuation facades on the full surface are compatibility-only and do not
+provide the same session cwd/settings inheritance. In particular,
+`agy_resume_conversation` can swap a Gateway/native id but cannot recover the
+original cwd when the Gateway was launched elsewhere.
+
+`idempotencyKey` is optional. Reusing the same key for the same explicit retry
+deduplicates that retry. Omitting it means there is no cross-retry deduplication
+guarantee.
+
+For a fresh session in the selected-provider flow, per-call `model` and
+`effort` take precedence over optional `providers.<id>.model` and
+`providers.<id>.effort` defaults, then native CLI defaults. Full-surface legacy
+auto/agent routing uses explicit request settings or native CLI defaults; it
+does not apply the selected provider's configured Gateway defaults.
+`provider_models` is useful for discovery, but a normal request does not wait
+for it. Exact model proof is required only for an explicit strict request; an
+unknown actual model does not fail a normal one.
+
+Result text can include absolute output paths or URLs. When an adapter provides
+generic output references, they appear within `value.result`:
+
+```text
+files: [{ path: "/absolute/workspace/output.png", mimeType: "image/png" }]
+links: ["https://example.com/result"]
+```
+
+`files` and `links` are optional; callers should not treat them as an automatic
+inventory of every artifact.
+
+For Grok, normal prompts are the main path. Describe a search or media task in
+`agent_run`, then continue the returned session when the task needs another
+turn. The provider can use native X search plus image generation, image editing,
+and video tools when available to its installed CLI and account. Ordinary Grok
+image, edit, and video results can report absolute output paths in
+`value.result.text`; X results can also provide `links`.
+
+### Agy headless limitation
+
+The installed Agy headless mode can soft-deny file reads and command
+confirmations even when its edit setting is active, then exit successfully with
+an explanatory reply. Gateway returns that reply for the primary agent to
+assess; it is not proof that the requested task completed.
+
+## Grok normal sessions and legacy X search
+
+Normal Grok sessions use provider-native search and media tools from the task
+prompt. The legacy X and media interfaces remain available on the full surface
+for compatibility; they are not needed for the default session path.
+
+The full-surface `grok_request` facade also accepts optional serialized
+`jsonSchema` and `disableWebSearch` inputs. Gateway forwards both to Grok. If
+`jsonSchema` is supplied, the returned structured value must validate before it
+is returned inside the existing closed public result envelope. Calls that omit
+the schema keep the ordinary text/JSON result behavior.
+
+`grok_x_search` is a legacy full-surface wrapper, not a default tool. The exact
+normalized Experimental opt-in id `grok.x_search` in
+`tools.experimental` is required in addition to `tools.surface: "full"`. The
+facade name `grok_x_search` is not a valid opt-in id. With the exact opt-in,
+the facade is listed and routed through the unified driver.
 Compatibility mode surfaces runtime version/SHA drift from the Grok CLI
 `0.2.106` X-search qualification baseline as a structured warning. Strict
 product X search is currently unavailable because there is no independent
@@ -206,10 +374,11 @@ printf '%s\n' 'bitcoin' | agent-cli-gateway run \
   --provider grok --operation grok.x_search --limit 5 --cwd /absolute/workspace
 ```
 
-## Script-Friendly Media
+## Legacy Script-Friendly Media
 
-The package CLI exposes the same provider-ready compatibility media facades as
-MCP. Prompts come from stdin and results are canonical JSON:
+The package CLI retains provider-specific compatibility media facades. Prompts
+come from stdin and results are canonical JSON. They are separate from the
+default normal-session path:
 
 ```bash
 printf '%s\n' 'a clean geometric app icon' | agent-cli-gateway run \
@@ -233,6 +402,9 @@ Media operations do not accept `--model` or `--effort`. The CLI generates a
 unique idempotency key for each invocation. `--image` is required for
 `grok.edit_image` and optional for `grok.generate_video`; `--duration` accepts
 only `6` or `10`.
+
+Grok media keeps native UUID and path fallback state within one invocation, so
+concurrent requests cannot attach one another's artifacts.
 
 Grok video is callable when the provider account and installed CLI expose all
 required inputs. Some Zero Data Retention account policies require
@@ -275,13 +447,15 @@ A successful image command has this minimum operation-specific shape:
   the Gateway does not describe every Codex path as OS-sandboxed.
 - Antigravity requests are host-privileged. The Gateway rejects the unverified
   `sandbox` input and never emits Antigravity's `--sandbox` flag.
+- Agy can return a successful explanatory reply after soft-denying a headless
+  file or command confirmation. Treat that reply as agent output, not task
+  completion proof.
 - The gateway never exposes a raw shell tool.
 - Gateway result envelopes use structural public allowlists. Raw stdout,
   stderr, argv, environment, cwd, and provider envelopes are excluded.
-- Codex `$imagegen` and Grok Imagine media tools are listed when their provider
-  is ready and return local file paths through compatibility execution. Those
-  files are provider output; the Gateway does not inspect or filter their
-  contents.
+- The full surface can list Codex `$imagegen` and Grok Imagine compatibility
+  media tools when their provider is ready. Those files are provider output;
+  the Gateway does not inspect or filter their contents.
 
 ## References Checked
 

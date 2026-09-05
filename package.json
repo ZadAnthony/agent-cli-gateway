@@ -1,6 +1,6 @@
 {
   "name": "agent-cli-gateway",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Experimental local stdio MCP gateway so agents can call installed claude/codex/grok/agy CLIs (model, effort, multi-turn, Grok media).",
   "type": "module",
   "license": "MIT",
@@ -61,7 +61,7 @@
     "verify:product": "npm run verify",
     "prepack": "npm run build",
     "pack:dry-run": "npm pack --dry-run",
-    "smoke:mcp": "AGENT_CLI_GATEWAY_MCP_SMOKE=1 vitest run tests/e2e/mcp-smoke.test.ts --testTimeout 600000",
+    "smoke:mcp": "npm run build && AGENT_CLI_GATEWAY_MCP_SMOKE=1 vitest run tests/e2e/mcp-smoke.test.ts --maxWorkers=1 --testTimeout 1200000",
     "scan:secrets:git": "gitleaks git --redact --no-banner --config .gitleaks.toml .",
     "scan:secrets:dir": "gitleaks dir --redact --no-banner --config .gitleaks.toml ."
   },

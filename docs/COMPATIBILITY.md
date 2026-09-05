@@ -13,7 +13,7 @@ runtime pin or ordinary success gate.
 
 ## Runtime
 
-- Formally supported for the first public release: macOS.
+- The v0.3.0 release target formally supports macOS.
 - Current exact live provider evidence: `darwin/arm64`.
 - Linux runs package and deterministic CI checks, but is not a formally
   supported user platform in this release.
@@ -37,20 +37,25 @@ with degraded warnings.
 
 | Provider | Binary | Login Precondition | Supported Tools | Known Limitations |
 | --- | --- | --- | --- | --- |
-| Claude Code | `claude` | Must already be authenticated through Claude's native CLI flow | common control/execution/job tools plus bounded Claude compatibility facades | MCP inventory is Experimental; exact driver availability is reported separately |
-| Codex CLI | `codex` | Must already be authenticated through Codex's native CLI flow | common control/execution/job tools plus bounded Codex compatibility facades, including image generation through `$imagegen` | The default compatibility registration exposes request, resume, fork, and image generation—not continue or `addDirs`. Request/resume uses one app-server lifecycle with thread-response model proof and a required terminal; fork uses the same lifecycle owner for its profile handshake, `thread/fork` proof, and cleanup. Compatibility ignores non-proof additive notification payloads and returns at most one warning; strict inventory drift fails closed. Review and the precise read-only external-`addDirs` provider-default exception retain one direct CLI process; the latter rejects exact-model work rather than spawning a proof sidecar. |
-| Grok CLI | `grok` | Must already be authenticated through Grok's native CLI flow | common control/execution/job tools plus bounded Grok compatibility facades | X search is Experimental and callable only with exact opt-in in compatibility mode. Compatibility mode surfaces version/SHA drift from the `0.2.106` qualification baseline as a warning. Strict product X search is currently unavailable because no independent accepted strict X-search evidence exists. A fresh isolated compatibility run validates its bound query and limit plus non-empty structured X status URLs at the Gateway boundary, with timeout/output-cap and zero-exit enforcement. It does not pin a provider model or require private trace, fan-out, or capacity proof; this is not end-to-end native provenance. Media facades use the local Imagine tools and return best-effort local artifact paths. |
-| Antigravity CLI | `agy` | Must already be authenticated through Antigravity's native CLI flow | common control/execution/job tools plus caller-native resume facade | Host-privileged native memory; no sandbox or writable-root enforcement claim |
+| Claude Code | `claude` | Must already be authenticated through Claude's native CLI flow | unified default core plus full-surface legacy Claude compatibility facades | MCP inventory is Experimental; exact driver availability is reported separately |
+| Codex CLI | `codex` | Must already be authenticated through Codex's native CLI flow | unified default core plus full-surface legacy Codex compatibility facades, including image generation through `$imagegen` | The default surface exposes the unified core, including `agent_continue`, and hides fork and image generation. The full surface retains legacy request, resume, fork, and image-generation facades. Request/resume uses one app-server lifecycle with thread-response model proof and a required terminal; fork uses the same lifecycle owner for its profile handshake, `thread/fork` proof, and cleanup. Compatibility ignores non-proof additive notification payloads and returns at most one warning; strict inventory drift fails closed. Review and the precise read-only external-`addDirs` provider-default exception retain one direct CLI process; the latter rejects exact-model work rather than spawning a proof sidecar. |
+| Grok CLI | `grok` | Must already be authenticated through Grok's native CLI flow | unified default core plus full-surface legacy Grok compatibility facades | X search is Experimental and callable only with exact opt-in in compatibility mode. Compatibility mode surfaces version/SHA drift from the `0.2.106` qualification baseline as a warning. Strict product X search is currently unavailable because no independent accepted strict X-search evidence exists. A fresh isolated compatibility run validates its bound query and limit plus non-empty structured X status URLs at the Gateway boundary, with timeout/output-cap and zero-exit enforcement. It does not pin a provider model or require private trace, fan-out, or capacity proof; this is not end-to-end native provenance. Media facades use the local Imagine tools and return best-effort local artifact paths. |
+| Antigravity CLI | `agy` | Must already be authenticated through Antigravity's native CLI flow | unified default core; full surface retains the legacy resume facade | Host-privileged native memory; no sandbox or writable-root enforcement claim. Only the compatibility Agy adapter maps explicit `full_access` to native automatic approval. The legacy `agy_resume_conversation` facade can swap a Gateway/native id but cannot recover the original cwd when the Gateway was launched elsewhere. New clients should use `agent_continue` for session cwd/settings inheritance. |
 
 ## Notes
 
-- First public release supports only `claude`, `codex`, `grok`, and `agy`.
+- The v0.3.0 release target supports only `claude`, `codex`, `grok`, and `agy`.
 - The gateway is local stdio MCP only.
 - Missing config is valid. A binary resolving from `PATH` proves only binary
   presence; authentication, catalog, model, policy, and request eligibility are
   reported separately.
 - Config is only for overrides: binary path, durable state directory, enabled providers/tools,
   timeouts, `executionMode`, and related policy.
+- `timeouts.requestMs` defaults to 600000 milliseconds. `agent_run` and
+  `agent_continue` can select a positive per-job `timeoutMs`, and one-shot
+  `run --timeout-ms N` does the same for normal and specialist operations. The
+  selected budget is retained across restart; `job_wait` is only a 60-second
+  observer, while `job_cancel` is the explicit cancellation path.
 - A resident Gateway observes the configured provider entrypoint before each
   new request. An upgrade that has completed before that observation refreshes
   the provider's discovery and driver generation without a Gateway restart. It
@@ -73,7 +78,17 @@ with degraded warnings.
   `grok_generate_image`, `grok_edit_image`, and `grok_generate_video` are
   compatibility facades over Grok's local Imagine tools. They are registered
   only when the corresponding compatibility driver and provider are ready and
-  return normalized local artifact paths.
+  return normalized local artifact paths. Grok keeps its native UUID and path
+  fallback state per invocation so concurrent media work cannot mix artifacts.
+- Full-surface `grok_request` forwards its optional serialized `jsonSchema` and
+  `disableWebSearch` fields to Grok. A structured result must validate against
+  that schema before the existing closed public result envelope contains it;
+  calls without a schema keep the ordinary text/JSON behavior.
+- A session can expose optional `nativeResume: { id, cwd, executable, argv }`
+  only when it is active, has a verified native identity, and has a recoverable
+  matching execution directory. The Gateway session id remains the normal
+  continuation alias. `argv` is an argument array, so a consumer that invokes a
+  shell is responsible for quoting it.
 - The internal 0.146 compatibility profile can map native `outputSchema`, image
   inputs, workspace-write roots/network policy, and `webSearch` as thread
   config `web_search: "live"` when a caller maps them. That is not a default
@@ -97,14 +112,15 @@ with degraded warnings.
   contents cannot trigger a retry. The retained trace parser is maintainer-only.
   This is high-availability boundary validation, not end-to-end native
   provenance.
+  On Grok 1.0.13, the X wrapper supplies its closed result schema in the prompt
+  and validates the returned JSON locally. It keeps the native search wrappers
+  available and avoids native `--json-schema` decoding for this tool-bearing
+  operation: current-host probes showed that constraint can skip the X action.
+  Ordinary `grok_request` schema forwarding remains a separate interface.
   X search always uses the provider default model; configured/per-call model or
   effort preferences are not execution gates. Direct structured output that
   carries no provider session id can succeed, but the Gateway creates a
   continuable identity only when output echoes the same bound session id.
-- A local compatibility canary using Grok CLI `0.2.118` with query
-  `from:OpenAI` and limit `2` succeeded with two schema-valid X status URLs.
-  That verifies the boundary contract only; it is not a native-provenance
-  attestation.
 - `grok.x_search` is classified as `read_only`. Public/internal pre-job denials
   are retained only as bounded daily aggregates and surfaced by `doctor`;
   prompt, query, cwd, request id, response, and credentials are never stored.

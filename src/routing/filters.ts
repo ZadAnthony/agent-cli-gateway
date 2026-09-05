@@ -20,6 +20,12 @@ const workspaceRank: Record<WorkspaceScope, number> = {
   workspace_plus: 3
 };
 
+const sideEffectRank: Record<SideEffect, number> = {
+  read_only: 0,
+  workspace_write: 1,
+  external_write: 2
+};
+
 function reject(
   candidate: RouterCandidateInput,
   code: string,
@@ -40,11 +46,15 @@ function driverPolicyReason(code: string | undefined): RoutingDenialReason {
   return "driver_policy_denied";
 }
 
-function sideEffectAllowed(sideEffect: SideEffect, input: RouterPlanInput): boolean {
-  if (sideEffect !== input.policy.sideEffect) return false;
-  if (sideEffect === "read_only") return true;
-  if (sideEffect === "workspace_write") return input.policy.sideEffectPolicy === "allow_workspace";
-  return input.policy.sideEffectPolicy === "allow_external";
+function sideEffectAllowed(requirement: SideEffect, input: RouterPlanInput): boolean {
+  const policy = input.policy;
+  // Operation requirements are a minimum. A caller who authorizes a broader
+  // write scope can still invoke a read-only or workspace-write operation;
+  // the prepared provider argv remains bound to that caller policy.
+  if (sideEffectRank[policy.sideEffect] < sideEffectRank[requirement]) return false;
+  if (policy.sideEffect === "read_only") return policy.sideEffectPolicy === "read_only";
+  if (policy.sideEffect === "workspace_write") return policy.sideEffectPolicy === "allow_workspace";
+  return policy.sideEffectPolicy === "allow_external";
 }
 
 function requirementsAllowed(candidate: RouterCandidateInput, input: RouterPlanInput): boolean {
@@ -107,21 +117,16 @@ export function applyHardFilters(candidate: RouterCandidateInput, input: RouterP
       `Authentication readiness is ${candidate.authentication}.`
     );
   }
-  const requiresModelEligibility = input.modelPolicy === "exact" || input.requestedModel !== undefined;
+  // provider_default may carry a native model preference. Discovery catalogs
+  // are advisory for that ordinary path; only an explicit exact contract
+  // needs catalog eligibility and same-model verification.
+  const requiresModelEligibility = input.modelPolicy === "exact";
   if (requiresModelEligibility && candidate.requestedModelEligibility !== "eligible") {
     return reject(
       candidate,
       "model_unavailable",
       "model_unavailable",
       `Requested model eligibility is ${candidate.requestedModelEligibility}.`
-    );
-  }
-  if (input.requestedModel !== undefined && input.modelPolicy !== "exact") {
-    return reject(
-      candidate,
-      "model_binding_unverifiable",
-      "exact_model_policy_required",
-      "A concrete requested model requires exact model policy."
     );
   }
   if (input.modelPolicy === "exact" && (

@@ -1,6 +1,7 @@
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, relative } from "node:path";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -443,6 +444,373 @@ describe("built-in execution driver assembly", () => {
       .rejects.toThrow("session_identity_mismatch");
   });
 
+  it("uses the final native result for ordinary Claude compatibility calls", async () => {
+    const processExecutor = vi.fn(async (command: { argv: string[] }) => {
+      const sessionIndex = command.argv.indexOf("--session-id");
+      const sessionId = command.argv[sessionIndex + 1];
+      return {
+        exitCode: 0,
+        signal: null,
+        stderr: "",
+        timedOut: false,
+        cancelled: false,
+        outputOverflow: false,
+        terminationConfirmed: true,
+        stdout: [
+          JSON.stringify({
+            type: "future_notification",
+            payload: { private: "future_notification_private_payload" }
+          }),
+          JSON.stringify({
+            type: "system",
+            subtype: "hook_response",
+            session_id: sessionId,
+            stdout: "private_hook_stdout"
+          }),
+          JSON.stringify({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            session_id: sessionId,
+            result: "ordinary Claude response"
+          })
+        ].join("\n")
+      };
+    });
+    const drivers = createBuiltInExecutionDriversForTest({
+      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      currentDiscovery: () => undefined
+    }, { processExecutor });
+    const claude = drivers.find(driver => driver.descriptor.provider === "claude")!;
+    const invocation = await claude.prepare(
+      boundOperation(claude, "claude.request", { prompt: "return a fixed canary" }),
+      context("claude")
+    );
+
+    const raw = await claude.execute(invocation, { emit() {} }, new AbortController().signal);
+    await expect(claude.normalize(raw, "claude.request")).resolves.toMatchObject({
+      text: "ordinary Claude response"
+    });
+    expect(JSON.stringify(raw)).not.toMatch(/future_notification_private_payload|private_hook_stdout/u);
+  });
+
+  it("projects current Grok structured envelopes without exposing native private fields", async () => {
+    const schema = {
+      type: "object",
+      additionalProperties: false,
+      properties: { answer: { type: "string" } },
+      required: ["answer"]
+    };
+    const processExecutor = vi.fn(async (command: { argv: readonly string[] }) => {
+      const sessionIndex = command.argv.indexOf("--session-id");
+      const sessionId = command.argv[sessionIndex + 1]!;
+      return {
+        exitCode: 0,
+        signal: null,
+        stderr: "",
+        timedOut: false,
+        cancelled: false,
+        outputOverflow: false,
+        terminationConfirmed: true,
+        stdout: JSON.stringify({
+          text: JSON.stringify({ answer: "gateway-schema-ok" }),
+          stopReason: "end_turn",
+          sessionId,
+          requestId: "private-request-id",
+          usage: { private_usage_should_not_surface: 1 },
+          num_turns: 1,
+          total_cost_usd: 0.001,
+          modelUsage: { "grok-4.6-build": { private_usage_should_not_surface: 1 } },
+          structuredOutput: { answer: "gateway-schema-ok" }
+        })
+      };
+    });
+    const drivers = createBuiltInExecutionDriversForTest({
+      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      currentDiscovery: () => undefined
+    }, { processExecutor });
+    const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
+    const invocation = await grok.prepare(
+      boundOperation(grok, "grok.request", {
+        prompt: "return the schema fixture",
+        jsonSchema: JSON.stringify(schema),
+        disableWebSearch: true
+      }),
+      context("grok")
+    );
+
+    expect(invocation.command).toMatchObject({ expectedOutputFormat: "json" });
+    expect(invocation.command.argv).toEqual(expect.arrayContaining([
+      "--output-format", "json",
+      "--json-schema", JSON.stringify(schema),
+      "--disable-web-search",
+      "--session-id"
+    ]));
+
+    const raw = await grok.execute(invocation, { emit() {} }, new AbortController().signal);
+    const normalized = await grok.normalize(raw, "grok.request");
+    const nativeSessionId = invocation.command.argv[invocation.command.argv.indexOf("--session-id") + 1]!;
+    expect(normalized).toMatchObject({
+      text: JSON.stringify({ answer: "gateway-schema-ok" }),
+      structured: { answer: "gateway-schema-ok" },
+      nativeSessionId,
+      actualModel: "grok-4.6-build"
+    });
+    expect(JSON.stringify({ raw, normalized })).not.toMatch(/private-request-id|private_usage_should_not_surface/u);
+  });
+
+  it.each([
+    ["missing", undefined],
+    ["invalid", { answer: 42 }]
+  ] as const)("fails closed when Grok's promised structuredOutput is %s", async (_label, structuredOutput) => {
+    const schema = {
+      type: "object",
+      additionalProperties: false,
+      properties: { answer: { type: "string" } },
+      required: ["answer"]
+    };
+    const processExecutor = vi.fn(async (command: { argv: readonly string[] }) => {
+      const sessionId = command.argv[command.argv.indexOf("--session-id") + 1]!;
+      return {
+        exitCode: 0,
+        signal: null,
+        stderr: "",
+        timedOut: false,
+        cancelled: false,
+        outputOverflow: false,
+        terminationConfirmed: true,
+        stdout: JSON.stringify({
+          text: "schema response",
+          stopReason: "end_turn",
+          sessionId,
+          ...(structuredOutput === undefined ? {} : { structuredOutput })
+        })
+      };
+    });
+    const drivers = createBuiltInExecutionDriversForTest({
+      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      currentDiscovery: () => undefined
+    }, { processExecutor });
+    const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
+    const invocation = await grok.prepare(
+      boundOperation(grok, "grok.request", { prompt: "schema", jsonSchema: JSON.stringify(schema) }),
+      context("grok")
+    );
+
+    await expect(grok.execute(invocation, { emit() {} }, new AbortController().signal))
+      .rejects.toMatchObject({ code: "provider_failure", details: { stage: "output_parse" } });
+  });
+
+  it("does not publish guessed Grok session ids and rejects a conflicting terminal id", async () => {
+    let reportedSessionId: string | undefined;
+    const processExecutor = vi.fn(async () => ({
+      exitCode: 0,
+      signal: null,
+      stderr: "",
+      timedOut: false,
+      cancelled: false,
+      outputOverflow: false,
+      terminationConfirmed: true,
+      stdout: JSON.stringify({ type: "result", text: "usable Grok text", ...(reportedSessionId ? { sessionId: reportedSessionId } : {}) })
+    }));
+    const drivers = createBuiltInExecutionDriversForTest({
+      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      currentDiscovery: () => undefined
+    }, { processExecutor });
+    const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
+
+    const missing = await grok.prepare(
+      boundOperation(grok, "grok.request", { prompt: "ordinary response" }),
+      context("grok")
+    );
+    const missingRaw = await grok.execute(missing, { emit() {} }, new AbortController().signal);
+    await expect(grok.normalize(missingRaw, "grok.request")).resolves.toMatchObject({ text: "usable Grok text" });
+    expect(await grok.normalize(missingRaw, "grok.request")).not.toHaveProperty("nativeSessionId");
+
+    reportedSessionId = "different-grok-native-session";
+    const mismatch = await grok.prepare(
+      boundOperation(grok, "grok.request", { prompt: "ordinary response" }),
+      context("grok")
+    );
+    await expect(grok.execute(mismatch, { emit() {} }, new AbortController().signal))
+      .rejects.toThrow("session_identity_mismatch");
+  });
+
+  it.each(["grok", "agy"] as const)("rejects a nonzero compatibility $provider exit despite partial text", async provider => {
+    const processExecutor = vi.fn(async () => ({
+      exitCode: 1,
+      signal: null,
+      stderr: "native CLI failed after partial output",
+      timedOut: false,
+      cancelled: false,
+      outputOverflow: false,
+      terminationConfirmed: true,
+      stdout: provider === "grok"
+        ? JSON.stringify({ type: "result", text: "valid-looking partial Grok answer" })
+        : "valid-looking partial Agy answer"
+    }));
+    const drivers = createBuiltInExecutionDriversForTest({
+      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      currentDiscovery: () => undefined
+    }, { processExecutor });
+    const driver = drivers.find(candidate => candidate.descriptor.provider === provider)!;
+    const invocation = await driver.prepare(
+      boundOperation(driver, `${provider}.request`, { prompt: "fixture" }),
+      context(provider)
+    );
+
+    await expect(driver.execute(invocation, { emit() {} }, new AbortController().signal))
+      .rejects.toMatchObject({ code: "provider_failure", details: { stage: "provider_process" } });
+  });
+
+  it("gives each fresh Grok media invocation its own native session directory", async () => {
+    const drivers = createBuiltInExecutionDriversForTest({
+      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      currentDiscovery: () => undefined
+    }, { processExecutor: vi.fn() });
+    const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
+    const mediaContext = context("grok", false, {
+      sideEffect: "external_write",
+      sideEffectPolicy: "allow_external"
+    });
+    const first = await grok.prepare(
+      boundOperation(grok, "grok.generate_image", { prompt: "first fixture" }),
+      mediaContext
+    );
+    const second = await grok.prepare(
+      boundOperation(grok, "grok.generate_image", { prompt: "second fixture" }),
+      mediaContext
+    );
+    const firstId = first.command.argv[first.command.argv.indexOf("--session-id") + 1]!;
+    const secondId = second.command.argv[second.command.argv.indexOf("--session-id") + 1]!;
+
+    expect(first.command.argv).toEqual(expect.arrayContaining(["--session-id", firstId]));
+    expect(second.command.argv).toEqual(expect.arrayContaining(["--session-id", secondId]));
+    expect(firstId).toMatch(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu);
+    expect(secondId).toMatch(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu);
+    expect(secondId).not.toBe(firstId);
+  });
+
+  it("forwards provider-default model preferences and effort through native workspace-write controls", async () => {
+    let capturedCodexTurn: Parameters<CodexAppServerTurnExecutor["execute"]>[0] | undefined;
+    const codexAppServerTurnExecutor: CodexAppServerTurnExecutor = {
+      async execute(turn) {
+        capturedCodexTurn = turn;
+        return {
+          text: "codex fixture response",
+          actualModel: "provider-selected-codex-model",
+          nativeSessionId: "codex-thread-write-1",
+          events: [],
+          warnings: []
+        };
+      }
+    };
+    const drivers = createBuiltInExecutionDriversForTest({
+      config: normalizeGatewayConfig({ version: 2, executionMode: "compatibility" }),
+      currentDiscovery: () => undefined
+    }, { processExecutor: vi.fn(), codexAppServerTurnExecutor });
+    const byProvider = Object.fromEntries(drivers.map(driver => [driver.descriptor.provider, driver])) as Record<ProviderId, ProviderDriver>;
+    const writeContext = (provider: ProviderId) => context(provider, false, {
+      sideEffect: "workspace_write",
+      sideEffectPolicy: "allow_workspace"
+    });
+
+    const claude = await byProvider.claude.prepare(
+      boundOperation(byProvider.claude, "claude.request", { prompt: "write the requested change" }, {
+        requestedModel: "claude-sonnet-5", effort: "high"
+      }),
+      writeContext("claude")
+    );
+    expect(claude.command.argv).toEqual(expect.arrayContaining([
+      "--model", "claude-sonnet-5", "--effort", "high", "--permission-mode", "acceptEdits"
+    ]));
+
+    const grok = await byProvider.grok.prepare(
+      boundOperation(byProvider.grok, "grok.request", { prompt: "write the requested change" }, {
+        requestedModel: "grok-4.5", effort: "high"
+      }),
+      writeContext("grok")
+    );
+    expect(grok.command.argv).toEqual(expect.arrayContaining([
+      "--model", "grok-4.5", "--reasoning-effort", "high", "--permission-mode", "acceptEdits"
+    ]));
+    expect(grok.command.argv).not.toContain("--no-subagents");
+    expect(grok.command.argv).not.toContain("--disallowed-tools");
+    expect(grok.command.argv).not.toContain("MCPTool(*)");
+    expect(grok.command.argv).not.toContain("bypassPermissions");
+
+    const agy = await byProvider.agy.prepare(
+      boundOperation(byProvider.agy, "agy.request", { prompt: "write the requested change" }, {
+        requestedModel: "Gemini 3.5 Flash (High)", effort: "high"
+      }),
+      writeContext("agy")
+    );
+    expect(agy.command.argv).toEqual(expect.arrayContaining([
+      "--model", "Gemini 3.5 Flash (High)", "--effort", "high", "--mode", "accept-edits"
+    ]));
+    expect(agy.command.argv).not.toContain("--dangerously-skip-permissions");
+
+    const codex = byProvider.codex;
+    const codexInvocation = await codex.prepare(
+      boundOperation(codex, "codex.request", { prompt: "write the requested change" }, {
+        requestedModel: "gpt-5.6-sol", effort: "high"
+      }),
+      writeContext("codex")
+    );
+    await codex.execute(codexInvocation, { emit() {} }, new AbortController().signal);
+    expect(capturedCodexTurn).toMatchObject({
+      modelPolicy: "provider_default",
+      requestedModel: "gpt-5.6-sol",
+      effort: "high",
+      sandbox: expect.objectContaining({ mode: "workspace_write" })
+    });
+  });
+
+  it("carries explicit Agy full access through fresh and resumed compatibility commands", async () => {
+    const drivers = createBuiltInExecutionDriversForTest({
+      config: normalizeGatewayConfig({ version: 2, executionMode: "compatibility" }),
+      currentDiscovery: () => undefined
+    }, { processExecutor: vi.fn() });
+    const agy = drivers.find(driver => driver.descriptor.provider === "agy")!;
+    const fullContext = (continuation: boolean) => context("agy", continuation, {
+      sideEffect: "external_write",
+      sideEffectPolicy: "allow_external",
+      nativePermissions: "full_access",
+      writableRoots: []
+    });
+
+    const fresh = await agy.prepare(
+      boundOperation(agy, "agy.request", { prompt: "complete the requested change" }, {
+        requestedModel: "Gemini 3.5 Flash (High)", effort: "high"
+      }),
+      fullContext(false)
+    );
+    const resumed = await agy.prepare(
+      boundOperation(agy, "agy.resume_session", { prompt: "continue the requested change" }, {
+        requestedModel: "Gemini 3.5 Flash (High)",
+        effort: "high",
+        session: {
+          provider: "agy",
+          providerFingerprint: agy.descriptor.evidence.descriptorHash,
+          nativeConversationId: "agy-conversation-1"
+        }
+      }),
+      fullContext(true)
+    );
+
+    for (const invocation of [fresh, resumed]) {
+      expect(invocation.command.cwd).toBe("/tmp/gateway-builtins-workspace");
+      expect(invocation.command.argv).toEqual(expect.arrayContaining([
+        "--model", "Gemini 3.5 Flash (High)",
+        "--effort", "high",
+        "--mode", "accept-edits",
+        "--dangerously-skip-permissions",
+        "--log-file"
+      ]));
+    }
+    expect(resumed.command.argv).toEqual(expect.arrayContaining(["--conversation", "agy-conversation-1"]));
+  });
+
   it("binds compatibility Grok X search to the sole native x_search tool", async () => {
     const processExecutor = vi.fn();
     const drivers = createBuiltInExecutionDriversForTest({
@@ -478,7 +846,9 @@ describe("built-in execution driver assembly", () => {
       "--no-subagents",
       "--deny", "MCPTool(*)"
     ]));
-    expect(invocation.command.argv).toContain("--json-schema");
+    // Native output constraints can short-circuit x_search; this path asks
+    // for the schema in its prompt and validates the returned JSON locally.
+    expect(invocation.command.argv).not.toContain("--json-schema");
     expect(invocation.command.argv).toEqual(expect.arrayContaining(["--output-format", "json"]));
     expect(invocation.command.argv).not.toContain("--model");
     expect(invocation.command.argv).not.toContain("--permission-mode");
@@ -1208,9 +1578,10 @@ describe("built-in execution driver assembly", () => {
 
   it("keeps a recovered Grok video path successful when assistant text echoes the ZDR phrase", async () => {
     const directory = await mkdtemp(join(tmpdir(), "gateway-grok-video-echo-"));
+    let grokSessionDirectory: string | undefined;
     try {
-      const videoPath = join(directory, "result.mp4");
-      await writeFile(videoPath, "fixture video");
+      const executionCwd = await realpath(directory);
+      let videoPath = "";
       const processExecutor = vi.fn(async () => ({
         exitCode: 0,
         signal: null,
@@ -1236,12 +1607,19 @@ describe("built-in execution driver assembly", () => {
         boundOperation(grok, "grok.generate_video", {
           prompt: "Zero Data Retention teams must provide output.upload_url for video generation.",
           duration: 6
-        }),
+        }, { executionCwd }),
         context("grok", false, {
           sideEffect: "external_write",
           sideEffectPolicy: "allow_external"
         })
       );
+      const sessionId = invocation.command.argv[invocation.command.argv.indexOf("--session-id") + 1]!;
+      grokSessionDirectory = join(
+        homedir(), ".grok", "sessions", encodeURIComponent(executionCwd), sessionId
+      );
+      videoPath = join(grokSessionDirectory, "videos", "result.mp4");
+      await mkdir(dirname(videoPath), { recursive: true });
+      await writeFile(videoPath, "fixture video");
 
       const raw = await grok.execute(invocation, { emit() {} }, new AbortController().signal);
       await expect(grok.normalize(raw, "grok.generate_video")).resolves.toMatchObject({
@@ -1249,6 +1627,7 @@ describe("built-in execution driver assembly", () => {
         structured: { path: videoPath, kind: "video" }
       });
     } finally {
+      if (grokSessionDirectory) await rm(grokSessionDirectory, { recursive: true, force: true });
       await rm(directory, { recursive: true, force: true });
     }
   });
@@ -1515,6 +1894,7 @@ describe("built-in execution driver assembly", () => {
     const config = normalizeGatewayConfig({
       version: 1,
       executionMode: "strict",
+      tools: { surface: "full" },
       stateBaseDir: join(temporary, "state")
     });
     let snapshot: DiscoverySnapshot | undefined;
@@ -1548,9 +1928,8 @@ describe("built-in execution driver assembly", () => {
         "agy_request",
         "agy_resume_conversation"
       ]));
-      // Default product surface hides advanced facades.
-      expect(listed.tools.map(tool => tool.name)).not.toContain("claude_structured_request");
-      expect(listed.tools.map(tool => tool.name)).not.toContain("codex_review");
+      expect(listed.tools.map(tool => tool.name)).toContain("claude_structured_request");
+      expect(listed.tools.map(tool => tool.name)).toContain("codex_review");
     } finally {
       await client.close().catch(() => undefined);
       await gateway.close();
@@ -1566,15 +1945,9 @@ describe("built-in execution driver assembly", () => {
     const fixtureRoot = await realpath(temporary);
     const codexImagePath = join(fixtureRoot, "codex-generated.png");
     const grokSourceImagePath = join(fixtureRoot, "grok-source.png");
-    const grokGeneratedImagePath = join(fixtureRoot, "grok-generated.png");
-    const grokEditedImagePath = join(fixtureRoot, "grok-edited.png");
-    const grokVideoPath = join(fixtureRoot, "grok-generated.mp4");
     await Promise.all([
       writeFile(codexImagePath, "fixture codex image"),
-      writeFile(grokSourceImagePath, "fixture grok source image"),
-      writeFile(grokGeneratedImagePath, "fixture grok image"),
-      writeFile(grokEditedImagePath, "fixture grok edited image"),
-      writeFile(grokVideoPath, "fixture grok video")
+      writeFile(grokSourceImagePath, "fixture grok source image")
     ]);
     const config = normalizeGatewayConfig({
       version: 1,
@@ -1586,7 +1959,40 @@ describe("built-in execution driver assembly", () => {
     let snapshot: DiscoverySnapshot | undefined;
     let freshCodexThread = 0;
     let freshGrokSession = 0;
-    const processExecutor = vi.fn(async (command: { executable: string; argv: readonly string[] }) => {
+    const grokMediaPaths = new Map<string, string>();
+    const grokMediaSessionDirectories = new Set<string>();
+    const grokMediaFixturePath = async (
+      cwd: string,
+      sessionId: string,
+      operationId: "grok.generate_image" | "grok.edit_image" | "grok.generate_video"
+    ): Promise<string> => {
+      const relativeMediaPath = operationId === "grok.generate_video"
+        ? join("videos", "fixture.mp4")
+        : operationId === "grok.edit_image"
+          ? join("images", "fixture-edited.png")
+          : join("images", "fixture-generated.png");
+      const sessionDirectory = join(
+        homedir(), ".grok", "sessions", encodeURIComponent(await realpath(cwd)), sessionId
+      );
+      const mediaPath = join(sessionDirectory, relativeMediaPath);
+      await mkdir(dirname(mediaPath), { recursive: true });
+      await writeFile(mediaPath, `fixture ${operationId}`);
+      grokMediaPaths.set(operationId, mediaPath);
+      grokMediaSessionDirectories.add(sessionDirectory);
+      return mediaPath;
+    };
+    const grokMediaExpectation = (
+      operationId: "grok.generate_image" | "grok.edit_image" | "grok.generate_video",
+      kind: "image" | "video"
+    ) => ({
+      get path(): string {
+        const path = grokMediaPaths.get(operationId);
+        if (!path) throw new Error(`missing Grok media fixture for ${operationId}`);
+        return path;
+      },
+      kind
+    });
+    const processExecutor = vi.fn(async (command: { executable: string; argv: readonly string[]; cwd: string }) => {
       if (command.executable === "claude") {
         const structured = command.argv.includes("--json-schema");
         const sessionFlag = command.argv.includes("--resume") ? "--resume" : "--session-id";
@@ -1628,21 +2034,25 @@ describe("built-in execution driver assembly", () => {
       }
       if (command.executable === "grok") {
         const resumeIndex = command.argv.indexOf("--resume");
+        const captureIndex = command.argv.indexOf("--session-id");
         const sessionId = resumeIndex === -1
-          ? `grok-fresh-session-${++freshGrokSession}`
+          ? command.argv[captureIndex + 1] ?? `grok-fresh-session-${++freshGrokSession}`
           : command.argv[resumeIndex + 1]!;
         const mediaPrompt = command.argv.find(argument =>
           argument.includes("image_gen tool") ||
           argument.includes("image_edit tool") ||
           argument.includes("image_to_video")
         );
-        const mediaPath = mediaPrompt?.includes("image_edit tool")
-          ? grokEditedImagePath
+        const mediaOperationId = mediaPrompt?.includes("image_edit tool")
+          ? "grok.edit_image" as const
           : mediaPrompt?.includes("image_to_video")
-            ? grokVideoPath
+            ? "grok.generate_video" as const
             : mediaPrompt?.includes("image_gen tool")
-              ? grokGeneratedImagePath
+              ? "grok.generate_image" as const
               : undefined;
+        const mediaPath = mediaOperationId
+          ? await grokMediaFixturePath(command.cwd, sessionId, mediaOperationId)
+          : undefined;
         return {
           exitCode: 0, signal: null, stderr: "", timedOut: false, cancelled: false,
           outputOverflow: false, terminationConfirmed: true,
@@ -1847,6 +2257,7 @@ describe("built-in execution driver assembly", () => {
         sandboxStrength: "none" | "provider_policy";
         sideEffect: "workspace_write" | "external_write";
       };
+      const productWorkspace = await realpath(process.cwd());
       const seedContinuableSession = (
         targetRuntime: typeof runtime,
         drivers: Record<ProviderId, ProviderDriver>,
@@ -1862,7 +2273,7 @@ describe("built-in execution driver assembly", () => {
           : { nativeSessionId: nativeIdentity }),
         nativeIdentityVerified: true,
         driverId: drivers[provider].descriptor.driverId,
-        workspaceIdentity: `workspace-${provider}-product`,
+        workspaceIdentity: `sha256:${createHash("sha256").update(productWorkspace, "utf8").digest("hex")}`,
         modelPolicy: "provider_default",
         requestedModel: null,
         actualModel: null,
@@ -1947,7 +2358,7 @@ describe("built-in execution driver assembly", () => {
           operationId: "claude.request", provider: "claude", lane: "compatibility",
           facade: "claude_request", definition: "request",
           input: { prompt: "fixture Claude request" },
-          catalogSideEffect: "workspace_write", routeSideEffect: "read_only",
+          catalogSideEffect: "workspace_write", routeSideEffect: "workspace_write",
           schemaRequired: ["prompt"], schemaProperties: ["prompt", "responseMode", "idempotencyKey", "policy"],
           execution: { kind: "process", executable: "claude", argvContains: ["-p", "--output-format"] }
         },
@@ -1969,9 +2380,9 @@ describe("built-in execution driver assembly", () => {
           facade: "agent_continue", definition: "agent",
           input: {
             prompt: "fixture Claude continuation", sessionId: "gateway-claude-product-session",
-            provider: "claude", routingMode: "manual"
+            provider: "claude", routingMode: "manual", cwd: productWorkspace
           },
-          catalogSideEffect: "read_only", routeSideEffect: "read_only",
+          catalogSideEffect: "read_only", routeSideEffect: "workspace_write",
           schemaRequired: ["prompt", "sessionId"],
           schemaProperties: ["prompt", "sessionId", "provider", "routingMode", "responseMode", "idempotencyKey", "policy"],
           execution: { kind: "process", executable: "claude", argvContains: ["--resume", "claude-session-1"] }
@@ -1980,7 +2391,7 @@ describe("built-in execution driver assembly", () => {
           operationId: "codex.request", provider: "codex", lane: "compatibility",
           facade: "codex_exec", definition: "request",
           input: { prompt: "fixture Codex request" },
-          catalogSideEffect: "workspace_write", routeSideEffect: "read_only",
+          catalogSideEffect: "workspace_write", routeSideEffect: "workspace_write",
           schemaRequired: ["prompt"], schemaProperties: ["prompt", "responseMode", "idempotencyKey", "policy"],
           execution: { kind: "app_server", sessionAction: "fresh" }
         },
@@ -1989,9 +2400,9 @@ describe("built-in execution driver assembly", () => {
           facade: "agent_continue", definition: "agent",
           input: {
             prompt: "fixture Codex continuation", sessionId: "gateway-codex-product-session",
-            provider: "codex", routingMode: "manual"
+            provider: "codex", routingMode: "manual", cwd: productWorkspace
           },
-          catalogSideEffect: "read_only", routeSideEffect: "read_only",
+          catalogSideEffect: "read_only", routeSideEffect: "workspace_write",
           schemaRequired: ["prompt", "sessionId"],
           schemaProperties: ["prompt", "sessionId", "provider", "routingMode", "responseMode", "idempotencyKey", "policy"],
           execution: { kind: "app_server", sessionAction: "resume" }
@@ -2032,7 +2443,7 @@ describe("built-in execution driver assembly", () => {
           operationId: "grok.request", provider: "grok", lane: "compatibility",
           facade: "grok_request", definition: "request",
           input: { prompt: "fixture Grok request" },
-          catalogSideEffect: "external_write", routeSideEffect: "read_only",
+          catalogSideEffect: "external_write", routeSideEffect: "external_write",
           schemaRequired: ["prompt"], schemaProperties: ["prompt", "responseMode", "idempotencyKey", "policy"],
           execution: { kind: "process", executable: "grok", argvContains: ["-p", "--output-format"] }
         },
@@ -2041,9 +2452,9 @@ describe("built-in execution driver assembly", () => {
           facade: "agent_continue", definition: "agent",
           input: {
             prompt: "fixture Grok continuation", sessionId: "gateway-grok-product-session",
-            provider: "grok", routingMode: "manual"
+            provider: "grok", routingMode: "manual", cwd: productWorkspace
           },
-          catalogSideEffect: "read_only", routeSideEffect: "read_only",
+          catalogSideEffect: "read_only", routeSideEffect: "external_write",
           schemaRequired: ["prompt", "sessionId"],
           schemaProperties: ["prompt", "sessionId", "provider", "routingMode", "responseMode", "idempotencyKey", "policy"],
           execution: { kind: "process", executable: "grok", argvContains: ["--resume", "grok-session-1"] }
@@ -2056,7 +2467,7 @@ describe("built-in execution driver assembly", () => {
           schemaRequired: ["prompt", "idempotencyKey"],
           schemaProperties: ["prompt", "aspectRatio", "responseMode", "idempotencyKey", "policy"],
           execution: { kind: "process", executable: "grok", argvContains: ["image_gen tool", "--always-approve"] },
-          expectedMedia: { path: grokGeneratedImagePath, kind: "image" }
+          expectedMedia: grokMediaExpectation("grok.generate_image", "image")
         },
         {
           operationId: "grok.edit_image", provider: "grok", lane: "compatibility",
@@ -2066,7 +2477,7 @@ describe("built-in execution driver assembly", () => {
           schemaRequired: ["prompt", "image", "idempotencyKey"],
           schemaProperties: ["prompt", "image", "responseMode", "idempotencyKey", "policy"],
           execution: { kind: "process", executable: "grok", argvContains: ["image_edit tool"] },
-          expectedMedia: { path: grokEditedImagePath, kind: "image" }
+          expectedMedia: grokMediaExpectation("grok.edit_image", "image")
         },
         {
           operationId: "grok.generate_video", provider: "grok", lane: "compatibility",
@@ -2076,7 +2487,7 @@ describe("built-in execution driver assembly", () => {
           schemaRequired: ["prompt", "idempotencyKey"],
           schemaProperties: ["prompt", "image", "duration", "responseMode", "idempotencyKey", "policy"],
           execution: { kind: "process", executable: "grok", argvContains: ["image_to_video"] },
-          expectedMedia: { path: grokVideoPath, kind: "video" }
+          expectedMedia: grokMediaExpectation("grok.generate_video", "video")
         },
         {
           operationId: "agy.request", provider: "agy", lane: "compatibility",
@@ -2242,7 +2653,7 @@ describe("built-in execution driver assembly", () => {
         const routeDecision = lane.runtime.jobRepository!.executionEnvelope(jobId).routeDecision as {
           executionAccessProfile: { sideEffect: string; gatewayPersistenceMode: string };
         };
-        expect(routeDecision.executionAccessProfile).toMatchObject({
+        expect(routeDecision.executionAccessProfile, testCase.operationId).toMatchObject({
           sideEffect: testCase.routeSideEffect,
           gatewayPersistenceMode: "durable"
         });
@@ -2310,15 +2721,16 @@ describe("built-in execution driver assembly", () => {
           });
         }
         if (testCase.operationId === "codex.fork_session") {
-          expect(result.structuredContent).toMatchObject({
-            value: { result: { session: { gatewaySessionId: jobId } } }
-          });
-          expect(runtime.sessionService!.get(jobId)).toMatchObject({
-            gatewaySessionId: jobId,
+          const forkedSessionId = ((result.structuredContent?.value as {
+            result: { session: { gatewaySessionId: string } };
+          }).result.session.gatewaySessionId);
+          expect(forkedSessionId).not.toBe(jobId);
+          expect(runtime.sessionService!.get(forkedSessionId)).toMatchObject({
+            gatewaySessionId: forkedSessionId,
             nativeConversationId: "codex-forked-thread-1"
           });
-          expect(runtime.sessionService!.requireContinuable(jobId)).toMatchObject({
-            gatewaySessionId: jobId,
+          expect(runtime.sessionService!.requireContinuable(forkedSessionId)).toMatchObject({
+            gatewaySessionId: forkedSessionId,
             nativeConversationId: "codex-forked-thread-1",
             state: "active"
           });
@@ -2346,6 +2758,9 @@ describe("built-in execution driver assembly", () => {
       await compatibilityRuntime?.close();
       await client.close().catch(() => undefined);
       await runtime.close();
+      await Promise.all([...grokMediaSessionDirectories].map(directory =>
+        rm(directory, { recursive: true, force: true })
+      ));
       await rm(temporary, { recursive: true, force: true });
     }
     }

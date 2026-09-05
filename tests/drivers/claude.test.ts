@@ -755,6 +755,47 @@ describe("Claude structural normalization", () => {
     )).toThrow("structured_output_invalid");
   });
 
+  it("uses only terminal evidence while ignoring arbitrary compatibility notifications", () => {
+    const raw = [
+      '{"type":"system","subtype":"hook_started","session_id":"hook-session","output":"private_hook_payload"}',
+      '{"type":"system","subtype":"hook_response","session_id":"hook-session","stdout":"private_hook_stdout","stderr":"private_hook_stderr"}',
+      '{"type":"system","subtype":"init","session_id":"compat-session","model":"compat-model"}',
+      '{"type":"assistant","session_id":"compat-session","message":{"model":"compat-model","content":[{"type":"text","text":"done"}]}}',
+      '{"type":"rate_limit_event","session_id":"compat-session","rate_limit_info":{"private":"private_rate_limit"}}',
+      '{"type":"future_notification","session_id":"compat-session","payload":{"private":"private_future_notification"}}',
+      '{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"compat-session","model":"compat-model"}'
+    ].join("\n");
+
+    expect(() => normalizeClaudeOutput(raw, { operationId: "claude.request" }))
+      .toThrow("protocol_incompatible");
+    const result = normalizeClaudeOutput(raw, {
+      operationId: "claude.request",
+      compatibility: true,
+      observedAt: "2026-07-13T00:00:01.000Z"
+    });
+    expect(result).toMatchObject({
+      text: "done",
+      actualModel: "compat-model",
+      nativeSessionId: "compat-session"
+    });
+    expect(JSON.stringify(result)).not.toMatch(/private_hook|private_rate_limit/u);
+    expect(JSON.stringify(result)).not.toContain("private_future_notification");
+    expect(result.events).toEqual([
+      expect.objectContaining({ kind: "completed", payload: { state: "succeeded" } })
+    ]);
+  });
+
+  it("does not turn missing or error terminal results into compatibility success", () => {
+    expect(() => normalizeClaudeOutput(
+      '{"type":"future_notification","payload":{"private":"ignored"}}',
+      { operationId: "claude.request", compatibility: true }
+    )).toThrow("protocol_incompatible");
+    expect(() => normalizeClaudeOutput(
+      '{"type":"result","subtype":"error","is_error":true,"session_id":"compat-session","result":"private_failure"}',
+      { operationId: "claude.request", compatibility: true }
+    )).toThrow("provider_failure");
+  });
+
   it("rejects non-projectable structured schemas without serializing private fields", () => {
     const canary = "private_structured_projection_canary";
     const structured = { allowed: "ok", unknown: canary };

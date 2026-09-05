@@ -26,13 +26,12 @@ function unverifiable(message: string): never {
 export function bindModel(driver: Pick<ProviderDriver, "descriptor">, input: ModelBindingInput): ModelBinding {
   const requestedModel = concrete(input.requestedModel);
   const actualModel = concrete(input.actualModel);
-  if (requestedModel && input.modelPolicy !== "exact") {
-    return unverifiable("a concrete caller model always requires exact policy");
-  }
   if (input.modelPolicy === "provider_default") {
     return {
       modelPolicy: "provider_default",
-      requestedModel: null,
+      // A provider-default request may still pass a native model selection
+      // flag. It is a preference, never an exact Gateway guarantee.
+      requestedModel: requestedModel ?? null,
       actualModel: driver.descriptor.model.actualModelVerification ? actualModel ?? "unknown" : "unknown"
     };
   }

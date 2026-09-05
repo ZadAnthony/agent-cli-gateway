@@ -439,6 +439,30 @@ describe("Antigravity preparation and policy boundary", () => {
     }
   );
 
+  it("rejects the unaccepted strict full-access contract before resolving any input", async () => {
+    const inputResolver = vi.fn(async () => input());
+    const sessionBindingResolver = vi.fn(async () => ({ action: "fresh" } as const));
+    const modelSelectionResolver = vi.fn(async () => ({}));
+    const workspaceBindingResolver = vi.fn(async spec => ({ executionCwd: spec.executionCwd, addDirs: [] }));
+    const executor = { run: vi.fn(async () => completed(await fixture("output.txt"))) };
+    const driver = await createDriver({
+      inputResolver,
+      sessionBindingResolver,
+      modelSelectionResolver,
+      workspaceBindingResolver,
+      executor
+    });
+
+    await expect(driver.prepare(operation(), {
+      policy: eligiblePolicy({ nativePermissions: "full_access" })
+    })).rejects.toThrow("capability_unavailable");
+    expect(inputResolver).not.toHaveBeenCalled();
+    expect(sessionBindingResolver).not.toHaveBeenCalled();
+    expect(modelSelectionResolver).not.toHaveBeenCalled();
+    expect(workspaceBindingResolver).not.toHaveBeenCalled();
+    expect(executor.run).not.toHaveBeenCalled();
+  });
+
   it("requires explicit unrestricted external-write authorization before every resolver", async () => {
     const inputResolver = vi.fn(async () => input({ mode: "accept-edits" }));
     const sessionBindingResolver = vi.fn(async () => ({ action: "fresh" } as const));

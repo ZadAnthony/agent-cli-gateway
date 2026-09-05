@@ -36,9 +36,14 @@ function discovered(command: PreparedCommand): CompletedProcess {
 }
 
 describe("MCP unified execution surface", () => {
-  it("rejects a legacy/custom worker spawner instead of opening a second execution path", () => {
-    expect(() => createGatewayServer({ workerSpawner: async () => undefined }))
-      .toThrow("Custom workerSpawner is incompatible with the exact unified execution worker");
+  it("accepts the explicit worker-spawner test seam", async () => {
+    const workerSpawner = vi.fn(async () => undefined);
+    const runtime = createGatewayServer({ workerSpawner });
+    try {
+      expect(workerSpawner).not.toHaveBeenCalled();
+    } finally {
+      await runtime.close();
+    }
   });
 
   it("registers Stable common tools with validating output schemas and compact text", async () => {
@@ -62,15 +67,17 @@ describe("MCP unified execution surface", () => {
       await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
       const listed = await client.listTools();
       const product = [
-        "agent_run", "agent_continue", "job_status", "job_result", "job_cancel"
+        "agent_run", "agent_continue", "agent_sessions", "agent_read", "provider_models",
+        "job_list", "job_wait", "job_status", "job_result", "job_cancel"
       ];
       const names = listed.tools.map(tool => tool.name);
       expect(names).toEqual(expect.arrayContaining(product));
-      expect(names).not.toEqual(expect.arrayContaining(["job_list", "job_events", "agent_fork", "provider_native_invoke"]));
+      for (const hidden of ["job_events", "agent_fork", "provider_native_invoke"]) expect(names).not.toContain(hidden);
       const definition = listed.tools.find(tool => tool.name === "agent_run")!;
       const result = await client.callTool({
         name: "agent_run",
         arguments: {
+          provider: "codex",
           prompt: "fixture",
           responseMode: "async",
           idempotencyKey: "key-mcp"
@@ -335,6 +342,9 @@ describe("MCP unified execution surface", () => {
         name: "job_result",
         arguments: { jobId: (result.structuredContent?.job as { jobId: string }).jobId }
       });
+      const storedSessionId = (stored.structuredContent?.value as {
+        result?: { session?: { gatewaySessionId?: string } };
+      }).result?.session?.gatewaySessionId;
       expect(stored.structuredContent).toMatchObject({
         ok: true,
         warnings: [{ code: "fixture_warning", message: "fixture warning" }],
@@ -343,10 +353,11 @@ describe("MCP unified execution surface", () => {
             ok: true,
             text: "fixture-result",
             actualModel: "fixture-model",
-            session: { gatewaySessionId: (result.structuredContent?.job as { jobId: string }).jobId }
+            session: { gatewaySessionId: expect.stringMatching(/^[0-9a-f-]{36}$/u) }
           }
         }
       });
+      expect(storedSessionId).not.toBe((result.structuredContent?.job as { jobId: string }).jobId);
       const synchronous = client.callTool({
         name: "agent_run",
         arguments: {
@@ -390,8 +401,12 @@ describe("MCP unified execution surface", () => {
         }
       });
       const synchronousJobId = (synchronousResult.structuredContent?.job as { jobId: string }).jobId;
-      expect(runtime.sessionService?.get(synchronousJobId)).toMatchObject({
-        gatewaySessionId: synchronousJobId,
+      const synchronousSessionId = (synchronousResult.structuredContent?.value as {
+        session?: { gatewaySessionId?: string };
+      }).session?.gatewaySessionId;
+      expect(synchronousSessionId).not.toBe(synchronousJobId);
+      expect(runtime.sessionService?.get(synchronousSessionId!)).toMatchObject({
+        gatewaySessionId: synchronousSessionId,
         provider: "claude",
         nativeSessionId: "native-fixture-sync",
         actualModel: "fixture-model"
@@ -415,10 +430,12 @@ describe("MCP unified execution surface", () => {
       expect(drifted.structuredContent).toMatchObject({ ok: true, job: { state: "queued" } });
       await runtime.jobDispatcher?.scanOnce();
       expect(runtime.jobRepository?.get((drifted.structuredContent?.job as { jobId: string }).jobId)).toMatchObject({
-        state: "incompatible"
+        // The ordinary compatibility lane accepts a live, provider-scoped
+        // probe-evidence change after rebinding the same accepted driver.
+        state: "succeeded"
       });
-      expect(driverPreparations).toBe(5);
-      expect(providerExecutions).toBe(5);
+      expect(driverPreparations).toBe(6);
+      expect(providerExecutions).toBe(6);
       driftDiscoveryEvidence = false;
       const ephemeral = await client.callTool({
         name: "agent_run",
@@ -458,7 +475,7 @@ describe("MCP unified execution surface", () => {
       });
       // The inapplicable fork is rejected before it can create another job or execution.
       expect(runtime.jobRepository?.list()).toHaveLength(6);
-      expect(providerExecutions).toBe(5);
+      expect(providerExecutions).toBe(6);
     } finally {
       await client.close().catch(() => undefined);
       await runtime.close().catch(() => undefined);
@@ -583,6 +600,8 @@ describe("MCP unified execution surface", () => {
         stateBaseDir: join(directory, "state"),
         timeouts: { requestMs: 1_000 },
         output: { maxBytes: 1_024 },
+        // This verifies the retained legacy Antigravity resume entry point.
+        tools: { surface: "full" },
         providers: {
           claude: { binary }, codex: { binary }, grok: { binary }, agy: { binary }
         }

@@ -97,7 +97,7 @@ function makeWorkerFixture(
     contextTransferMode: "task_only",
     policy,
     modelPolicy: "provider_default"
-  }, provisional.executionCwd, arguments_, binding));
+  }, provisional.executionCwd, arguments_, binding, config.executionMode));
   const job = repository.create({
     jobId: `parity-${mode}-${Math.random().toString(16).slice(2)}`,
     operationSpec: spec,

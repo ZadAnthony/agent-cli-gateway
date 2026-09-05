@@ -1,8 +1,10 @@
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -24,10 +26,13 @@ import {
 } from "../src/jobs/bootstrap.js";
 import { canonicalJson } from "../src/jobs/idempotency.js";
 import { JobRepository } from "../src/jobs/repository.js";
+import { StateStore } from "../src/state/store.js";
+import { createGatewayServer } from "../src/server.js";
+import { callAgentTool } from "../src/tools/agentTools.js";
 import type { WorkerSpawnRequest } from "../src/jobs/types.js";
 import { openFixtureStateStore } from "../src/state/testing.js";
 
-function operation(suffix: string) {
+function operation(suffix: string, overrides: Record<string, unknown> = {}) {
   return {
     operationSpec: {
       version: 1 as const,
@@ -42,7 +47,8 @@ function operation(suffix: string) {
     },
     requestHash: `sha256:request-${suffix}`,
     sensitivity: "internal" as const,
-    payload: { prompt: suffix }
+    payload: { prompt: suffix },
+    ...overrides
   };
 }
 
@@ -53,6 +59,21 @@ async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs 
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   throw new Error("observable condition timed out");
+}
+
+function waitForChild(child: ReturnType<typeof spawn>): Promise<{
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}> {
+  let stdout = "";
+  let stderr = "";
+  child.stdout?.on("data", chunk => { stdout += chunk.toString(); });
+  child.stderr?.on("data", chunk => { stderr += chunk.toString(); });
+  return new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", code => resolve({ code, stdout, stderr }));
+  });
 }
 
 describe("JobDispatcher", () => {
@@ -155,6 +176,33 @@ describe("JobDispatcher", () => {
       .rejects.toBe(spawnError);
   });
 
+  it("loads the TypeScript internal worker entrypoint without inheriting parent flags", async () => {
+    const fakeSpawn = vi.fn(() => {
+      const child = new EventEmitter() as EventEmitter & { unref: () => void };
+      child.unref = vi.fn();
+      queueMicrotask(() => child.emit("spawn"));
+      return child;
+    });
+    const request: WorkerSpawnRequest = {
+      jobId: "job-source-worker",
+      fence: 1,
+      detached: true,
+      argv: ["internal-job-worker", "--job-id", "job-source-worker", "--fence", "1"],
+      env: {}
+    };
+
+    await detachedWorkerSpawner("/fixture/src/cli.ts", fakeSpawn as never)(request);
+
+    expect(fakeSpawn).toHaveBeenCalledWith(process.execPath, [
+      "--import", "tsx", "/fixture/src/cli.ts", ...request.argv
+    ], expect.objectContaining({
+      cwd: "/fixture/src",
+      detached: true,
+      stdio: "ignore",
+      shell: false
+    }));
+  });
+
   it("catches interval scan rejection and exposes it without an unhandled rejection", async () => {
     const fixture = openFixtureStateStore();
     const unhandled: unknown[] = [];
@@ -214,6 +262,9 @@ describe("JobDispatcher", () => {
       release?.();
       await stopping;
       expect(active).toBe(0);
+      expect(repository.list().filter(job => job.state === "queued")).toHaveLength(3);
+      await dispatcher.scanOnce();
+      expect(repository.list().filter(job => job.state === "queued")).toHaveLength(0);
     } finally {
       release?.();
       fixture.close();
@@ -255,6 +306,100 @@ describe("JobDispatcher", () => {
 
       await Promise.all([a.scanOnce(), b.scanOnce()]);
 
+      expect(spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("serializes a target handoff with scans and idempotent replays", async () => {
+    const fixture = openFixtureStateStore();
+    try {
+      const repository = new JobRepository(fixture.store);
+      const job = repository.create(operation("handoff-scan-race"));
+      const spawn = vi.fn(async () => undefined);
+      const dispatcher = new JobDispatcher(repository, spawn, { ownerId: "dispatcher-handoff-race" });
+
+      await Promise.all([
+        dispatcher.handoffJob(job.jobId),
+        dispatcher.handoffJob(job.jobId),
+        dispatcher.scanOnce()
+      ]);
+
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(repository.get(job.jobId)).toMatchObject({ state: "dispatching" });
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("records a terminal spawn_failed result when the OS spawn barrier rejects", async () => {
+    const fixture = openFixtureStateStore();
+    try {
+      const repository = new JobRepository(fixture.store);
+      const job = repository.create(operation("handoff-spawn-failure"));
+      const expected = new Error("synthetic detached worker spawn failure");
+      const spawn = vi.fn(async () => { throw expected; });
+      const dispatcher = new JobDispatcher(repository, spawn, { ownerId: "dispatcher-handoff-failure" });
+
+      await expect(dispatcher.handoffJob(job.jobId)).rejects.toBe(expected);
+      expect(repository.get(job.jobId)).toMatchObject({
+        state: "failed",
+        result: {
+          ok: false,
+          code: "spawn_failed",
+          details: { stage: "provider_process", reason: "spawn_failure" }
+        }
+      });
+      await dispatcher.scanOnce();
+      expect(spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("does not execute queued same-session peers after an older handoff spawn failure", async () => {
+    const fixture = openFixtureStateStore();
+    try {
+      const repository = new JobRepository(fixture.store);
+      const sessionPayload = (gatewaySessionId: string) => ({
+        toolName: "codex_exec",
+        arguments: { prompt: "queued session turn", sessionId: "handoff-failure-native", cwd: process.cwd() },
+        sessionBinding: {
+          gatewaySessionId,
+          provider: "codex",
+          providerFingerprint: "fixture-descriptor",
+          nativeConversationId: "handoff-failure-native"
+        }
+      });
+      fixture.setNow("2026-07-11T00:00:01.000Z");
+      const first = repository.create(operation("handoff-failure-first", {
+        payload: sessionPayload("gateway-handoff-failure-first")
+      }));
+      fixture.setNow("2026-07-11T00:00:02.000Z");
+      const second = repository.create(operation("handoff-failure-second", {
+        payload: sessionPayload("gateway-handoff-failure-second")
+      }));
+      fixture.setNow("2026-07-11T00:00:03.000Z");
+      const third = repository.create(operation("handoff-failure-third", {
+        payload: sessionPayload("gateway-handoff-failure-third")
+      }));
+      const expected = new Error("synthetic older detached worker spawn failure");
+      const spawn = vi.fn(async () => { throw expected; });
+      const dispatcher = new JobDispatcher(repository, spawn, { ownerId: "dispatcher-handoff-session-failure" });
+
+      await expect(dispatcher.handoffJob(third.jobId)).rejects.toBe(expected);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(spawn).toHaveBeenCalledWith(expect.objectContaining({ jobId: first.jobId }));
+      for (const jobId of [first.jobId, second.jobId, third.jobId]) {
+        expect(repository.get(jobId)).toMatchObject({
+          state: "failed",
+          result: { ok: false, code: "spawn_failed" }
+        });
+      }
+
+      await expect(dispatcher.handoffJob(third.jobId)).rejects.toThrow("spawn_failed");
+      await dispatcher.scanOnce();
       expect(spawn).toHaveBeenCalledTimes(1);
     } finally {
       fixture.close();
@@ -355,6 +500,342 @@ describe("JobDispatcher", () => {
       });
     } finally {
       fixture.close();
+    }
+  });
+
+  it("exchanges the dispatch lease before delayed detached discovery", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-delayed-worker-"));
+    const statePath = join(directory, "state.sqlite");
+    const versionStarted = join(directory, "worker-version-started");
+    const versionCompleted = join(directory, "worker-version-completed");
+    const fakeAgy = join(directory, "fake-agy.mjs");
+    let store: StateStore | undefined;
+    let runtime: ReturnType<typeof createGatewayServer> | undefined;
+    let child: ReturnType<typeof spawn> | undefined;
+    let childDone: Promise<{ code: number | null; stdout: string; stderr: string }> | undefined;
+    try {
+      await writeFile(fakeAgy, `#!${process.execPath}
+import { writeFileSync } from "node:fs";
+
+const argv = process.argv.slice(2);
+if (argv[0] === "--version") {
+  writeFileSync(${JSON.stringify(versionStarted)}, "started\\n");
+  setTimeout(() => {
+    writeFileSync(${JSON.stringify(versionCompleted)}, "1.1.0\\n");
+    process.stdout.write("1.1.0\\n");
+  }, 2_000);
+} else if (argv[0] === "models") {
+  process.stdout.write("Gemini 3.5 Flash (Medium)\\n");
+} else if (argv[0] === "--help") {
+  process.stdout.write("fake Antigravity help\\n");
+} else if (argv[0] === "--print") {
+  const logIndex = argv.indexOf("--log-file");
+  if (logIndex >= 0 && argv[logIndex + 1]) {
+    writeFileSync(argv[logIndex + 1], "Created conversation 11111111-1111-4111-8111-111111111111\\n");
+  }
+  process.stdout.write("delayed discovery completed\\n");
+} else {
+  process.exitCode = 2;
+}
+`, "utf8");
+      await chmod(fakeAgy, 0o700);
+      const config = normalizeGatewayConfig({
+        version: 2,
+        executionMode: "compatibility",
+        stateBaseDir: directory,
+        providers: {
+          claude: { enabled: false, binary: fakeAgy },
+          codex: { enabled: false, binary: fakeAgy },
+          grok: { enabled: false, binary: fakeAgy },
+          agy: { enabled: true, binary: fakeAgy }
+        },
+        timeouts: { healthMs: 3_000, requestMs: 3_000, idleMs: 250 }
+      });
+      store = StateStore.open({ path: statePath, backupDirectory: join(directory, "backups") });
+      const repository = new JobRepository(store, { dispatchLeaseMs: 750, workerLeaseMs: 100 });
+      const detachedSpawn = vi.fn(async () => undefined);
+      runtime = createGatewayServer({
+        config,
+        stateStore: store,
+        jobRepository: repository,
+        workerSpawner: detachedSpawn
+      });
+      await runtime.startup();
+      expect(runtime.discovery.current()?.providers.agy.binaryIdentity).toMatchObject({
+        realpath: expect.stringMatching(/fake-agy\.mjs$/u),
+        version: "unknown",
+        sha256: expect.stringMatching(/^[a-f0-9]{64}$/u)
+      });
+      await runtime.jobDispatcher!.stop();
+      await rm(versionStarted, { force: true });
+      await rm(versionCompleted, { force: true });
+      const submitted = await callAgentTool("agent_run", {
+        prompt: "delayed detached discovery",
+        responseMode: "async",
+        routingMode: "manual",
+        provider: "agy",
+        operationId: "agy.request",
+        cwd: process.cwd(),
+        idempotencyKey: "delayed-detached-discovery",
+        policy: { riskAcknowledgement: "host_privileged_native_memory" }
+      }, {
+        resolveExecutionService: () => runtime!.executionService,
+        hostPrivilegedRouting: config.sideEffects.hostPrivilegedRouting
+      });
+      if (submitted.structuredContent?.ok !== true) {
+        throw new Error(`delayed_discovery_enqueue_failed:${JSON.stringify(submitted.structuredContent)}`);
+      }
+      const jobId = submitted.structuredContent.job.jobId;
+      const claim = repository.get(jobId);
+      expect(claim).toMatchObject({ state: "dispatching" });
+      expect(detachedSpawn).toHaveBeenCalledWith(expect.objectContaining({ jobId, fence: claim!.fence }));
+
+      const bootstrap = createInternalWorkerBootstrapEnv(
+        config,
+        computeJobPolicyRevision(config),
+        statePath
+      );
+      child = spawn(process.execPath, [
+        "--import", "tsx", join(process.cwd(), "src", "cli.ts"),
+        "internal-job-worker", "--job-id", jobId, "--fence", String(claim!.fence)
+      ], {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          ...bootstrap
+        },
+        stdio: ["ignore", "ignore", "pipe"]
+      });
+      childDone = waitForChild(child);
+
+      // The version probe begins only after the child has acquired the worker
+      // lease. Its 2s delay exceeds the 750ms dispatch lease; with the old
+      // bootstrap order this reconcile would requeue a still-discovering job.
+      await waitUntil(async () => {
+        try {
+          await readFile(versionStarted, "utf8");
+          return true;
+        } catch {
+          return false;
+        }
+      }, 4_000);
+      await waitUntil(() => repository.get(jobId)?.state === "running", 4_000);
+      await delay(900);
+      expect(repository.get(jobId)).toMatchObject({ state: "running", fence: claim!.fence });
+      repository.reconcileExpired();
+      expect(repository.get(jobId)).toMatchObject({ state: "running", fence: claim!.fence });
+      await waitUntil(async () => {
+        try {
+          return (await readFile(versionCompleted, "utf8")) === "1.1.0\n";
+        } catch {
+          return false;
+        }
+      }, 4_000);
+
+      const exited = await childDone;
+      expect(exited.code, exited.stderr).toBe(0);
+      expect(repository.get(jobId)).toMatchObject({
+        state: "succeeded",
+        fence: claim!.fence,
+        result: {
+          structuredContent: expect.objectContaining({
+            ok: true,
+            text: "delayed discovery completed"
+          })
+        }
+      });
+    } finally {
+      if (child && child.exitCode === null) child.kill("SIGTERM");
+      await childDone?.catch(() => undefined);
+      await runtime?.close();
+      store?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("hands a queued same-session successor across accepting-server close", { timeout: 20_000 }, async () => {
+    const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-detached-close-"));
+    const statePath = join(directory, "state.sqlite");
+    const fakeGrok = join(directory, "fake-grok");
+    const orderPath = join(directory, "native-order.log");
+    let store: StateStore | undefined;
+    let runtime: ReturnType<typeof createGatewayServer> | undefined;
+    try {
+      const fakeNativeProgram = [
+        "const fs = require('node:fs');",
+        "const [orderPath, ...argv] = process.argv.slice(1);",
+        "const command = argv.join(' ');",
+        "const label = command.includes('chain-first') ? 'first' : command.includes('chain-second') ? 'second' : 'seed';",
+        "const option = name => { const index = argv.indexOf(name); return index < 0 ? undefined : argv[index + 1]; };",
+        "const sessionId = option('--resume') ?? option('--session-id');",
+        "if (!sessionId) process.exit(3);",
+        "fs.appendFileSync(orderPath, label + ':start\\n');",
+        "setTimeout(() => { fs.appendFileSync(orderPath, label + ':done\\n'); process.stdout.write(JSON.stringify({ type: 'result', text: label, sessionId }) + '\\n'); }, label === 'first' ? 700 : 20);"
+      ].join(" ");
+      await writeFile(fakeGrok, [
+        "#!/bin/sh",
+        "case \"$1\" in",
+        "  --version) printf '%s\\n' 'grok 1.0.0' ;;",
+        "  inspect) printf '%s\\n' '{\"authenticated\":true}' ;;",
+        "  models) printf '%s\\n' 'grok-real (default)' ;;",
+        "  --help) printf '%s\\n' 'grok fixture help' ;;",
+        "  acp) exit 2 ;;",
+        `  *) exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(fakeNativeProgram)} ${JSON.stringify(orderPath)} "$@" ;;`,
+        "esac"
+      ].join("\n"), "utf8");
+      await chmod(fakeGrok, 0o700);
+      const config = normalizeGatewayConfig({
+        version: 2,
+        executionMode: "compatibility",
+        stateBaseDir: directory,
+        providers: {
+          claude: { enabled: false, binary: fakeGrok },
+          codex: { enabled: false, binary: fakeGrok },
+          grok: { enabled: true, binary: fakeGrok },
+          agy: { enabled: false, binary: fakeGrok }
+        },
+        timeouts: { healthMs: 500, requestMs: 5_000, idleMs: 500 }
+      });
+      store = StateStore.open({ path: statePath, backupDirectory: join(directory, "backups") });
+      const repository = new JobRepository(store);
+      runtime = createGatewayServer({ config, stateStore: store, jobRepository: repository });
+      await runtime.startup();
+
+      const options = {
+        resolveExecutionService: () => runtime!.executionService,
+        resolveSessionService: () => runtime!.sessionService,
+        resolveJobRepository: () => runtime!.jobRepository,
+        hostPrivilegedRouting: config.sideEffects.hostPrivilegedRouting
+      };
+      const seed = await callAgentTool("agent_run", {
+        prompt: "chain-seed",
+        responseMode: "async",
+        routingMode: "manual",
+        provider: "grok",
+        operationId: "grok.request",
+        cwd: directory,
+        idempotencyKey: "detached-close-seed",
+        policy: { riskAcknowledgement: "host_privileged_native_memory" }
+      }, options);
+      if (seed.structuredContent?.ok !== true) {
+        throw new Error(`detached_close_seed_failed:${JSON.stringify(seed.structuredContent)}`);
+      }
+      await waitUntil(() => repository.get(seed.structuredContent!.job.jobId)?.state === "succeeded", 10_000);
+      const session = runtime.sessionService?.list({ provider: "grok" })[0];
+      if (!session) throw new Error("detached_close_session_missing");
+
+      const first = await callAgentTool("agent_continue", {
+        sessionId: session.gatewaySessionId,
+        prompt: "chain-first",
+        responseMode: "async",
+        cwd: directory,
+        idempotencyKey: "detached-close-first"
+      }, options);
+      const second = await callAgentTool("agent_continue", {
+        sessionId: session.gatewaySessionId,
+        prompt: "chain-second",
+        responseMode: "async",
+        cwd: directory,
+        idempotencyKey: "detached-close-second"
+      }, options);
+      if (first.structuredContent?.ok !== true || second.structuredContent?.ok !== true) {
+        throw new Error(`detached_close_continuations_failed:${JSON.stringify({ first: first.structuredContent, second: second.structuredContent })}`);
+      }
+      const firstJobId = first.structuredContent.job.jobId;
+      const secondJobId = second.structuredContent.job.jobId;
+      expect(repository.get(secondJobId)).toMatchObject({ state: "queued" });
+
+      await runtime.close();
+      runtime = undefined;
+      await waitUntil(() =>
+        repository.get(firstJobId)?.state === "succeeded" && repository.get(secondJobId)?.state === "succeeded",
+      15_000);
+      expect(repository.get(firstJobId)).toMatchObject({
+        state: "succeeded", result: { structuredContent: { ok: true, text: "first" } }
+      });
+      expect(repository.get(secondJobId)).toMatchObject({
+        state: "succeeded", result: { structuredContent: { ok: true, text: "second" } }
+      });
+      expect(await readFile(orderPath, "utf8")).toBe(
+        "seed:start\nseed:done\nfirst:start\nfirst:done\nsecond:start\nsecond:done\n"
+      );
+    } finally {
+      await runtime?.close().catch(() => undefined);
+      store?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("returns the canonical async result when the detached spawn barrier rejects", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-detached-spawn-failure-"));
+    const statePath = join(directory, "state.sqlite");
+    const fakeGrok = join(directory, "fake-grok");
+    let store: StateStore | undefined;
+    let runtime: ReturnType<typeof createGatewayServer> | undefined;
+    try {
+      await writeFile(fakeGrok, [
+        "#!/bin/sh",
+        "case \"$1\" in",
+        "  --version) printf '%s\\n' 'grok 1.0.0' ;;",
+        "  inspect) printf '%s\\n' '{\"authenticated\":true}' ;;",
+        "  models) printf '%s\\n' 'grok-real (default)' ;;",
+        "  --help) printf '%s\\n' 'grok fixture help' ;;",
+        "  acp) exit 2 ;;",
+        "  *) exit 2 ;;",
+        "esac"
+      ].join("\n"), "utf8");
+      await chmod(fakeGrok, 0o700);
+      const config = normalizeGatewayConfig({
+        version: 2,
+        executionMode: "compatibility",
+        stateBaseDir: directory,
+        providers: {
+          claude: { enabled: false, binary: fakeGrok },
+          codex: { enabled: false, binary: fakeGrok },
+          grok: { enabled: true, binary: fakeGrok },
+          agy: { enabled: false, binary: fakeGrok }
+        },
+        timeouts: { healthMs: 500, requestMs: 5_000, idleMs: 500 }
+      });
+      store = StateStore.open({ path: statePath, backupDirectory: join(directory, "backups") });
+      const repository = new JobRepository(store);
+      const spawnFailure = new Error("synthetic detached spawn failure");
+      runtime = createGatewayServer({
+        config,
+        stateStore: store,
+        jobRepository: repository,
+        workerSpawner: async () => { throw spawnFailure; }
+      });
+      await runtime.startup();
+
+      const result = await callAgentTool("agent_run", {
+        prompt: "surface detached spawn failure",
+        responseMode: "async",
+        routingMode: "manual",
+        provider: "grok",
+        operationId: "grok.request",
+        cwd: directory,
+        idempotencyKey: "detached-spawn-failure",
+        policy: { riskAcknowledgement: "host_privileged_native_memory" }
+      }, {
+        resolveExecutionService: () => runtime!.executionService,
+        hostPrivilegedRouting: config.sideEffects.hostPrivilegedRouting
+      });
+
+      expect(result.structuredContent).toMatchObject({
+        ok: false,
+        code: "spawn_failed",
+        phase: "dispatch",
+        details: { jobId: expect.any(String), state: "failed" }
+      });
+      expect(repository.list()).toEqual([expect.objectContaining({
+        state: "failed",
+        result: expect.objectContaining({ ok: false, code: "spawn_failed" })
+      })]);
+    } finally {
+      await runtime?.close().catch(() => undefined);
+      store?.close();
+      await rm(directory, { recursive: true, force: true });
     }
   });
 

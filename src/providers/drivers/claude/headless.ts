@@ -306,7 +306,7 @@ export function buildClaudeHeadlessCommand(
   if (allowlist.some(tool => denylist.includes(tool))) fail("policy_denied", "a Claude tool cannot be both allowed and denied");
 
   const argv = ["-p", "--verbose", "--output-format", "stream-json"];
-  if (input.modelPolicy === "exact") argv.push("--model", safeToken(input.requestedModel ?? "", "requested model", 512));
+  if (input.requestedModel !== undefined) argv.push("--model", safeToken(input.requestedModel, "requested model", 512));
   if (input.structuredSchema !== undefined) argv.push("--json-schema", structuredSchemaArg(input.structuredSchema));
 
   if (input.session.action === "fresh") {

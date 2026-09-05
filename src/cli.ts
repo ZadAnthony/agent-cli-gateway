@@ -9,9 +9,15 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 
 import { writeDefaultConfig, type InitConfigOptions, type InitConfigResult } from "./config/init.js";
 import { loadGatewayConfig, type LoadGatewayConfigOptions, type LoadedGatewayConfig } from "./config/load.js";
-import type { NormalizedGatewayConfig } from "./config/schema.js";
+import {
+  isNodeTimerDelayMs,
+  MAX_NODE_TIMER_DELAY_MS,
+  type NormalizedGatewayConfig
+} from "./config/schema.js";
 import { doctorText, runDoctor, type DoctorReport, type DoctorResult } from "./doctor.js";
+import { detachedWorkerSpawner, JobDispatcher } from "./jobs/dispatcher.js";
 import { JobRepository } from "./jobs/repository.js";
+import type { DurableJobRecord } from "./jobs/types.js";
 import {
   computeJobPolicyRevision,
   LegacyV2ArtifactBootstrapIncompatibleError,
@@ -49,6 +55,7 @@ export interface CliRunRequest {
   duration?: 6 | 10;
   model?: string;
   effort?: string;
+  timeoutMs?: number;
   cwd: string;
 }
 
@@ -103,6 +110,22 @@ export async function readStandardInput(
   return Buffer.concat(chunks).toString("utf8");
 }
 
+async function handoffTerminalSessionSuccessor(
+  repository: JobRepository,
+  terminal: DurableJobRecord,
+  config: NormalizedGatewayConfig
+): Promise<void> {
+  const ownerId = `dispatcher:${process.pid}:${randomUUID()}`;
+  const successor = repository.claimSessionSuccessor(terminal.jobId, ownerId);
+  if (!successor) return;
+  const dispatcher = new JobDispatcher(
+    repository,
+    detachedWorkerSpawner(fileURLToPath(import.meta.url)),
+    { ownerId, config }
+  );
+  await dispatcher.handoffClaim(successor);
+}
+
 function defaultIo(): CliIo {
   return {
     stdout: text => process.stdout.write(text),
@@ -117,7 +140,8 @@ export function providerScopedConfig(
   provider: ProviderId,
   model?: string,
   effort?: string,
-  operation?: CliOperation
+  operation?: CliOperation,
+  timeoutMs?: number
 ): NormalizedGatewayConfig {
   const providers = { ...config.providers };
   for (const providerId of ["claude", "codex", "grok", "agy"] as const) {
@@ -135,6 +159,9 @@ export function providerScopedConfig(
   return {
     ...config,
     providers,
+    ...(timeoutMs === undefined ? {} : {
+      timeouts: { ...config.timeouts, requestMs: timeoutMs }
+    }),
     ...(operation === "grok.x_search" ? {
       tools: {
         ...config.tools,
@@ -202,13 +229,37 @@ async function runOneShot(request: CliRunRequest): Promise<Record<string, unknow
     request.provider,
     request.model,
     request.effort,
-    request.operation
+    request.operation,
+    request.timeoutMs
   );
+  const cancellation = new AbortController();
   const runtime = createGatewayServer({
-    config: scopedConfig
+    config: scopedConfig,
+    signal: cancellation.signal
   });
+  let interrupted: NodeJS.Signals | undefined;
+  let shutdown: Promise<void> | undefined;
+  const interrupt = (signal: NodeJS.Signals): void => {
+    if (interrupted) return;
+    interrupted = signal;
+    shutdown = runtime.cancelActiveWorkers();
+    cancellation.abort(signal);
+    void shutdown.catch(() => undefined);
+  };
+  const sigterm = (): void => interrupt("SIGTERM");
+  const sigint = (): void => interrupt("SIGINT");
+  process.on("SIGTERM", sigterm);
+  process.on("SIGINT", sigint);
   try {
     await runtime.startup();
+    if (interrupted) {
+      return {
+        contractVersion: CONTRACT_VERSION, requestId: randomUUID(), operation: "agent_run",
+        provider: request.provider, ok: false, code: "cancelled", phase: "execution",
+        message: "One-shot invocation was interrupted before submission.", retryable: false,
+        warnings: [], artifact: null
+      };
+    }
     const invocation = request.operation
       ? oneShotRequestInvocation(request, `cli:${request.operation}:${randomUUID()}`)
       : undefined;
@@ -224,14 +275,23 @@ async function runOneShot(request: CliRunRequest): Promise<Record<string, unknow
           provider: request.provider,
           ...(request.model ? { model: request.model } : {}),
           ...(request.effort ? { effort: request.effort } : {}),
+          ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+          // Keep the public one-shot input aligned with MCP: all providers
+          // receive the canonical cwd, while Codex retains its native alias.
+          cwd: request.cwd,
           ...(request.provider === "codex" ? { arguments: { workingDir: request.cwd } } : {})
         }, {
-          resolveExecutionService: () => runtime.executionService
+          resolveExecutionService: () => runtime.executionService,
+          resolveSessionService: () => runtime.sessionService,
+          resolveJobRepository: () => runtime.jobRepository
         });
     const payload = canonicalPayloadFromToolResult(result);
     return payload;
   } finally {
+    await shutdown?.catch(() => undefined);
     await runtime.close().catch(() => undefined);
+    process.off("SIGTERM", sigterm);
+    process.off("SIGINT", sigint);
     process.chdir(previousCwd);
   }
 }
@@ -313,14 +373,16 @@ const defaultDependencies: CliDependencies = {
         : join(loaded.config.stateBaseDir, "backups")
     });
     try {
-      await runInternalDurableWorker({
+      const repository = new JobRepository(store);
+      const terminal = await runInternalDurableWorker({
         jobId,
         fence,
         config: loaded.config,
         policyRevision,
-        repository: new JobRepository(store),
+        repository,
         ownerId: `worker:${process.pid}:${randomUUID()}`
       });
+      await handoffTerminalSessionSuccessor(repository, terminal, loaded.config);
       return 0;
     } finally {
       store.close();
@@ -340,6 +402,7 @@ function usage(): string {
     "  run --provider ID [options]        Run one prompt from stdin and print canonical JSON",
     "    --cwd PATH --config PATH",
     "    --model ID --effort LEVEL          Ordinary agent run only (not media operations)",
+    "    --timeout-ms N                    Per-job execution budget in milliseconds",
     "    --operation grok.x_search --limit 1..25",
     "    --operation codex.generate_image|grok.generate_image [--aspect-ratio W:H]",
     "    --operation grok.edit_image --image PATH",
@@ -422,6 +485,7 @@ function assertRunOptions(argv: string[]): void {
     "--duration",
     "--model",
     "--effort",
+    "--timeout-ms",
     "--cwd",
     "--config"
   ]);
@@ -581,6 +645,11 @@ export async function main(
         if (duration !== undefined && duration !== 6 && duration !== 10) {
           throw optionError("--duration must be 6 or 10");
         }
+        const timeoutValue = optionValue(argv, "--timeout-ms");
+        const timeoutMs = timeoutValue === undefined ? undefined : Number(timeoutValue);
+        if (timeoutValue !== undefined && !isNodeTimerDelayMs(timeoutMs)) {
+          throw optionError(`--timeout-ms must be a positive safe integer no greater than ${MAX_NODE_TIMER_DELAY_MS}`);
+        }
         if (operation !== undefined && MEDIA_OPERATIONS.has(operation) &&
             (optionValue(argv, "--model") !== undefined || optionValue(argv, "--effort") !== undefined)) {
           throw optionError("media operations use the provider media skill and do not accept --model or --effort");
@@ -604,6 +673,7 @@ export async function main(
           ...(duration === undefined ? {} : { duration: duration as 6 | 10 }),
           ...(optionValue(argv, "--model") ? { model: optionValue(argv, "--model") } : {}),
           ...(optionValue(argv, "--effort") ? { effort: optionValue(argv, "--effort") } : {}),
+          ...(timeoutMs === undefined ? {} : { timeoutMs }),
           cwd
         });
         io.stdout(`${JSON.stringify(payload)}\n`);

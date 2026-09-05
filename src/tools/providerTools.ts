@@ -1,6 +1,7 @@
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
+import type { NormalizedGatewayConfig } from "../config/schema.js";
 import type { DiscoveryManager } from "../discovery/manager.js";
 import { makeGatewayError, type GatewayErrorCode } from "../process/errors.js";
 import type { ProviderAdapterOptions } from "../providers/base.js";
@@ -18,6 +19,8 @@ export interface ProviderToolOptions {
   providerOptions?: ProviderAdapterOptions;
   providerOptionsById?: ProviderAdapterOptionsById;
   discovery?: Pick<DiscoveryManager, "current">;
+  /** Legacy/runtime defaults are informational only; they never gate invocation. */
+  config?: Pick<NormalizedGatewayConfig, "providers">;
   toolPolicy?: ToolPolicy;
 }
 
@@ -79,7 +82,7 @@ export const providerTools = [
   {
     name: "provider_models",
     title: "Provider Models",
-    description: "List models from the immutable startup discovery snapshot.",
+    description: "Show known model choices and any configured defaults. Informational only; a missing or partial catalog does not block agent_run.",
     inputSchema: {
       type: "object",
       properties: {
@@ -145,27 +148,22 @@ export async function callProviderTool(
     if (name === "provider_models") {
       const snapshot = options.discovery?.current();
       const discovery = snapshot?.providers[provider];
-      if (!snapshot || !discovery) {
-        return errorResult(
-          new Error(`Provider ${provider} model catalog has not been discovered`),
-          "catalog_unavailable",
-          provider,
-          { catalog: "unknown" }
-        );
-      }
-      if (discovery.catalog !== "ready" || discovery.models.length === 0) {
-        return errorResult(
-          new Error(`Provider ${provider} model catalog is ${discovery.catalog}`),
-          "catalog_unavailable",
-          provider,
-          { catalog: discovery.catalog, revision: snapshot.revision }
-        );
-      }
-
       return jsonResult({
         provider,
-        revision: snapshot.revision,
-        models: discovery.models
+        ...(snapshot ? { revision: snapshot.revision, observedAt: snapshot.observedAt } : {}),
+        models: discovery?.models ?? [],
+        availability: discovery?.catalog ?? "unknown",
+        ...(options.config?.providers[provider].model
+          ? { defaultModel: options.config.providers[provider].model }
+          : {}),
+        ...(options.config?.providers[provider].effort
+          ? { defaultEffort: options.config.providers[provider].effort }
+          : {}),
+        ...(!discovery
+          ? { note: "No discovery snapshot is available; shown defaults and models may be incomplete." }
+          : discovery.catalog !== "ready" || discovery.models.length === 0
+            ? { note: `Model catalog is ${discovery.catalog}; shown models may be incomplete.` }
+            : {})
       });
     }
 

@@ -90,6 +90,11 @@ function reportFor(descriptor: DriverPolicyDescriptor, policy: NormalizedExecuti
 }
 
 function denied(policy: NormalizedExecutionPolicy, descriptor: DriverPolicyDescriptor): boolean {
+  if (policy.nativePermissions !== undefined && (
+    descriptor.provider !== "agy" ||
+    policy.sideEffect !== "external_write" ||
+    policy.sideEffectPolicy !== "allow_external"
+  )) return true;
   if (!descriptor.supports.ambientConfig.includes(policy.ambientConfig)) return true;
   if (!descriptor.supports.memory.includes(policy.memory)) return true;
   if (!descriptor.supports.sandboxStrength.includes(policy.requiredSandboxStrength)) return true;
@@ -98,11 +103,17 @@ function denied(policy: NormalizedExecutionPolicy, descriptor: DriverPolicyDescr
   const requiredTools = policy.toolAllowlist.filter(tool => !policy.toolDenylist.includes(tool));
   if (requestedToolRestrictions && !meetsRequestedBoundary(descriptor.supports.toolPolicy, policy.requiredSandboxStrength)) return true;
   if (requiredTools.some(tool => !descriptor.supports.knownTools.includes(tool))) return true;
-  if (policy.sideEffect === "workspace_write" && (
-    policy.sideEffectPolicy !== "allow_workspace" ||
-    policy.writableRoots.length === 0 ||
-    !meetsRequestedBoundary(descriptor.supports.writableRoots, policy.requiredSandboxStrength)
-  )) return true;
+  if (policy.sideEffect === "workspace_write") {
+    if (policy.sideEffectPolicy !== "allow_workspace") return true;
+    // A caller may request a root-level boundary only when the selected
+    // native adapter can honestly enforce it. A bare workspace-write request
+    // remains valid for adapters that expose native edit permission but do
+    // not claim per-root containment.
+    if (policy.writableRoots.length > 0 &&
+        !meetsRequestedBoundary(descriptor.supports.writableRoots, policy.requiredSandboxStrength)) {
+      return true;
+    }
+  }
   if (policy.sideEffect === "external_write" && policy.sideEffectPolicy !== "allow_external") return true;
   if (policy.providerLocalPersistencePolicy === "require_suppressed" && descriptor.supports.providerLocalPersistence !== "supported") return true;
   if (policy.providerServiceRetentionPolicy === "require_no_retention" && !descriptor.supports.providerServiceNoRetention) return true;

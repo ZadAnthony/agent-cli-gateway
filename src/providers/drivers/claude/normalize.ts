@@ -47,6 +47,12 @@ export interface ClaudeNormalizeOptions extends JsonValueParseOptions {
   structuredSchema?: unknown;
   observedAt?: string;
   knownSecrets?: readonly string[];
+  /**
+   * The ordinary CLI compatibility path consumes the terminal native result
+   * rather than claiming a complete transcript proof. Keep this opt-in: the
+   * verified headless driver still rejects every unrecognized frame.
+   */
+  compatibility?: boolean;
 }
 
 export interface ClaudeNormalizedOutput {
@@ -336,6 +342,80 @@ function assertIdentityHasNoSecret(
 }
 
 /**
+ * The ordinary CLI path does not claim a full native transcript contract.
+ * It accepts arbitrary non-terminal notifications and takes only the final
+ * native result as public success/error/session/text evidence. This is kept
+ * separate from the verified headless parser below: exact callers still get
+ * the complete event and tool-lifecycle proof contract.
+ */
+function normalizeClaudeCompatibilityOutput(
+  values: readonly unknown[],
+  options: ClaudeNormalizeOptions,
+  observedAt: string,
+  secrets: Readonly<{ values: readonly string[] }>
+): ClaudeNormalizedOutput {
+  let resultSeen = false;
+  let resultText: string | undefined;
+  let actualModel: string | undefined;
+  let nativeSessionId: string | undefined;
+  let structuredValue: unknown;
+
+  for (const value of values) {
+    const frame = record(value, "provider event");
+    const type = own(frame, "type");
+    if (typeof type !== "string") return failure("protocol_incompatible", "provider event type is invalid");
+    // Unknown non-terminal frames are private CLI telemetry or lifecycle
+    // notifications. Do not retain, emit, or use them as result evidence.
+    if (type !== "result") continue;
+    if (resultSeen) return failure("protocol_incompatible", "provider emitted multiple terminal results");
+    resultSeen = true;
+
+    const subtype = own(frame, "subtype");
+    const isError = own(frame, "is_error");
+    if (typeof subtype !== "string" || typeof isError !== "boolean") {
+      return failure("protocol_incompatible", "provider result shape is invalid");
+    }
+    if (subtype !== "success" || isError) return failure("provider_failure", "Claude execution failed");
+
+    nativeSessionId = assertIdentityHasNoSecret(
+      optionalString(frame, "session_id", MAX_IDENTITY_LENGTH, "session identity"),
+      secrets,
+      "session identity"
+    );
+    actualModel = assertIdentityHasNoSecret(
+      optionalString(frame, "model", MAX_MODEL_LENGTH, "model identity"),
+      secrets,
+      "model identity"
+    );
+    const publicResult = own(frame, "result");
+    if (typeof publicResult !== "string") {
+      return failure("protocol_incompatible", "provider result text is invalid");
+    }
+    resultText = redactKnownSecrets(publicResult, secrets);
+    structuredValue = own(frame, "structured_output");
+  }
+
+  if (!resultSeen) return failure("protocol_incompatible", "provider stream has no terminal result");
+  let structured: unknown;
+  if (options.operationId === "claude.structured_request") {
+    if (options.structuredSchema === undefined || structuredValue === undefined) {
+      return failure("structured_output_invalid", "promised structured output is missing");
+    }
+    structured = redactKnownSecrets(validatedStructured(structuredValue, options.structuredSchema), secrets);
+  } else if (options.structuredSchema !== undefined && structuredValue !== undefined) {
+    structured = redactKnownSecrets(validatedStructured(structuredValue, options.structuredSchema), secrets);
+  }
+
+  return Object.freeze({
+    text: resultText,
+    ...(structured === undefined ? {} : { structured }),
+    ...(actualModel === undefined ? {} : { actualModel }),
+    ...(nativeSessionId === undefined ? {} : { nativeSessionId }),
+    events: Object.freeze([event("completed", observedAt, { state: "succeeded" })])
+  });
+}
+
+/**
  * Converts Claude stream-json into a new public object. Raw frames and unknown
  * provider fields are deliberately not retained anywhere in the result.
  */
@@ -360,6 +440,9 @@ export function normalizeClaudeOutput(input: string, options: ClaudeNormalizeOpt
     ...(options.maxDepth === undefined ? {} : { maxDepth: options.maxDepth }),
     ...(options.maxValues === undefined ? {} : { maxValues: options.maxValues })
   });
+  if (options.compatibility === true) {
+    return normalizeClaudeCompatibilityOutput(values, options, observedAt, secrets);
+  }
   const events: DriverEvent[] = [];
   const textParts: string[] = [];
   let actualModel: string | undefined;

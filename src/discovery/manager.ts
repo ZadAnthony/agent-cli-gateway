@@ -516,7 +516,11 @@ export class DiscoveryManager {
     const binary = binaryReadiness(versionResult);
     const policy = this.enabled[plan.provider] ? "eligible" as const : "blocked" as const;
     const version = firstLine(versionResult?.stdout ?? "") ?? "unknown";
-    const binaryIdentity = binary === "present"
+    // A timed-out version probe does not prove the executable is absent. Keep
+    // the stable filesystem identity for an enabled, non-missing CLI so
+    // compatibility execution can bind the actual binary without treating a
+    // transient version result as a new executable.
+    const binaryIdentity = this.enabled[plan.provider] && binary !== "missing"
       ? await fingerprintBinary(plan.executable, version, this.env)
       : undefined;
     const models = plan.provider === "codex"

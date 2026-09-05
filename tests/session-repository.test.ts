@@ -20,7 +20,10 @@ function claudeSession(overrides: Partial<CreatePersistentSessionInput> = {}): C
     requestedModel: null,
     actualModel: "claude-fixture",
     effort: null,
-    executionAccessProfile: { workspaceScope: "workspace" },
+    executionAccessProfile: {
+      workspaceScope: "workspace",
+      writableRoots: ["/tmp/claude-session-root"]
+    },
     policyRevision: "policy-v1",
     providerFingerprint: FINGERPRINT,
     origin: "gateway_created",
@@ -76,6 +79,10 @@ describe("SessionRepository", () => {
           workspaceIdentity: WORKSPACE,
           modelPolicy: "provider_default",
           actualModel: "claude-fixture",
+          executionAccessProfile: {
+            workspaceScope: "workspace",
+            writableRoots: ["/tmp/claude-session-root"]
+          },
           policyRevision: "policy-v1",
           providerFingerprint: FINGERPRINT,
           state: "active"
@@ -107,6 +114,26 @@ describe("SessionRepository", () => {
       expect(row).toMatchObject({ gateway_session_id: created.gatewaySessionId });
       expect(String(row?.payload_json)).toContain("captured-native");
       expect(String(row?.payload_json)).not.toContain("/tmp/project");
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("lists bounded persistent sessions by recent identity and optional provider", () => {
+    const fixture = openFixtureStateStore();
+    try {
+      const repository = new SessionRepository(fixture.store);
+      const service = new SessionService(repository);
+      service.create(claudeSession({ gatewaySessionId: "list-claude-a", nativeSessionId: "native-list-a" }));
+      service.create(claudeSession({ gatewaySessionId: "list-claude-z", nativeSessionId: "native-list-z" }));
+      service.create(codexSession({ gatewaySessionId: "list-codex", nativeConversationId: "native-list-codex" }));
+
+      expect(repository.list().map(session => session.gatewaySessionId)).toEqual([
+        "list-codex", "list-claude-z", "list-claude-a"
+      ]);
+      expect(repository.list({ provider: "claude", limit: 1 }).map(session => session.gatewaySessionId))
+        .toEqual(["list-claude-z"]);
+      expect(() => repository.list({ limit: 0 })).toThrow(RangeError);
     } finally {
       fixture.close();
     }
@@ -164,7 +191,7 @@ describe("SessionRepository", () => {
     }
   });
 
-  it("binds same-workspace continuation handles to their captured source", () => {
+  it("binds continuation handles to their captured native source", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new SessionRepository(fixture.store);
@@ -178,13 +205,15 @@ describe("SessionRepository", () => {
         nativeConversationId: "source-b-thread"
       }));
       const otherLease = service.beginContinuation(other.gatewaySessionId);
+      // Separate native conversations may continue concurrently even when
+      // they share one provider/workspace.
+      const sourceLease = service.beginContinuation(source.gatewaySessionId);
       const mixedTarget = codexSession({
         gatewaySessionId: "fork-job-mixed-lease",
         nativeConversationId: "mixed-forked-thread"
       });
 
-      expect(() => service.beginContinuation(source.gatewaySessionId))
-        .toThrowError(expect.objectContaining({ code: "session_busy" }));
+      expect(sourceLease.session.gatewaySessionId).toBe(source.gatewaySessionId);
       expect(() => repository.commitFork({ session: source, lease: otherLease.lease }, mixedTarget))
         .toThrowError(expect.objectContaining({ code: "session_continuation_unavailable" }));
       expect(() => repository.commitContinuationNativeIdentity({ session: source, lease: otherLease.lease }, {
@@ -220,7 +249,6 @@ describe("SessionRepository", () => {
       expect(service.get(latestMixedTarget.gatewaySessionId!)).toBeUndefined();
       expect(service.endContinuation(latest)).toBe(true);
 
-      const sourceLease = service.beginContinuation(source.gatewaySessionId);
       const sourceTarget = codexSession({
         gatewaySessionId: "fork-job-a",
         nativeConversationId: "forked-a-thread"

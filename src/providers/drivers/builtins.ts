@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 
@@ -90,6 +90,10 @@ import {
   type GrokProcessResult,
   type GrokSessionInput
 } from "./grok/headless.js";
+import {
+  compileGrokStructuredSchema,
+  type GrokValidatedSchema
+} from "./grok/normalize.js";
 import {
   argvForGrokCompatXSearch,
   assertGrokCompatXSearchHasSources,
@@ -629,6 +633,7 @@ function assembleBuiltInExecutionDrivers(
         operationId: spec.operationId,
         prompt: requiredString(args.prompt, "prompt"),
         ...(spec.operationId === "agy.exact_model" ? { modelLabel: data.requestedModel! } : {}),
+        ...(data.effort === null ? {} : { effort: data.effort }),
         ...(typeof args.mode === "string" ? { mode: args.mode as AgyHeadlessInput["mode"] } : {}),
         session: agySession(spec),
         addDirs: optionalPaths(args.addDir, "addDir", spec.executionCwd)
@@ -757,14 +762,12 @@ function policyDescriptor(
     ...(hostPrivileged ? { hostPrivileged: true as const } : {}),
     supports: {
       workspaceScope: ["none", "explicit_paths", "workspace", "workspace_plus"],
-      // Compatibility Codex exact-model verification launches app-server,
-      // which has no ignore-user-config/rules flags. Do not advertise an
-      // end-to-end non-native boundary until that control plane is isolated.
-      ambientConfig: provider === "codex"
-        ? ["native"]
-        : ["isolated", "minimal", "native"],
+      // The thin compatibility path only owns native CLI controls. It does
+      // not parse or synchronize ambient role/configuration state.
+      ambientConfig: ["native"],
       memory: ["disabled", "session_only", "native"],
-      sandboxStrength: ["none", "provider_policy", "os_enforced"],
+      // These are provider-native controls, not an OS sandbox claim.
+      sandboxStrength: ["none", "provider_policy"],
       providerLocalPersistence: "supported",
       providerServiceNoRetention: true,
       networkDenial: [],
@@ -824,10 +827,13 @@ function descriptorFor(
       adapterRevision: PROVIDER_ADAPTER_REVISION
     }]),
     model: Object.freeze({
-      nativeFallbackControl: provider === "codex" || provider === "claude"
+      // Ordinary compatibility requests use provider_default. Claude and
+      // Codex can still retain their existing response-side exact proof when
+      // a caller explicitly requests that stronger contract.
+      nativeFallbackControl: provider === "claude" || provider === "codex"
         ? "suppressed" as const
         : "unknown" as const,
-      actualModelVerification: provider === "codex" || provider === "claude"
+      actualModelVerification: provider === "claude" || provider === "codex"
     }),
     persistenceSuppression: "unknown" as const,
     access: operationAwarePolicyDescriptor(provider, driverId, operations, hostPrivileged),
@@ -884,6 +890,41 @@ export function extractCompatText(stdout: string, stderr: string): string {
   return plain || raw;
 }
 
+function extractCompatLinks(text: string): string[] {
+  const links: string[] = [];
+  const seen = new Set<string>();
+  for (const matched of text.matchAll(/https?:\/\/[^\s<>"'`]+/gu)) {
+    const candidate = matched[0].replace(/[.,;:!?\])}]+$/u, "");
+    try {
+      const url = new URL(candidate);
+      if ((url.protocol === "http:" || url.protocol === "https:") && !seen.has(url.href)) {
+        seen.add(url.href);
+        links.push(url.href);
+      }
+    } catch {
+      // Provider text is untrusted. Invalid URL-like fragments remain text.
+    }
+  }
+  return links;
+}
+
+function mediaMimeType(path: string): string | undefined {
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".gif")) return "image/gif";
+  if (lower.endsWith(".mp4")) return "video/mp4";
+  if (lower.endsWith(".webm")) return "video/webm";
+  if (lower.endsWith(".mov")) return "video/quicktime";
+  return undefined;
+}
+
+/**
+ * Current Agy print mode exits zero after headlessly auto-denying a native
+ * tool permission. Its status line is not an agent answer, so preserve the
+ * native failure instead of projecting it as successful text.
+ */
 export interface CodexCompatExecOutput {
   readonly text: string;
   readonly threadId: string;
@@ -1047,17 +1088,20 @@ function discoverCompat(
     version: "compat",
     binarySha256: "compat-any-binary"
   };
-  const match = matchDiscoveryEvidence(context.matchMode ?? "compatibility", live, evidence);
-  // In compatibility product mode, treat binary presence as enough even when
-  // platform string in evidence is built dynamically to the current process.
-  if (!match.matched && live.binaryPresent) {
+  const mode = context.matchMode ?? "compatibility";
+  const match = matchDiscoveryEvidence(mode, live, evidence);
+  // Ordinary compatibility execution is intentionally runnable from a
+  // degraded or stale discovery snapshot. The native process remains the
+  // authority for binary/auth/model failures; discovery is only diagnostic on
+  // this path. Strict callers retain the exact match below.
+  if (mode === "compatibility") {
     return {
       provider,
       driverId,
       revision,
       supported: true,
-      degraded: true,
-      warnings: Object.freeze(["version_drift"]),
+      ...(match.matched && !match.degraded ? {} : { degraded: true }),
+      ...(match.warnings.length > 0 ? { warnings: Object.freeze([...match.warnings]) } : {}),
       evidenceHashes: compatibilityEvidenceHashes(descriptorHash, live)
     };
   }
@@ -1072,6 +1116,10 @@ function discoverCompat(
 export interface CompatArgvOptions {
   requestedModel?: string | null;
   effort?: string | null;
+  /** Grok-only: a compiled public JSON schema for native structured output. */
+  jsonSchema?: string | null;
+  /** Grok-only: disable the native web-search capability for this request. */
+  disableWebSearch?: boolean;
   /** Fresh gateway-issued session id (Claude --session-id). */
   sessionId?: string | null;
   /** Resume an existing native session/conversation/thread id. */
@@ -1084,6 +1132,8 @@ export interface CompatArgvOptions {
   memory?: "disabled" | "session_only" | "native";
   /** Normalized side-effect policy used to apply Grok's native tool controls. */
   sideEffect?: "read_only" | "workspace_write" | "external_write";
+  /** Agy-only: explicit native automatic approval of all permission requests. */
+  nativePermissions?: "full_access";
   /** Codex-only: allow the built-in image skill to save its final workspace artifact. */
   codexImageGeneration?: boolean;
   /**
@@ -1111,26 +1161,48 @@ export function argvFor(
       // Enforce the normalized read-only policy by removing native mutation
       // tools while retaining provider-native search. Ambient MCP servers may
       // initialize, but the model cannot call them or spawn subagents/shell edits.
-      const argv = ["-p", prompt, "--output-format", "streaming-json"];
+      // Grok 1.0.13 writes one JSON result envelope whenever --json-schema is
+      // present, even if a caller requests streaming-json. State that native
+      // format explicitly so the frozen command describes the actual result.
+      const argv = ["-p", prompt, "--output-format", options.jsonSchema ? "json" : "streaming-json"];
       if (options.memory !== "native") argv.push("--no-memory");
       if ((options.sideEffect ?? "read_only") === "read_only") {
         argv.push(
           "--no-subagents",
           "--disallowed-tools",
-          "Agent,run_terminal_cmd,search_replace",
+          // Current headless Grok emits `write` and `run_terminal_command`;
+          // retain the documented legacy IDs as well so the tool itself is
+          // absent instead of relying on a compatibility permission mode.
+          "Agent,run_terminal_cmd,run_terminal_command,search_replace,write_file,write",
           "--deny",
           "MCPTool(*)"
         );
+      } else if (options.sideEffect === "workspace_write") {
+        // This approves native edit requests only. It deliberately does not
+        // grant Grok's broader bypassPermissions mode.
+        argv.push("--permission-mode", "acceptEdits");
       }
       if (model) argv.push("--model", model);
       if (effort) argv.push("--reasoning-effort", effort);
+      if (options.jsonSchema) argv.push("--json-schema", options.jsonSchema);
       if (resumeId) argv.push("--resume", resumeId);
       else if (sessionId) argv.push("--session-id", sessionId);
+      if (options.disableWebSearch === true) argv.push("--disable-web-search");
       return argv;
     }
     case "agy": {
       const argv = ["--print", prompt];
       if (model) argv.push("--model", model);
+      if (effort) argv.push("--effort", effort);
+      if (options.nativePermissions === "full_access") {
+        // A resumed conversation may have been left in plan mode by a prior
+        // read-only turn. Full access must restore the native edit mode too.
+        argv.push("--mode", "accept-edits", "--dangerously-skip-permissions");
+      } else if ((options.sideEffect ?? "read_only") === "read_only") {
+        argv.push("--mode", "plan");
+      } else if (options.sideEffect === "workspace_write") {
+        argv.push("--mode", "accept-edits");
+      }
       if (resumeId) argv.push("--conversation", resumeId);
       // Isolate session-id capture per invocation (avoids racing ~/.gemini/.../log).
       if (options.logFile) argv.push("--log-file", options.logFile);
@@ -1143,7 +1215,9 @@ export function argvFor(
       // durableSession ⇒ no --ephemeral + JSON events (thread_id).
       // --sandbox belongs to `codex exec`, not `codex exec resume`; place it
       // before the resume subcommand so current CLI argument parsing accepts it.
-      const sandbox = options.codexImageGeneration ? "workspace-write" : "read-only";
+      const sandbox = options.codexImageGeneration || options.sideEffect === "workspace_write"
+        ? "workspace-write"
+        : "read-only";
       const argv = resumeId
         ? ["exec", "--sandbox", sandbox, "resume", resumeId, "--skip-git-repo-check", "--json"]
         : options.durableSession
@@ -1166,11 +1240,14 @@ export function argvFor(
       // plain text cannot support an exact model guarantee.
       const argv = ["-p", prompt, "--verbose", "--output-format", "stream-json"];
       if (model) argv.push("--model", model);
-      if (effort && ["low", "medium", "high", "max"].includes(effort)) {
-        argv.push("--effort", effort);
-      }
+      if (effort) argv.push("--effort", effort);
       if (resumeId) argv.push("--resume", resumeId);
       else if (sessionId) argv.push("--session-id", sessionId);
+      if ((options.sideEffect ?? "read_only") === "read_only") {
+        argv.push("--permission-mode", "plan");
+      } else if (options.sideEffect === "workspace_write") {
+        argv.push("--permission-mode", "acceptEdits");
+      }
       return argv;
     }
     default:
@@ -1178,10 +1255,127 @@ export function argvFor(
   }
 }
 
+interface GrokCompatTerminal {
+  readonly text?: string;
+  readonly structuredOutput?: unknown;
+  readonly hasStructuredOutput: boolean;
+  /** Empty when terminal frames disagree about the native identity. */
+  readonly nativeSessionId?: string;
+  readonly reportedSessionIds: readonly string[];
+  readonly actualModel?: string;
+}
+
+function compatJsonRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function parseCompatJsonRecords(stdout: string, stderr: string): readonly Record<string, unknown>[] {
+  const records: Record<string, unknown>[] = [];
+  for (const source of [stdout, stderr]) {
+    const trimmed = source.trim();
+    if (!trimmed) continue;
+    try {
+      const record = compatJsonRecord(JSON.parse(trimmed) as unknown);
+      if (record) {
+        records.push(record);
+        continue;
+      }
+    } catch {
+      // Compatibility output may contain JSONL progress frames or diagnostics.
+    }
+    for (const line of source.split(/\r?\n/u)) {
+      const candidate = line.trim();
+      if (!(candidate.startsWith("{") && candidate.endsWith("}"))) continue;
+      try {
+        const record = compatJsonRecord(JSON.parse(candidate) as unknown);
+        if (record) records.push(record);
+      } catch {
+        // Only terminal frames with an independently parseable JSON object can
+        // establish native identity or structured output.
+      }
+    }
+  }
+  return records;
+}
+
+function compatPublicIdentity(value: unknown, maximum: number): string | undefined {
+  if (typeof value !== "string" || value.length === 0 || value.length > maximum || /[\u0000-\u001f\u007f]/u.test(value)) {
+    return undefined;
+  }
+  return value;
+}
+
+function grokTerminalFrame(frame: Record<string, unknown>): boolean {
+  if (frame.type === "result" || frame.type === "end") return true;
+  // Grok 1.0.x --json-schema writes a single result object rather than the
+  // historical strict-driver JSONL envelope. A stop reason is its terminal
+  // marker; extra native/private fields are deliberately ignored below.
+  return typeof frame.stopReason === "string" || typeof frame.stop_reason === "string";
+}
+
+function grokTerminalModel(frame: Record<string, unknown>): string | undefined {
+  for (const field of ["actualModel", "actual_model", "model"]) {
+    const value = compatPublicIdentity(frame[field], 256);
+    if (value) return value;
+  }
+  const modelUsage = compatJsonRecord(frame.modelUsage);
+  const modelIds = modelUsage === undefined
+    ? []
+    : Object.keys(modelUsage)
+      .map(model => compatPublicIdentity(model, 256))
+      .filter((model): model is string => model !== undefined);
+  return modelIds.length === 1 ? modelIds[0] : undefined;
+}
+
+/**
+ * Project the small public terminal contract exposed by current and legacy
+ * Grok compatibility output. This intentionally does not feed a 1.0.x
+ * envelope into the strict 0.2.x terminal parser: fields such as usage and
+ * requestId are private implementation data, not a protocol rejection.
+ */
+function extractCompatGrokTerminal(stdout: string, stderr: string): GrokCompatTerminal {
+  let text: string | undefined;
+  let structuredOutput: unknown;
+  let hasStructuredOutput = false;
+  const sessionIds = new Set<string>();
+  const modelIds = new Set<string>();
+
+  for (const frame of parseCompatJsonRecords(stdout, stderr)) {
+    if (!grokTerminalFrame(frame)) continue;
+    if (typeof frame.text === "string") text = frame.text;
+    if (Object.hasOwn(frame, "structuredOutput")) {
+      structuredOutput = frame.structuredOutput;
+      hasStructuredOutput = true;
+    }
+    for (const field of ["sessionId", "session_id"]) {
+      const sessionId = compatPublicIdentity(frame[field], 512);
+      if (sessionId) sessionIds.add(sessionId);
+    }
+    const modelId = grokTerminalModel(frame);
+    if (modelId) modelIds.add(modelId);
+  }
+
+  return Object.freeze({
+    ...(text === undefined ? {} : { text }),
+    ...(hasStructuredOutput ? { structuredOutput } : {}),
+    hasStructuredOutput,
+    ...(sessionIds.size === 1 ? { nativeSessionId: [...sessionIds][0]! } : {}),
+    reportedSessionIds: Object.freeze([...sessionIds]),
+    ...(modelIds.size === 1 ? { actualModel: [...modelIds][0]! } : {})
+  });
+}
+
 /** Best-effort extraction of a native session/thread/conversation id from CLI output. */
 export function extractCompatSessionId(provider: ProviderId, stdout: string, stderr: string): string | undefined {
   const raw = `${stdout}\n${stderr}`;
-  if (provider === "claude" || provider === "grok") {
+  if (provider === "grok") {
+    return extractCompatGrokTerminal(stdout, stderr).nativeSessionId;
+  }
+  if (provider === "claude") {
     // Prefer explicit session_id JSON fields from stream/text wrappers.
     const jsonMatch = raw.match(/"session_id"\s*:\s*"([0-9a-fA-F-]{8,})"/u);
     if (jsonMatch?.[1]) return jsonMatch[1];
@@ -1403,13 +1597,14 @@ export function buildGrokMediaAgentPrompt(
   ].join("\n");
 }
 
-function argvForGrokMedia(agentPrompt: string): string[] {
+function argvForGrokMedia(agentPrompt: string, sessionId: string): string[] {
   return [
     "-p", agentPrompt,
     "--always-approve",
     "--permission-mode", "bypassPermissions",
     "--output-format", "streaming-json",
-    "--max-turns", "12"
+    "--max-turns", "12",
+    "--session-id", sessionId
   ];
 }
 
@@ -1430,10 +1625,68 @@ function collectRecentMediaFiles(root: string, exts: readonly string[], afterMs:
     const lower = entry.name.toLowerCase();
     if (!exts.some(ext => lower.endsWith(ext))) continue;
     try {
-      const info = statSync(full);
+      const info = lstatSync(full);
       if (info.isFile() && info.mtimeMs >= afterMs) out.push(full);
     } catch { /* skip */ }
   }
+}
+
+function collectGrokSessionMediaFiles(
+  root: string,
+  sessionId: string,
+  exts: readonly string[],
+  afterMs: number,
+  out: string[]
+): void {
+  let entries;
+  try { entries = readdirSync(root, { withFileTypes: true }); } catch { return; }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const full = join(root, entry.name);
+    if (entry.name === sessionId) {
+      collectRecentMediaFiles(full, exts, afterMs, out);
+      continue;
+    }
+    collectGrokSessionMediaFiles(full, sessionId, exts, afterMs, out);
+  }
+}
+
+function grokSessionDirectory(
+  sessionsRoot: string,
+  executionCwd: string | undefined,
+  sessionId: string
+): string | undefined {
+  if (!executionCwd) return undefined;
+  try {
+    return join(sessionsRoot, encodeURIComponent(realpathSync.native(executionCwd)), sessionId);
+  } catch {
+    return undefined;
+  }
+}
+
+function grokMediaText(stdout: string): string {
+  const terminal = extractCompatGrokTerminal(stdout, "");
+  if (terminal.text !== undefined) return terminal.text;
+  const records = parseCompatJsonRecords(stdout, "");
+  const chunks: string[] = [];
+  let assistantText: string | undefined;
+  for (const frame of records) {
+    if (frame.type === "text" && typeof frame.data === "string") {
+      chunks.push(frame.data);
+      continue;
+    }
+    if ((frame.type === "assistant" || frame.type === "message" || frame.type === "result") &&
+        typeof frame.text === "string") {
+      assistantText = frame.text;
+    }
+  }
+  if (chunks.length > 0) return chunks.join("");
+  if (assistantText !== undefined) return assistantText;
+  const raw = stdout.trim();
+  // Do not treat arbitrary JSON diagnostics as a file path. Historical text
+  // frames and ordinary plain text remain supported by extractCompatText.
+  if (records.length > 0 || (raw.startsWith("{") && raw.endsWith("}"))) return "";
+  return extractCompatText(stdout, "");
 }
 
 /** Best-effort media path recovery from Codex imagegen and Grok Imagine runs. */
@@ -1442,7 +1695,9 @@ export function extractCompatMediaPath(
   stderr: string,
   operationId: string,
   startedAtMs: number,
-  executionCwd?: string
+  executionCwd?: string,
+  grokMediaSessionId?: string,
+  grokSessionsRoot: string = join(homedir(), ".grok", "sessions")
 ): string | undefined {
   if (operationId.startsWith("codex.")) {
     if (!executionCwd) return undefined;
@@ -1472,24 +1727,36 @@ export function extractCompatMediaPath(
     }
   }
 
-  const text = extractCompatText(stdout, stderr);
+  if (!grokMediaSessionId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(grokMediaSessionId)) {
+    return undefined;
+  }
   const exts = mediaExtensionsFor(operationId);
+  const found: string[] = [];
+  const knownSessionDirectory = grokSessionDirectory(grokSessionsRoot, executionCwd, grokMediaSessionId);
+  if (knownSessionDirectory) {
+    collectRecentMediaFiles(knownSessionDirectory, exts, startedAtMs - 2_000, found);
+  }
+  if (found.length === 0) {
+    // The only fallback is the UUID we minted for this invocation. We never
+    // rank files from other Grok session directories by time.
+    collectGrokSessionMediaFiles(grokSessionsRoot, grokMediaSessionId, exts, startedAtMs - 2_000, found);
+  }
+  found.sort((a, b) => {
+    try { return statSync(b).mtimeMs - statSync(a).mtimeMs; } catch { return 0; }
+  });
+
+  const text = grokMediaText(stdout);
   const pathLike = text.match(/\/[^\s"'`]+/g) ?? [];
   for (const candidate of [...pathLike].reverse()) {
     const cleaned = candidate.replace(/[.,;:)]+$/u, "");
     if (!exts.some(ext => cleaned.toLowerCase().endsWith(ext))) continue;
-    if (existsSync(cleaned)) return cleaned;
-    // Grok sometimes emits session-relative segments; try under ~/.grok/sessions
-    const underSessions = join(homedir(), ".grok", "sessions", cleaned.replace(/^\//u, ""));
-    if (existsSync(underSessions)) return underSessions;
+    let resolved: string;
+    try { resolved = realpathSync.native(cleaned); } catch { continue; }
+    const owned = found.find(path => {
+      try { return realpathSync.native(path) === resolved; } catch { return false; }
+    });
+    if (owned) return owned;
   }
-
-  const found: string[] = [];
-  const roots = [join(homedir(), ".grok", "sessions")];
-  for (const root of roots) collectRecentMediaFiles(root, exts, startedAtMs - 2_000, found);
-  found.sort((a, b) => {
-    try { return statSync(b).mtimeMs - statSync(a).mtimeMs; } catch { return 0; }
-  });
   return found[0];
 }
 
@@ -1610,6 +1877,8 @@ function createSimpleDriver(
     startedAtMs: number;
     requestedExactModel?: string;
     captureSessionId?: string;
+    grokMediaSessionId?: string;
+    grokValidatedSchema?: GrokValidatedSchema;
     agyLogFile?: string;
     grokXSearch?: GrokCompatXSearchBinding;
     grokXSearchWarnings?: readonly ProviderWarning[];
@@ -1641,6 +1910,11 @@ function createSimpleDriver(
         }
       }
       const data = binding(spec);
+      const grokRequest = provider === "grok" && spec.operationId === "grok.request";
+      const grokValidatedSchema = grokRequest && typeof data.arguments.jsonSchema === "string"
+        ? compileGrokStructuredSchema(parseJson(data.arguments.jsonSchema, "jsonSchema"))
+        : undefined;
+      const grokDisableWebSearch = grokRequest && data.arguments.disableWebSearch === true;
       const xSearch = spec.operationId === "grok.x_search";
       const grokMedia = isGrokMediaOperation(spec.operationId);
       const codexMedia = CODEX_MEDIA_OPS.has(spec.operationId);
@@ -1683,6 +1957,10 @@ function createSimpleDriver(
       const captureSessionId = !media && !resume && (provider === "claude" || provider === "grok")
         ? randomUUID()
         : undefined;
+      // Grok media has its own non-continuable native directory. Keep this
+      // UUID separate from normal capture so fallback can never inspect a
+      // different invocation's generated files.
+      const grokMediaSessionId = grokMedia ? randomUUID() : undefined;
       // Agy print mode never prints conversation ids; capture via isolated --log-file.
       const agyLogFile = !media && provider === "agy" ? allocateAgyCaptureLogPath() : undefined;
       const command: PreparedCommand & {
@@ -1690,6 +1968,8 @@ function createSimpleDriver(
         startedAtMs: number;
         requestedExactModel?: string;
         captureSessionId?: string;
+        grokMediaSessionId?: string;
+        grokValidatedSchema?: GrokValidatedSchema;
         agyLogFile?: string;
         grokXSearch?: GrokCompatXSearchBinding;
         grokXSearchWarnings?: readonly ProviderWarning[];
@@ -1701,16 +1981,21 @@ function createSimpleDriver(
           : grokXSearch
           ? argvForGrokCompatXSearch(grokXSearch)
           : grokMedia
-          ? argvForGrokMedia(agentPrompt)
+          ? argvForGrokMedia(agentPrompt, grokMediaSessionId!)
           : argvFor(provider, agentPrompt, data.requestedModel, {
               requestedModel: data.requestedModel,
               effort: data.effort ?? null,
+              jsonSchema: grokValidatedSchema?.serialized ?? null,
+              disableWebSearch: grokDisableWebSearch,
               sessionId: captureSessionId,
               resumeId: resumeId ?? null,
               durableSession: resume || (!media && (provider === "codex" || provider === "agy")),
               ambientConfig: context.policy?.ambientConfig ?? "native",
               memory: context.policy?.memory ?? "disabled",
               sideEffect: context.policy?.sideEffect ?? "read_only",
+              ...(context.policy?.nativePermissions === "full_access"
+                ? { nativePermissions: "full_access" as const }
+                : {}),
               codexImageGeneration: codexMedia,
               logFile: agyLogFile ?? null
             }),
@@ -1724,7 +2009,7 @@ function createSimpleDriver(
         stdin: codexTurn ? "pipe" : "ignore",
         expectedOutputFormat: codexTurn
           ? "jsonl"
-          : grokXSearch ? "json" : provider === "claude" ? "stream-json" : "text",
+          : grokXSearch || grokValidatedSchema ? "json" : provider === "claude" ? "stream-json" : "text",
         operationId: spec.operationId,
         startedAtMs: Date.now(),
         ...((provider === "codex" || provider === "claude") &&
@@ -1733,6 +2018,8 @@ function createSimpleDriver(
           : {}),
         ...(captureSessionId ? { captureSessionId } : {}),
         ...(resumeId ? { captureSessionId: resumeId } : {}),
+        ...(grokMediaSessionId ? { grokMediaSessionId } : {}),
+        ...(grokValidatedSchema ? { grokValidatedSchema } : {}),
         ...(agyLogFile ? { agyLogFile } : {}),
         ...(grokXSearch ? { grokXSearch } : {}),
         ...(grokXSearchRuntime?.warnings.length
@@ -1842,6 +2129,9 @@ function createSimpleDriver(
             operationId: command.operationId,
             ...(turn.text === undefined ? {} : { text: turn.text }),
             ...(turn.structured === undefined ? {} : { structured: turn.structured }),
+            ...(turn.text === undefined || extractCompatLinks(turn.text).length === 0
+              ? {}
+              : { links: extractCompatLinks(turn.text) }),
             actualModel: turn.actualModel,
             ...(turn.nativeSessionId === undefined ? {} : { nativeSessionId: turn.nativeSessionId }),
             warnings: Object.freeze([
@@ -1957,6 +2247,7 @@ function createSimpleDriver(
           operationId,
           text,
           structured: normalized.result,
+          ...(extractCompatLinks(text).length === 0 ? {} : { links: extractCompatLinks(text) }),
           ...(normalized.terminalSessionId
             ? { nativeSessionId: normalized.terminalSessionId }
             : {}),
@@ -2006,22 +2297,26 @@ function createSimpleDriver(
             "provider_process"
           );
         }
-        const path = extractCompatMediaPath(
+        const mediaPath = extractCompatMediaPath(
           completed.stdout,
           completed.stderr,
           operationId,
           command.startedAtMs,
-          command.cwd
+          command.cwd,
+          command.grokMediaSessionId
         );
-        if (!path) {
-          failClosed(`provider_failure: ${provider} media run produced no recoverable file path`, "output_parse");
-        }
+        const path = mediaPath ?? failClosed(
+          `provider_failure: ${provider} media run produced no recoverable file path`,
+          "output_parse"
+        );
+        const mimeType = mediaMimeType(path);
         const publicResult: ProviderPublicResult = Object.freeze({
           provider,
           driverId,
           operationId,
           text: path,
           structured: Object.freeze({ path, kind: operationId === "grok.generate_video" ? "video" : "image" }),
+          files: [{ path, ...(mimeType ? { mimeType } : {}) }],
           warnings: Object.freeze([{
             code: "compatibility_execution",
             message: operationId.startsWith("codex.")
@@ -2038,6 +2333,18 @@ function createSimpleDriver(
       }
 
       const agyLogText = readAndClearAgyCaptureLog(command.agyLogFile);
+      // Native Grok/Agy failures can include partial assistant text. Reject
+      // the process result before parsing so a failed structured response
+      // cannot be reclassified as an output-format failure.
+      if ((provider === "grok" || provider === "agy") &&
+          completed.exitCode !== 0 && completed.exitCode !== null) {
+        const detail = (completed.stderr || completed.stdout || agyLogText || "").trim().slice(0, 2_000);
+        failClosed(
+          `provider_failure: ${provider} exited with code ${completed.exitCode}` +
+          (detail ? `: ${detail}` : ""),
+          "provider_process"
+        );
+      }
       const combinedRaw = `${completed.stdout}\n${completed.stderr}\n${agyLogText}`;
       // Agy sometimes prints an OAuth URL to stdout and still exits 0 when auth is gone.
       if (provider === "agy" && /Authentication required|authorization timed out|authentication failed/i.test(combinedRaw)) {
@@ -2049,6 +2356,8 @@ function createSimpleDriver(
       let text = "";
       let extracted: string | undefined;
       let reportedActualModel: string | undefined;
+      let structured: unknown;
+      let grokTerminal: GrokCompatTerminal | undefined;
       let codexNonTerminalErrorCount = 0;
       if (provider === "codex") {
         if (completed.exitCode !== 0) {
@@ -2082,7 +2391,11 @@ function createSimpleDriver(
         try {
           const parsed = normalizeClaudeOutput(completed.stdout, {
             operationId,
-            maxBytes: maxOutputBytes
+            maxBytes: maxOutputBytes,
+            // An explicit exact request retains the verified transcript
+            // parser. Ordinary provider_default calls take only terminal
+            // native result evidence and tolerate private CLI notifications.
+            compatibility: command.requestedExactModel === undefined
           });
           text = parsed.text ?? "";
           extracted = parsed.nativeSessionId;
@@ -2093,24 +2406,30 @@ function createSimpleDriver(
             "output_parse"
           );
         }
+      } else if (provider === "grok") {
+        grokTerminal = extractCompatGrokTerminal(completed.stdout, completed.stderr);
+        text = grokTerminal.text ?? extractCompatText(completed.stdout, completed.stderr);
+        extracted = grokTerminal.nativeSessionId;
+        reportedActualModel = grokTerminal.actualModel;
+        if (command.grokValidatedSchema) {
+          if (!grokTerminal.hasStructuredOutput) {
+            failClosed("structured_output_invalid: Grok did not return the promised structuredOutput", "output_parse");
+          }
+          try {
+            structured = command.grokValidatedSchema.validate(grokTerminal.structuredOutput);
+          } catch (error) {
+            failClosed(
+              error instanceof Error ? error : new Error("structured_output_invalid: Grok structuredOutput was invalid"),
+              "output_parse"
+            );
+          }
+        }
       } else {
         text = extractCompatText(completed.stdout, completed.stderr);
         extracted = extractCompatSessionId(
           provider,
           completed.stdout,
           `${completed.stderr}\n${agyLogText}`
-        );
-      }
-      // Some compatibility CLIs may exit non-zero after emitting a usable
-      // answer. Codex and Claude stay fail-closed above because their native
-      // structured outputs carry the terminal contract.
-      if ((provider === "grok" || provider === "agy") &&
-          completed.exitCode !== 0 && completed.exitCode !== null && !text) {
-        const detail = (completed.stderr || completed.stdout || agyLogText || "").trim().slice(0, 2_000);
-        failClosed(
-          `provider_failure: ${provider} exited with code ${completed.exitCode}` +
-          (detail ? `: ${detail}` : ""),
-          "provider_process"
         );
       }
       if (!text) {
@@ -2134,6 +2453,21 @@ function createSimpleDriver(
           );
         }
         nativeSessionId = extracted;
+      } else if (provider === "grok") {
+        const boundNativeSessionId = command.captureSessionId;
+        const reportedNativeSessionIds = grokTerminal?.reportedSessionIds ?? [];
+        if (boundNativeSessionId && reportedNativeSessionIds.some(id => id !== boundNativeSessionId)) {
+          failClosed(
+            "session_identity_mismatch: Grok reported a different native session identity",
+            "session_binding"
+          );
+        }
+        // Missing terminal identity remains an ambiguity, not proof that our
+        // freshly minted (or resumed) id was accepted. Preserve usable text
+        // but omit a continuable native-session claim.
+        nativeSessionId = boundNativeSessionId && reportedNativeSessionIds.length === 1
+          ? boundNativeSessionId
+          : undefined;
       } else {
         nativeSessionId = command.captureSessionId ?? extracted;
       }
@@ -2156,6 +2490,8 @@ function createSimpleDriver(
         driverId,
         operationId,
         text,
+        ...(structured === undefined ? {} : { structured }),
+        ...(extractCompatLinks(text).length === 0 ? {} : { links: extractCompatLinks(text) }),
         ...(actualModel ? { actualModel } : {}),
         ...(nativeSessionId ? { nativeSessionId } : {}),
         warnings: Object.freeze([
@@ -2173,6 +2509,7 @@ function createSimpleDriver(
         value: Object.freeze({
           operationId,
           text,
+          ...(structured === undefined ? {} : { structured }),
           ...(actualModel ? { actualModel } : {}),
           ...(nativeSessionId ? { nativeSessionId } : {})
         }),

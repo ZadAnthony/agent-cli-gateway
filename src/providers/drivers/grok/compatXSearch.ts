@@ -13,6 +13,7 @@ import { homedir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 
 import type { DiscoverySnapshot } from "../../../discovery/types.js";
+import { parseConcatenatedJsonValues } from "../../../protocol/jsonValues.js";
 import type { ProviderWarning } from "../../../types.js";
 import { DriverRuntimeError } from "../types.js";
 import { GROK_X_SEARCH_SCHEMA, type GrokXSearchResult } from "./xSearch.js";
@@ -256,7 +257,8 @@ export function buildGrokCompatXSearchPrompt(binding: GrokCompatXSearchBinding):
     `The maximum result count is ${binding.limit}.`,
     "Do not use web search, browsers, MCP, shell, files, skills, plugins, or subagents.",
     "Return only sources obtained from that native X action.",
-    "The JSON response must preserve the exact query and conform to the supplied closed schema."
+    `The JSON response schema is ${JSON.stringify(GROK_X_SEARCH_SCHEMA)}.`,
+    "After the native X tool result, return exactly one JSON object matching that schema with no Markdown."
   ].join(" ");
 }
 
@@ -265,11 +267,13 @@ export function argvForGrokCompatXSearch(binding: GrokCompatXSearchBinding): str
     "--verbatim",
     "-p", buildGrokCompatXSearchPrompt(binding),
     "--output-format", "json",
-    "--json-schema", JSON.stringify(GROK_X_SEARCH_SCHEMA),
     "--tools", "x_search",
     "--no-memory",
     "--no-subagents",
-    "--disallowed-tools", "Agent,search_tool,use_tool,run_terminal_cmd,search_replace",
+    // Grok 1.0's native X action passes through these wrappers. Blocking them
+    // prevents the explicitly selected `x_search` tool from running; retain
+    // the mutation and ambient-tool exclusions instead.
+    "--disallowed-tools", "Agent,run_terminal_cmd,search_replace",
     "--deny", "MCPTool(*)",
     "--session-id", binding.sessionId
   ];
@@ -497,14 +501,34 @@ export function parseGrokCompatXSearchTerminal(
     if (terminalSessionId !== binding.sessionId) {
       fail("protocol_incompatible", "Grok terminal session id did not preserve the bound session");
     }
+    // A present structuredOutput remains authoritative once the terminal/session
+    // contract is proven; text may be a legacy rendering and must not replace it.
+    if (Object.hasOwn(direct, "structuredOutput")) {
+      return Object.freeze({
+        source: plain(direct.structuredOutput, "Grok X-search structured output"),
+        terminalSessionId
+      });
+    }
     const text = direct.text;
     if (typeof text !== "string" || text.trim().length === 0 || text.length > 4 * 1024 * 1024 ||
         text.includes("\u0000")) {
       fail("protocol_incompatible", "Grok JSON envelope text is invalid");
     }
+    const firstObject = text.indexOf("{");
+    if (firstObject < 0) {
+      fail("protocol_incompatible", "Grok JSON envelope text is not valid business JSON");
+    }
     let source: Record<string, unknown>;
     try {
-      source = plain(JSON.parse(text) as unknown, "Grok JSON envelope text");
+      const values = parseConcatenatedJsonValues(text.slice(firstObject), {
+        maxBytes: 4 * 1024 * 1024,
+        maxDepth: 64,
+        maxValues: 1
+      });
+      if (values.length !== 1) {
+        fail("protocol_incompatible", "Grok JSON envelope text is not valid business JSON");
+      }
+      source = plain(values[0], "Grok JSON envelope text");
     } catch {
       return fail("protocol_incompatible", "Grok JSON envelope text is not valid business JSON");
     }

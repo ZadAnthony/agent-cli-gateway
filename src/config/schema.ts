@@ -21,7 +21,11 @@ const LegacyProviderConfigSchema = z.object({
 
 const ProviderConfigSchema = z.object({
   enabled: z.boolean().optional(),
-  binary: z.string().min(1).optional()
+  binary: z.string().min(1).optional(),
+  /** Applied centrally to fresh sessions only; continuations retain native state. */
+  model: z.string().min(1).optional(),
+  /** Applied centrally to fresh sessions only; continuations retain native state. */
+  effort: z.string().min(1).optional()
 }).strict();
 
 const LegacyToolsConfigSchema = z.object({
@@ -44,10 +48,21 @@ const ToolsConfigSchema = z.object({
   surface: z.enum(["default", "full"]).optional()
 }).strict();
 
+/** Node clamps timer delays above this value, so they cannot be durable budgets. */
+export const MAX_NODE_TIMER_DELAY_MS = 2_147_483_647;
+
+export function isNodeTimerDelayMs(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= MAX_NODE_TIMER_DELAY_MS;
+}
+
+const NodeTimerDelaySchema = z.number().refine(isNodeTimerDelayMs, {
+  message: `timeout must be a positive safe integer no greater than ${MAX_NODE_TIMER_DELAY_MS}`
+});
+
 const TimeoutsConfigSchema = z.object({
-  healthMs: z.number().int().positive().optional(),
-  requestMs: z.number().int().positive().optional(),
-  idleMs: z.number().int().positive().optional()
+  healthMs: NodeTimerDelaySchema.optional(),
+  requestMs: NodeTimerDelaySchema.optional(),
+  idleMs: NodeTimerDelaySchema.optional()
 }).strict();
 
 const LegacyGatewayConfigSchema = z.object({
@@ -163,7 +178,7 @@ type ParsedLegacyV1GatewayConfig = z.infer<typeof LegacyV1GatewayConfigSchema>;
 export interface GatewayProviderConfig {
   enabled: boolean;
   binary: string;
-  /** Internal-only legacy/CLI invocation defaults; never accepted in a v2 file. */
+  /** Optional delegation defaults. Service code applies them only to new sessions. */
   model?: string;
   effort?: string;
 }
@@ -268,8 +283,6 @@ function legacyV1MigrationError(input: Record<string, unknown>): Error {
   if (providers && typeof providers === "object") {
     for (const [provider, value] of Object.entries(providers as Record<string, unknown>)) {
       if (value && typeof value === "object" && "driver" in value) changes.push(`remove providers.${provider}.driver`);
-      if (value && typeof value === "object" && "model" in value) changes.push(`move providers.${provider}.model to the invocation that needs it`);
-      if (value && typeof value === "object" && "effort" in value) changes.push(`move providers.${provider}.effort to the invocation that needs it`);
     }
   }
   const tools = input.tools;
@@ -320,12 +333,6 @@ function removedV2FieldError(input: Record<string, unknown>): Error | undefined 
     for (const [provider, value] of Object.entries(providers as Record<string, unknown>)) {
       if (value && typeof value === "object" && "driver" in value) {
         return migrationError(`providers.${provider}.driver is unsupported. Remove it; Gateway selects its built-in driver.`);
-      }
-      if (value && typeof value === "object" && "model" in value) {
-        return migrationError(`providers.${provider}.model is unsupported. Supply the model on the invocation that needs it.`);
-      }
-      if (value && typeof value === "object" && "effort" in value) {
-        return migrationError(`providers.${provider}.effort is unsupported. Supply the effort on the invocation that needs it.`);
       }
     }
   }
@@ -408,18 +415,17 @@ function parseGatewayConfig(input: unknown): ParsedGatewayConfig {
 }
 
 function normalizeProviderConfigs(
-  overrides: ParsedGatewayConfig["providers"] | ParsedLegacyV1GatewayConfig["providers"],
-  includeLegacyInvocationDefaults: boolean
+  overrides: ParsedGatewayConfig["providers"] | ParsedLegacyV1GatewayConfig["providers"]
 ): Record<ProviderId, GatewayProviderConfig> {
   return Object.fromEntries(ProviderIdSchema.options.map(provider => {
     const override = overrides?.[provider];
     return [provider, {
       enabled: override?.enabled ?? true,
       binary: expandHomePath(override?.binary ?? defaultBinaries[provider]),
-      ...(includeLegacyInvocationDefaults && override && "model" in override && override.model !== undefined
+      ...(override && "model" in override && override.model !== undefined
         ? { model: override.model }
         : {}),
-      ...(includeLegacyInvocationDefaults && override && "effort" in override && override.effort !== undefined
+      ...(override && "effort" in override && override.effort !== undefined
         ? { effort: override.effort }
         : {})
     }];
@@ -467,7 +473,7 @@ function normalizeCommon(
     persistence: { gatewayPersistenceMode: parsed.persistence?.gatewayPersistenceMode ?? "auto" },
     timeouts: {
       healthMs: parsed.timeouts?.healthMs ?? 30_000,
-      requestMs: parsed.timeouts?.requestMs ?? 180_000,
+      requestMs: parsed.timeouts?.requestMs ?? 600_000,
       idleMs: parsed.timeouts?.idleMs ?? 30_000
     },
     output: { maxBytes: parsed.output?.maxBytes ?? 1_048_576 }
@@ -492,7 +498,7 @@ export function normalizeGatewayConfig(input: unknown): NormalizedGatewayConfigV
       hostPrivilegedRouting: parsed.sideEffects?.hostPrivilegedRouting ??
         (common.executionMode === "strict" ? "disabled" : "trusted_workspace")
     },
-    providers: normalizeProviderConfigs(parsed.providers, false),
+    providers: normalizeProviderConfigs(parsed.providers),
     tools: {
       experimental: parsed.tools?.experimental ?? [],
       allowlist: parsed.tools?.allowlist ?? [],
@@ -509,7 +515,7 @@ export function normalizeGatewayConfig(input: unknown): NormalizedGatewayConfigV
 export function normalizeQueuedV1GatewayConfig(input: unknown): NormalizedGatewayConfigV1 {
   const parsed = LegacyV1GatewayConfigSchema.parse(input);
   const common = normalizeCommon(parsed);
-  const providers = normalizeProviderConfigs(parsed.providers, true);
+  const providers = normalizeProviderConfigs(parsed.providers);
   const legacyProviders = Object.fromEntries(ProviderIdSchema.options.map(provider => {
     const override = parsed.providers?.[provider];
     return [provider, {

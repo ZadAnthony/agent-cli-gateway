@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { dirname, extname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 
 import { defaultGatewayConfig, type NormalizedGatewayConfig } from "./config/schema.js";
@@ -18,6 +19,7 @@ import { SessionService } from "./sessions/service.js";
 import { EventRepository } from "./events/repository.js";
 import {
   ExecutionService,
+  ExecutionServiceError,
   type ExecutionCreateRequest,
   type ExecutionSessionBinding
 } from "./execution/service.js";
@@ -29,7 +31,7 @@ import {
   DiscoveryGenerationOwner,
   type DiscoveryDriverGeneration
 } from "./execution/freshnessGeneration.js";
-import { JobDispatcher } from "./jobs/dispatcher.js";
+import { detachedWorkerSpawner, JobDispatcher } from "./jobs/dispatcher.js";
 import { computeJobPolicyRevision } from "./jobs/bootstrap.js";
 import { JobRepository } from "./jobs/repository.js";
 import {
@@ -79,9 +81,12 @@ export interface GatewayServerOptions {
   routePlanIdFactory?: () => string;
   stateStore?: StateStore;
   jobRepository?: JobRepository;
+  /** Explicit test seam. Product assembly uses the detached internal worker. */
   workerSpawner?: WorkerSpawner;
   executionDrivers?: readonly ProviderDriver[];
   resolveExecutionDrivers?: () => readonly ProviderDriver[];
+  /** One-shot caller cancellation; ordinary MCP instances omit this. */
+  signal?: AbortSignal;
 }
 
 export interface GatewayServer {
@@ -96,6 +101,7 @@ export interface GatewayServer {
   readonly jobDispatcher: JobDispatcher | undefined;
   readonly executionService: ExecutionService | undefined;
   startup(): Promise<DiscoverySnapshot>;
+  cancelActiveWorkers(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -105,6 +111,14 @@ function executionOperationIds(input: ExecutionCreateRequest): string[] {
   if (input.publicOperation === "agent_fork") return ["codex.fork_session"];
   return ["claude.request", "codex.request", "grok.request", "agy.request"];
 }
+
+// These are the ordinary prompt/continuation entrypoints.  Their route fact
+// is the minimum capability needed to begin a turn; the normalized policy and
+// provider argv remain the authority for actual workspace access.
+const ORDINARY_AGENT_OPERATION_IDS = new Set([
+  "claude.request", "codex.request", "grok.request", "agy.request",
+  "claude.resume_session", "codex.resume_session", "grok.resume_session", "agy.resume_session"
+]);
 
 export function nativeToolRequirementsForOperation(operationId: string): string[] {
   if (operationId === "grok.x_search") {
@@ -170,15 +184,17 @@ function sessionWorkspaceIdentity(cwd: string): string {
   return `sha256:${createHash("sha256").update(cwd, "utf8").digest("hex")}`;
 }
 
+function internalWorkerCliPath(): string {
+  const current = fileURLToPath(import.meta.url);
+  return join(dirname(current), `cli${extname(current)}`);
+}
+
 function createGatewayServerInternal(
   options: GatewayServerOptions = {},
   builtInTestRuntime?: BuiltInExecutionDriverTestRuntime
 ): GatewayServer {
   if (options.executionDrivers && options.resolveExecutionDrivers) {
     throw new Error("Configure executionDrivers or resolveExecutionDrivers, not both");
-  }
-  if (options.workerSpawner) {
-    throw new Error("Custom workerSpawner is incompatible with the exact unified execution worker");
   }
   const config = options.config ?? defaultGatewayConfig();
   const routerRevision = options.routerRevision ?? DEFAULT_ROUTER_REVISION;
@@ -210,6 +226,8 @@ function createGatewayServerInternal(
   let eventRepository = options.eventRepository;
   if (sessionService) sessionStore.useService(sessionService);
   let jobDispatcher: JobDispatcher | undefined;
+  const activeWorkerJobs = new Set<string>();
+  let workersCancelled = false;
   let executionService: ExecutionService | undefined;
   type LifecycleState = "new" | "starting" | "started" | "closing" | "closed";
   let lifecycleState: LifecycleState = "new";
@@ -339,6 +357,7 @@ function createGatewayServerInternal(
       version: GATEWAY_PACKAGE_VERSION
     },
     {
+      instructions: "Delegate to an installed CLI with agent_run and an explicit provider and cwd. Runs are asynchronous by default: retain jobId, use job_wait (up to 60000 ms per wait), then job_result. Continue with the returned Gateway session id via agent_continue. nativeResume provides direct CLI handoff information. Use timeoutMs for a task's execution budget; a job_wait timeout does not cancel the task.",
       capabilities: {
         tools: {}
       }
@@ -376,6 +395,7 @@ function createGatewayServerInternal(
       if (!descriptor || descriptor.provider !== driver.descriptor.provider ||
           descriptor.maturity !== operation.maturity || descriptor.disposition !== operation.disposition) continue;
       const providerDiscovery = snapshot.providers[descriptor.provider];
+      const ordinaryOperation = ORDINARY_AGENT_OPERATION_IDS.has(descriptor.operationId);
       const candidate: RouterCandidateInput = {
         provider: descriptor.provider,
         operationId: descriptor.operationId,
@@ -396,26 +416,8 @@ function createGatewayServerInternal(
         requestedModelEligibility: providerDiscovery.requestedModel,
         inputModalities: descriptor.provider === "codex" ? ["text", "image"] : ["text"],
         operationRequirements: {
-          // Compatibility: prompt-first baseline requests route as read_only so
-          // catalog floors that over-declare write side-effects do not block them.
-          sideEffect: config.executionMode === "compatibility" && (
-            descriptor.operationId === "claude.request" ||
-            descriptor.operationId === "codex.request" ||
-            descriptor.operationId === "grok.request" ||
-            descriptor.operationId === "claude.resume_session" ||
-            descriptor.operationId === "codex.resume_session" ||
-            descriptor.operationId === "grok.resume_session"
-          ) ? "read_only" : descriptor.sideEffect,
-          workspaceScope: (
-            (config.executionMode === "compatibility" && (
-              descriptor.operationId === "claude.request" ||
-              descriptor.operationId === "codex.request" ||
-              descriptor.operationId === "grok.request" ||
-              descriptor.operationId === "claude.resume_session" ||
-              descriptor.operationId === "codex.resume_session" ||
-              descriptor.operationId === "grok.resume_session"
-            )) || descriptor.sideEffect === "read_only"
-          ) ? "none" : "workspace",
+          sideEffect: ordinaryOperation ? "read_only" : descriptor.sideEffect,
+          workspaceScope: ordinaryOperation || descriptor.sideEffect === "read_only" ? "none" : "workspace",
           networkDomains: ["modelEgress", "agentToolEgress"],
           tools: nativeToolRequirementsForOperation(descriptor.operationId)
         },
@@ -465,9 +467,7 @@ function createGatewayServerInternal(
       const currentGeneration = generation ?? freshness.currentGeneration();
       const snapshot = currentGeneration?.snapshot;
       if (!snapshot) throw new Error("capability_unavailable: discovery has not started");
-      const candidates = exactCandidates(snapshot, new Set([
-        "claude.request", "codex.request", "grok.request", "agy.request"
-      ]), currentGeneration);
+      const candidates = exactCandidates(snapshot, ORDINARY_AGENT_OPERATION_IDS, currentGeneration);
       if (candidates.length === 0) {
         throw new Error("capability_unavailable: no verified exact execution driver is available");
       }
@@ -590,23 +590,86 @@ function createGatewayServerInternal(
 
   async function runExactDriverWorker(request: Parameters<WorkerSpawner>[0]): Promise<void> {
     if (!jobRepository) throw new Error("capability_unavailable: durable job state is unavailable");
-    await runDurableInvocationWorker({
-      jobId: request.jobId,
-      fence: request.fence,
-      ownerId: `exact-worker:${process.pid}:${randomUUID()}`,
-      policyRevision,
-      repository: jobRepository,
-      discovery: discoveryFacade,
-      catalog: currentGenerationCatalog,
-      acquireFreshness: async provider => await acquireGeneration([provider]),
-      config,
-      ...(sessionService ? { sessionService } : {}),
-      ...(eventRepository ? { eventRepository } : {}),
-      // Test-only injected executors may be process-free. Product assembly
-      // never enables this escape hatch.
-      ...(builtInTestRuntime ? { allowProcessFreeSuccessForTest: true } : {})
-    });
+    activeWorkerJobs.add(request.jobId);
+    try {
+      if (workersCancelled) {
+        jobRepository.requestCancellationById(request.jobId);
+        return;
+      }
+      await runDurableInvocationWorker({
+        jobId: request.jobId,
+        fence: request.fence,
+        ownerId: `exact-worker:${process.pid}:${randomUUID()}`,
+        policyRevision,
+        repository: jobRepository,
+        discovery: discoveryFacade,
+        catalog: currentGenerationCatalog,
+        acquireFreshness: async provider => await acquireGeneration([provider]),
+        config,
+        ...(sessionService ? { sessionService } : {}),
+        ...(eventRepository ? { eventRepository } : {}),
+        // Test-only injected executors may be process-free. Product assembly
+        // never enables this escape hatch.
+        ...(builtInTestRuntime ? { allowProcessFreeSuccessForTest: true } : {})
+      });
+    } finally {
+      activeWorkerJobs.delete(request.jobId);
+    }
   }
+
+  // Injected drivers and the built-in fixture runtime cannot cross a process
+  // boundary.  They deliberately keep the old in-process assembly as a test
+  // seam; the normal server always hands the durable claim to a detached CLI.
+  const runInProcessWorker = options.workerSpawner === undefined && (
+    builtInTestRuntime !== undefined || options.executionDrivers !== undefined || options.resolveExecutionDrivers !== undefined
+  );
+  const externalWorkerSpawner = runInProcessWorker
+    ? undefined
+    : options.workerSpawner ?? detachedWorkerSpawner(internalWorkerCliPath());
+
+  async function spawnDurableWorker(request: Parameters<WorkerSpawner>[0]): Promise<void> {
+    if (!jobRepository) throw new Error("capability_unavailable: durable job state is unavailable");
+    if (workersCancelled) {
+      jobRepository.requestCancellationById(request.jobId);
+      return;
+    }
+    if (runInProcessWorker) {
+      await runExactDriverWorker(request);
+      return;
+    }
+    // A successful detached spawn is the dispatch handoff.  The process owns
+    // the turn after this point, so MCP close never awaits or cancels it.
+    activeWorkerJobs.add(request.jobId);
+    try {
+      await externalWorkerSpawner!(request);
+    } catch (error) {
+      activeWorkerJobs.delete(request.jobId);
+      throw error;
+    }
+  }
+
+  async function handoffAcceptedJob(jobId: string): Promise<void> {
+    try {
+      if (!jobDispatcher) throw new Error("capability_unavailable: durable dispatcher is unavailable");
+      await jobDispatcher.handoffJob(jobId);
+    } catch (error) {
+      const job = jobRepository?.get(jobId);
+      const result = job?.result;
+      const failed = job?.state === "failed" && result && !Array.isArray(result) && typeof result === "object" &&
+        (result as Record<string, unknown>).code === "spawn_failed";
+      if (failed) {
+        throw new ExecutionServiceError(
+          "spawn_failed",
+          "dispatch",
+          "The detached job worker could not be started.",
+          undefined,
+          { jobId: job.jobId, state: job.state }
+        );
+      }
+      throw error;
+    }
+  }
+
   async function startup(): Promise<DiscoverySnapshot> {
     return serialized(async () => {
       if (lifecycleState === "closed" || lifecycleState === "closing") {
@@ -624,6 +687,14 @@ function createGatewayServerInternal(
           });
         }
         jobRepository ??= new JobRepository(stateStore);
+        jobDispatcher = new JobDispatcher(
+          jobRepository,
+          spawnDurableWorker,
+          {
+            ownerId: `dispatcher:${process.pid}:${randomUUID()}`,
+            config
+          }
+        );
         executionService = new ExecutionService({
           repository: jobRepository,
           router,
@@ -635,20 +706,14 @@ function createGatewayServerInternal(
             if (!exact) throw new Error("capability_unavailable: exact driver binding is unavailable");
             return exact.binding;
           },
-          config
+          config,
+          ...(runInProcessWorker ? {} : { handoffJob: handoffAcceptedJob }),
+          ...(options.signal ? { signal: options.signal } : {})
         });
         sessionService ??= new SessionService(new SessionRepository(stateStore));
         eventRepository ??= new EventRepository(stateStore);
-        jobDispatcher = new JobDispatcher(
-          jobRepository,
-          runExactDriverWorker,
-          {
-            ownerId: `dispatcher:${process.pid}:${randomUUID()}`,
-            config
-          }
-        );
-        await jobDispatcher.startupScan();
-        jobDispatcher.start();
+        if (!workersCancelled) await jobDispatcher.startupScan();
+        if (!workersCancelled) jobDispatcher.start();
         sessionStore.useService(sessionService);
         startupSnapshot = snapshot;
         lifecycleState = "started";
@@ -668,6 +733,34 @@ function createGatewayServerInternal(
         throw error;
       }
     });
+  }
+
+  async function cancelActiveWorkers(): Promise<void> {
+    // 在串行等待 startup/scan 之前取消，否则启动重放中的 worker 会阻止退出清理。
+    workersCancelled = true;
+    const stopping = jobDispatcher?.stop();
+    const jobIds = [...activeWorkerJobs];
+    for (const jobId of jobIds) jobRepository?.requestCancellationById(jobId);
+    await stopping;
+
+    // This is an explicit cancellation path (used by CLI signal handling),
+    // unlike ordinary MCP close. Give workers that this server dispatched a
+    // short opportunity to observe the durable cancellation and close their
+    // owned provider process group before the one-shot process exits.
+    const terminal = new Set(["succeeded", "failed", "cancelled", "incompatible", "orphan_process_unknown"]);
+    const deadline = Date.now() + Math.min(5_000, Math.max(1_000, config.timeouts.idleMs + 2_000));
+    let pending = jobIds;
+    while (pending.length > 0 && Date.now() < deadline) {
+      pending = pending.filter(jobId => {
+        const current = jobRepository?.get(jobId);
+        if (!current || terminal.has(current.state)) {
+          activeWorkerJobs.delete(jobId);
+          return false;
+        }
+        return true;
+      });
+      if (pending.length > 0) await new Promise<void>(resolve => setTimeout(resolve, 25));
+    }
   }
 
   async function close(): Promise<void> {
@@ -710,6 +803,7 @@ function createGatewayServerInternal(
     get jobDispatcher() { return jobDispatcher; },
     get executionService() { return executionService; },
     startup,
+    cancelActiveWorkers,
     close
   };
   return gateway;

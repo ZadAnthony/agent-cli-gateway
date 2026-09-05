@@ -27,7 +27,7 @@ const NATIVE_SURFACE = Object.freeze({
   discovery: Object.freeze(["--version", "models", "--help"] as const),
   headless: Object.freeze({
     required: Object.freeze(["--print", "<prompt>"] as const),
-    optional: Object.freeze(["--model", "--mode", "--conversation", "--add-dir"] as const),
+    optional: Object.freeze(["--model", "--effort", "--mode", "--conversation", "--add-dir"] as const),
     stdin: "closed",
     output: "bounded-public-text",
     sandbox: "none"

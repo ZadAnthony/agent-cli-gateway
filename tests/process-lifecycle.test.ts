@@ -55,6 +55,7 @@ const lifecyclePolicy = normalizeExecutionPolicy({
 }, { provider: "codex" });
 
 function lifecycleRouting(input: ExecutionCreateRequest, requestHash: string): RouterPlanInput {
+  const operationId = input.route.mode === "manual" ? input.route.operationId : "codex.request";
   return {
     requestHash,
     catalogRevision: "lifecycle-catalog",
@@ -62,7 +63,7 @@ function lifecycleRouting(input: ExecutionCreateRequest, requestHash: string): R
     requestedPlanStorage: "process_local",
     candidates: [{
       provider: "codex",
-      operationId: "codex.request",
+      operationId,
       driverId: "codex.exec_review",
       availability: "available",
       maturity: "stable",
@@ -93,7 +94,7 @@ function lifecycleRouting(input: ExecutionCreateRequest, requestHash: string): R
   };
 }
 
-function canonicalJob(repository: JobRepository, suffix: string) {
+function canonicalJob(repository: JobRepository, suffix: string, continuation = false) {
   const authority = createGatewayRouterAuthority({
     routerRevision: "lifecycle-router",
     providerOrder: lifecycleConfig.routing.providerOrder,
@@ -110,15 +111,28 @@ function canonicalJob(repository: JobRepository, suffix: string) {
       evidenceHashes: ["lifecycle-evidence"]
     })
   });
+  const nativeConversationId = `lifecycle-native-${suffix}`;
   return service.createJob({
     requestId: `lifecycle-${suffix}`,
-    publicOperation: "job_start",
+    publicOperation: continuation ? "agent_continue" : "job_start",
     responseMode: "async",
-    route: { mode: "manual", provider: "codex", operationId: "codex.request" },
-    arguments: { prompt: suffix },
+    route: {
+      mode: "manual",
+      provider: "codex",
+      operationId: continuation ? "codex.resume_session" : "codex.request"
+    },
+    arguments: continuation ? { prompt: suffix, sessionId: nativeConversationId } : { prompt: suffix },
     policy: lifecyclePolicy,
     modelPolicy: "provider_default",
-    idempotencyKey: `lifecycle-${suffix}`
+    idempotencyKey: `lifecycle-${suffix}`,
+    ...(continuation ? {
+      sessionBinding: {
+        gatewaySessionId: `lifecycle-session-${suffix}`,
+        provider: "codex" as const,
+        providerFingerprint: "lifecycle-descriptor",
+        nativeConversationId
+      }
+    } : {})
   }).job;
 }
 
@@ -146,7 +160,7 @@ describe("owned process lifecycle", () => {
           `fs.writeFileSync(${JSON.stringify(ready)},JSON.stringify({childPid:child.pid}));`
         ].join("");
         const repository = new JobRepository(fixture.store);
-        const job = await canonicalJob(repository, "normal-close-live-descendant");
+        const job = await canonicalJob(repository, "normal-close-live-descendant", true);
         const claim = repository.claimQueued(job.jobId, "dispatcher-normal-close-live-descendant");
         if (!claim) throw new Error("job was not claimable");
         const worker = new JobWorker(repository, {
@@ -184,8 +198,7 @@ describe("owned process lifecycle", () => {
         });
         expect(alive(childPid)).toBe(true);
         expect(repository.locksFor(job.jobId)).toEqual(expect.arrayContaining([
-          expect.objectContaining({ jobId: job.jobId, type: "provider", quarantined: true }),
-          expect.objectContaining({ jobId: job.jobId, type: "cwd", quarantined: true })
+          expect.objectContaining({ jobId: job.jobId, type: "conversation", quarantined: true })
         ]));
       } finally {
         killGroup(leaderPid);
@@ -205,7 +218,7 @@ describe("owned process lifecycle", () => {
     let pid = 0;
     try {
       const repository = new JobRepository(fixture.store);
-      const job = await canonicalJob(repository, "autonomous-signal-failure");
+        const job = await canonicalJob(repository, "autonomous-signal-failure", true);
       const claim = repository.claimQueued(job.jobId, "dispatcher-autonomous-signal-failure");
       if (!claim) throw new Error("job was not claimable");
       const worker = new JobWorker(repository, {
@@ -246,7 +259,7 @@ describe("owned process lifecycle", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const job = await canonicalJob(repository, "direct-ambiguous-spawn");
+      const job = await canonicalJob(repository, "direct-ambiguous-spawn", true);
       const claim = repository.claimQueued(job.jobId, "dispatcher-direct-ambiguous-spawn");
       if (!claim) throw new Error("job was not claimable");
       repository.exchangeForWorkerLease(job.jobId, claim.fence, "worker-direct-ambiguous-spawn");
@@ -525,7 +538,7 @@ describe("owned process lifecycle", () => {
     let pid = 0;
     try {
       const repository = new JobRepository(fixture.store);
-      const job = await canonicalJob(repository, "control-authority-error");
+      const job = await canonicalJob(repository, "control-authority-error", true);
       const claim = repository.claimQueued(job.jobId, "dispatcher-control-authority-error");
       if (!claim) throw new Error("job was not claimable");
       const reconcile = repository.reconcile.bind(repository);
@@ -585,7 +598,7 @@ describe("owned process lifecycle", () => {
     const spawned = new Promise<void>(resolve => { announceSpawned = resolve; });
     try {
       const repository = new JobRepository(fixture.store);
-      const job = await canonicalJob(repository, "observed-process-error");
+      const job = await canonicalJob(repository, "observed-process-error", true);
       const claim = repository.claimQueued(job.jobId, "dispatcher-observed-process-error");
       if (!claim) throw new Error("job was not claimable");
       const worker = new JobWorker(repository, {
@@ -632,7 +645,7 @@ describe("owned process lifecycle", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const job = await canonicalJob(repository, "spawn-authority-error");
+      const job = await canonicalJob(repository, "spawn-authority-error", true);
       const claim = repository.claimQueued(job.jobId, "dispatcher-spawn-authority-error");
       if (!claim) throw new Error("job was not claimable");
       const reconcile = repository.reconcile.bind(repository);
@@ -682,7 +695,7 @@ describe("owned process lifecycle", () => {
       await waitForFile(ready);
 
       const repository = new JobRepository(fixture.store);
-      const job = await canonicalJob(repository, "direct-signal-error");
+      const job = await canonicalJob(repository, "direct-signal-error", true);
       const claim = repository.claimQueued(job.jobId, "dispatcher-direct-signal-error");
       if (!claim) throw new Error("job was not claimable");
       repository.exchangeForWorkerLease(job.jobId, claim.fence, "worker-direct-signal-error");

@@ -189,7 +189,7 @@ describe("InvocationRuntime process disposition", () => {
     expect(spawned).toEqual([]);
   });
 
-  it("rejects bind-to-spawn executable drift before any provider side effect", async () => {
+  it.each([false, true])("rejects bind-to-spawn executable drift before any provider side effect (compatibility: %s)", async compatibility => {
     const directory = await mkdtemp(join(tmpdir(), "gateway-invocation-runtime-drift-"));
     const executable = join(directory, "fixture-provider");
     const sideEffect = join(directory, "provider-started");
@@ -221,6 +221,17 @@ describe("InvocationRuntime process disposition", () => {
           events: []
         };
       });
+      if (compatibility) {
+        driver.descriptor = {
+          ...driver.descriptor,
+          supportedBuilds: [{
+            platform: process.platform,
+            architecture: process.arch,
+            binarySha256: "compat-any-binary",
+            adapterRevision: "fixture-adapter"
+          }]
+        };
+      }
       driver.prepare = async () => ({
         kind: "process",
         command: {

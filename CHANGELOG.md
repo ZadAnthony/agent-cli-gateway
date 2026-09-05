@@ -2,6 +2,30 @@
 
 All notable user-visible changes are recorded here.
 
+## 0.3.0 - 2026-09-06
+
+- Redesigned the default MCP path around `gateway_status`, `provider_models`,
+  `agent_run`, `agent_continue`, session discovery, and durable job observation
+  and cancellation; legacy and specialist provider interfaces remain on the
+  optional full surface.
+- Made turns durable detached jobs, serialized turns within a Gateway session,
+  and preserved the selected working directory, model, effort, and access when
+  `agent_continue` omits them.
+- Added optional native CLI handoff instructions for active, verified sessions
+  with a recoverable working directory, while retaining the distinct Gateway
+  session alias for normal continuation.
+- Raised the default execution budget to ten minutes, added per-job MCP and
+  one-shot CLI timeout selection, and kept bounded observation separate from
+  cancellation and terminal cleanup.
+- Added explicit Antigravity `full_access` handling only for the compatibility
+  adapter; ordinary workspace-write behavior is unchanged.
+- Corrected full-surface `grok_request` structured-output and web-search
+  controls, and scoped Grok media artifact fallback data to each invocation.
+- Restored the current Grok native X-search tool path and normalized its final
+  JSON result without constraining the preceding search action.
+- Closed the immediate MCP-disconnect dispatch gap and continued queued
+  session turns through detached worker handoffs.
+
 ## 0.2.0 - 2026-08-11
 
 - Simplified the default product path around the installed provider CLIs:

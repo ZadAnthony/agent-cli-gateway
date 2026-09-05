@@ -373,8 +373,10 @@ function trustedModelBinding(value: GrokAcpRouteModelBinding): GrokAcpRouteModel
   const hasRequested = Object.hasOwn(source, "requestedModel");
   exactFields(source, ["modelPolicy", ...(hasRequested ? ["requestedModel"] : [])], "trusted Grok ACP model binding", "capability_drift");
   if (source.modelPolicy === "provider_default") {
-    if (hasRequested) return fail("capability_drift", "provider-default ACP model binding cannot name a model");
-    return Object.freeze({ modelPolicy: "provider_default" });
+    return Object.freeze({
+      modelPolicy: "provider_default",
+      ...(hasRequested ? { requestedModel: text(source.requestedModel, "trusted requested model", 256) } : {})
+    });
   }
   if (source.modelPolicy !== "exact") return fail("capability_drift", "trusted Grok ACP model policy is invalid");
   return Object.freeze({ modelPolicy: "exact", requestedModel: text(source.requestedModel, "trusted ACP requested model", 256) });

@@ -73,6 +73,7 @@ export interface AgyHeadlessInput {
   operationId: string;
   prompt: string;
   modelLabel?: string;
+  effort?: string;
   mode?: "accept-edits" | "plan";
   session: AgySessionInput;
   addDirs?: readonly string[];
@@ -253,7 +254,7 @@ function exactFields(value: Record<string, unknown>, fields: readonly string[], 
 function exactInput(value: AgyHeadlessInput): AgyHeadlessInput {
   const source = plain(value, "resolved Antigravity input");
   const fields = ["operationId", "prompt", "session"];
-  for (const optional of ["modelLabel", "mode", "addDirs"] as const) {
+  for (const optional of ["modelLabel", "effort", "mode", "addDirs"] as const) {
     if (Object.hasOwn(source, optional)) fields.push(optional);
   }
   exactFields(source, fields, "resolved Antigravity input");
@@ -443,6 +444,13 @@ function commandFor(
   } else if (input.modelLabel !== undefined) {
     return fail("capability_drift", "model label was attached to a non-model operation");
   }
+  if (input.effort !== undefined) {
+    const effort = naturalText(input.effort, "Antigravity effort", 128);
+    if (!new Set(["low", "medium", "high"]).has(effort)) {
+      return fail("protocol_incompatible", "Antigravity effort is invalid");
+    }
+    argv.push("--effort", effort);
+  }
   if (input.mode !== undefined) {
     if (input.mode !== "plan" && input.mode !== "accept-edits") return fail("protocol_incompatible", "Antigravity mode is invalid");
     argv.push("--mode", input.mode);
@@ -514,6 +522,14 @@ export function createAgyHeadlessDriver(options: CreateAgyHeadlessDriverOptions)
         return fail("capability_gated", "a verified public or internal Antigravity policy is required");
       }
       const policy = strictClone(context.policy!, "normalized Antigravity policy");
+      // The strict baseline has not accepted a native full-access permission
+      // contract. Never resolve input or silently omit the requested marker.
+      if (policy.nativePermissions === "full_access") {
+        return fail(
+          "capability_unavailable",
+          "the strict Antigravity driver has no accepted full-access permission contract"
+        );
+      }
       enforceHostPrivilegedAuthorization(policy);
       const evaluation = evaluateDriverPolicy(descriptor.access, policy);
       if (!evaluation.eligible) return fail(evaluation.code ?? "policy_denied", "Antigravity policy is ineligible");

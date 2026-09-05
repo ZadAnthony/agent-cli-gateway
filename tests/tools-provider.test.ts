@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { normalizeGatewayConfig } from "../src/config/schema.js";
 import { MemoryDiscoveryCache } from "../src/discovery/cache.js";
 import { DiscoveryManager } from "../src/discovery/manager.js";
 import type { NativeControlProbe } from "../src/discovery/types.js";
@@ -127,16 +128,16 @@ describe("provider tools", () => {
     expect(seen).toHaveLength(commandCountAfterStartup);
   });
 
-  it("returns typed unknown behavior when provider_models has no startup snapshot", async () => {
+  it("returns useful unknown catalog information when provider_models has no startup snapshot", async () => {
     const result = await callProviderTool("provider_models", { provider: "grok" });
-    const payload = textPayload(result) as { ok: boolean; code: string; provider: string; details: unknown };
+    const payload = textPayload(result) as { provider: string; availability: string; models: unknown[]; note?: string };
 
-    expect(result.isError).toBe(true);
+    expect(result.isError).toBeUndefined();
     expect(payload).toMatchObject({
-      ok: false,
-      code: "catalog_unavailable",
       provider: "grok",
-      details: { catalog: "unknown" }
+      availability: "unknown",
+      models: [],
+      note: expect.stringMatching(/incomplete/u)
     });
   });
 
@@ -151,16 +152,33 @@ describe("provider tools", () => {
     await discovery.startup();
     const commandCountAfterStartup = seen.length;
     const result = await callProviderTool("provider_models", { provider: "grok" }, { discovery });
-    const payload = textPayload(result) as { ok: boolean; code: string; provider: string; details: unknown };
+    const payload = textPayload(result) as { provider: string; availability: string; models: unknown[]; note?: string };
 
-    expect(result.isError).toBe(true);
+    expect(result.isError).toBeUndefined();
     expect(payload).toMatchObject({
-      ok: false,
-      code: "catalog_unavailable",
       provider: "grok",
-      details: { catalog: "unavailable" }
+      availability: "unavailable",
+      models: [],
+      note: expect.stringMatching(/incomplete/u)
     });
     expect(seen).toHaveLength(commandCountAfterStartup);
+  });
+
+  it("includes configured defaults without treating them as a complete catalog", async () => {
+    const result = await callProviderTool("provider_models", { provider: "codex" }, {
+      config: normalizeGatewayConfig({
+        providers: { codex: { model: "gpt-6-codex", effort: "high" } }
+      })
+    });
+
+    expect(textPayload(result)).toMatchObject({
+      provider: "codex",
+      availability: "unknown",
+      models: [],
+      defaultModel: "gpt-6-codex",
+      defaultEffort: "high",
+      note: expect.stringMatching(/incomplete/u)
+    });
   });
 
   it("returns an MCP tool error for invalid provider ids", async () => {

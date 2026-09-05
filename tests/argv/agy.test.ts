@@ -7,6 +7,7 @@ describe("agy argv contract", () => {
     const command = getProvider("agy").prepareRequest({
       prompt: "plan this",
       model: "Claude Sonnet 4.6 (Thinking)",
+      effort: "high",
       mode: "plan",
       continue: true,
       addDir: ["/tmp/extra"]
@@ -18,6 +19,8 @@ describe("agy argv contract", () => {
       "plan this",
       "--model",
       "Claude Sonnet 4.6 (Thinking)",
+      "--effort",
+      "high",
       "--mode",
       "plan",
       "--continue",

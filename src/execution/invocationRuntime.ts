@@ -25,7 +25,10 @@ export interface InvocationRuntimeRequest {
  */
 export class InvocationRuntime {
   async invoke(request: InvocationRuntimeRequest): Promise<InvocationOutcome> {
-    const host = new InvocationProcessHost(request.processAuthority, request.bound.driver.binaryIdentity);
+    const host = new InvocationProcessHost(
+      request.processAuthority,
+      request.bound.driver.binaryIdentity
+    );
     try {
       this.assertDriverBinding(request.bound, request.driver);
       const spec = driverSpecFor(request.bound);

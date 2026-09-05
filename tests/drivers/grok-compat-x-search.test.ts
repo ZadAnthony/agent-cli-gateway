@@ -16,6 +16,7 @@ import {
   parseGrokCompatXSearchOutput,
   verifyGrokCompatXSearchTrace
 } from "../../src/providers/drivers/grok/compatXSearch.js";
+import { GROK_X_SEARCH_SCHEMA } from "../../src/providers/drivers/grok/xSearch.js";
 
 const sessionId = "019f8d52-7964-79f3-9902-d837ce69a738";
 const roots: string[] = [];
@@ -183,14 +184,27 @@ describe("compatibility Grok native X search", () => {
     expect(check.warnings[0]?.message).not.toContain("actual version");
   });
 
-  it("does not pin a model or prescribe provider-private fan-out", () => {
+  it("permits Grok's native X wrappers while retaining X-only isolation", () => {
     const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
     const argv = argvForGrokCompatXSearch(binding);
     const prompt = argv[argv.indexOf("-p") + 1];
+    const disallowed = argv[argv.indexOf("--disallowed-tools") + 1];
 
+    expect(argv).toContain("--verbatim");
     expect(argv).not.toContain("--model");
+    expect(argv).not.toContain("--json-schema");
     expect(prompt).not.toContain("fan-out");
-    expect(argv).toEqual(expect.arrayContaining(["--tools", "x_search", "--session-id", sessionId]));
+    expect(prompt).toContain(JSON.stringify(GROK_X_SEARCH_SCHEMA));
+    expect(prompt.endsWith(
+      "After the native X tool result, return exactly one JSON object matching that schema with no Markdown."
+    )).toBe(true);
+    expect(argv).toEqual(expect.arrayContaining([
+      "--output-format", "json", "--tools", "x_search", "--no-memory", "--no-subagents",
+      "--deny", "MCPTool(*)", "--session-id", sessionId
+    ]));
+    expect(disallowed).toBe("Agent,run_terminal_cmd,search_replace");
+    expect(disallowed).not.toContain("search_tool");
+    expect(disallowed).not.toContain("use_tool");
   });
 
   it("accepts only a query-bound native x_search trace and X status sources", async () => {
@@ -303,7 +317,7 @@ describe("compatibility Grok native X search", () => {
     });
   });
 
-  it("accepts the direct JSON implied by current Grok --json-schema", () => {
+  it("accepts direct closed business JSON", () => {
     const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
     const parsed = parseGrokCompatXSearchOutput(JSON.stringify({
       query: "bitcoin",
@@ -350,24 +364,78 @@ describe("compatibility Grok native X search", () => {
     expect(() => parseGrokCompatXSearchOutput(JSON.stringify(source), binding)).toThrow(message);
   });
 
-  it("accepts the documented current Grok JSON envelope without pinning benign metadata", () => {
+  it("uses authoritative structuredOutput over concatenated misleading envelope text", () => {
     const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
     const parsed = parseGrokCompatXSearchOutput(JSON.stringify({
-      text: JSON.stringify({
-        query: "bitcoin",
-        results: [{ text: "market", url: "https://x.com/a/status/123" }]
-      }),
+      text: [
+        JSON.stringify({ query: "wrong query", results: [] }),
+        JSON.stringify({ query: "bitcoin", results: [{ text: "misleading", url: "https://x.com/a/status/124" }] })
+      ].join(""),
       stopReason: "EndTurn",
       sessionId,
       requestId: "request-current-json",
       usage: { inputTokens: 10, outputTokens: 20 },
-      futureBenignMetadata: { ignored: true }
+      futureBenignMetadata: { ignored: true },
+      structuredOutput: {
+        query: "bitcoin",
+        results: [{ text: "authoritative", url: "https://x.com/a/status/123" }]
+      }
     }), binding);
 
     expect(parsed.terminalSessionId).toBe(sessionId);
     expect(parsed.result.results).toEqual([
-      { text: "market", url: "https://x.com/a/status/123" }
+      { text: "authoritative", url: "https://x.com/a/status/123" }
     ]);
+  });
+
+  it("fails a present invalid structuredOutput instead of falling back to valid envelope text", () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+
+    expect(() => parseGrokCompatXSearchOutput(JSON.stringify({
+      text: JSON.stringify({
+        query: "bitcoin",
+        results: [{ text: "legacy-looking valid text", url: "https://x.com/a/status/123" }]
+      }),
+      stopReason: "EndTurn",
+      sessionId,
+      structuredOutput: {
+        query: "bitcoin",
+        results: [{ text: "invalid authoritative URL", url: "https://example.com/not-x" }]
+      }
+    }), binding)).toThrow("not a unique X status URL");
+  });
+
+  it("accepts the current prose-prefixed envelope text when structuredOutput is absent", () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+    const source = {
+      query: "bitcoin",
+      results: [{ text: "legacy text", url: "https://x.com/a/status/123" }]
+    };
+    const parsed = parseGrokCompatXSearchOutput(JSON.stringify({
+      text: `The native X search completed successfully. ${JSON.stringify(source)}`,
+      stopReason: "EndTurn",
+      sessionId,
+      requestId: "request-legacy-text"
+    }), binding);
+
+    expect(parsed.terminalSessionId).toBe(sessionId);
+    expect(parsed.result.results).toEqual([
+      { text: "legacy text", url: "https://x.com/a/status/123" }
+    ]);
+  });
+
+  it("rejects multiple business JSON objects after a prose-prefixed envelope response", () => {
+    const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
+    const source = JSON.stringify({
+      query: "bitcoin",
+      results: [{ text: "duplicate candidate", url: "https://x.com/a/status/123" }]
+    });
+
+    expect(() => parseGrokCompatXSearchOutput(JSON.stringify({
+      text: `The native X search completed successfully. ${source}${source}`,
+      stopReason: "EndTurn",
+      sessionId
+    }), binding)).toThrow("envelope text is not valid business JSON");
   });
 
   it("accepts the legacy Grok end_turn stop reason", () => {
@@ -421,13 +489,14 @@ describe("compatibility Grok native X search", () => {
     const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
 
     expect(() => parseGrokCompatXSearchOutput(JSON.stringify({
-      text: JSON.stringify({
-        query: "bitcoin",
-        results: [{ text: "market", url: "https://x.com/a/status/123" }]
-      }),
+      text: "misleading text is never accepted before native session binding",
       stopReason: "EndTurn",
       sessionId: "11111111-1111-4111-8111-111111111111",
-      requestId: "request-current-json"
+      requestId: "request-current-json",
+      structuredOutput: {
+        query: "bitcoin",
+        results: [{ text: "valid but unbound", url: "https://x.com/a/status/123" }]
+      }
     }), binding)).toThrow("terminal session id");
   });
 
@@ -448,11 +517,18 @@ describe("compatibility Grok native X search", () => {
     expect(() => parseGrokCompatXSearchOutput(output, binding)).toThrow("terminal session id");
   });
 
-  it("rejects a current Grok JSON envelope whose text is not the closed business JSON", () => {
+  it.each([
+    { label: "contains no JSON object", text: "not-json" },
+    { label: "contains malformed JSON after prose", text: "Native X result: {\"query\":\"bitcoin\"" },
+    {
+      label: "contains trailing junk after one object",
+      text: `${JSON.stringify({ query: "bitcoin", results: [] })} trailing junk`
+    }
+  ])("rejects a current Grok JSON envelope whose text $label", ({ text }) => {
     const binding = bindGrokCompatXSearch({ query: "bitcoin", limit: 3 }, sessionId);
 
     expect(() => parseGrokCompatXSearchOutput(JSON.stringify({
-      text: "not-json",
+      text,
       stopReason: "EndTurn",
       sessionId,
       requestId: "request-current-json"

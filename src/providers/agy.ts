@@ -34,6 +34,7 @@ const capabilities: ProviderCapabilities = {
       reason: "The Gateway does not accept or emit this unverified isolation flag."
     },
     { name: "model", supported: true },
+    { name: "effort", supported: true },
     { name: "mcpServers", supported: false, reason: "No native Antigravity MCP server command was observed." },
     { name: "jsonOutput", supported: false, reason: "No machine-readable Antigravity output mode has been verified." }
   ],
@@ -153,6 +154,10 @@ export class AgyProvider extends StaticProviderAdapter {
       argv.push("--model", request.model);
     }
 
+    if (request.effort) {
+      argv.push("--effort", request.effort);
+    }
+
     if (request.mode) {
       argv.push("--mode", request.mode);
     }
@@ -180,6 +185,7 @@ export const AgyRequestSchema = z
   .object({
     prompt: z.string().min(1),
     model: z.string().min(1).optional(),
+    effort: z.string().min(1).optional(),
     mode: z.enum(["accept-edits", "plan"]).optional(),
     conversation: z.string().min(1).optional(),
     continue: z.boolean().optional(),

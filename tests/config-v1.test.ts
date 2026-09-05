@@ -45,7 +45,7 @@ describe("v2 gateway configuration and v1 migration", () => {
   it("normalizes every retained v2 configuration group", () => {
     const config = normalizeGatewayConfig({
       version: 2,
-      providers: { codex: { enabled: false, binary: "~/bin/codex" } },
+      providers: { codex: { enabled: false, binary: "~/bin/codex", model: "gpt-5.6-sol", effort: "high" } },
       tools: {
         experimental: ["grok.x_search"],
         allowlist: ["provider_health", "grok_x_search"],
@@ -58,7 +58,12 @@ describe("v2 gateway configuration and v1 migration", () => {
       stateBaseDir: "~/gateway-state"
     });
 
-    expect(config.providers.codex).toMatchObject({ enabled: false, binary: expect.stringContaining("bin/codex") });
+    expect(config.providers.codex).toMatchObject({
+      enabled: false,
+      binary: expect.stringContaining("bin/codex"),
+      model: "gpt-5.6-sol",
+      effort: "high"
+    });
     expect(config.tools).toEqual({
       experimental: ["grok.x_search"],
       allowlist: ["provider_health", "grok_x_search"],
@@ -79,8 +84,6 @@ describe("v2 gateway configuration and v1 migration", () => {
       .toThrow("replace operation ids in tools.disabled with MCP facade names");
     expect(() => normalizeGatewayConfig({ version: 2, tools: { enabled: ["grok.x_search"] } }))
       .toThrow("tools.enabled is ambiguous");
-    expect(() => normalizeGatewayConfig({ version: 2, providers: { codex: { model: "gpt-5" } } }))
-      .toThrow("providers.codex.model is unsupported");
     expect(() => normalizeGatewayConfig({ version: 2, artifactBaseDir: "/tmp/artifacts" }))
       .toThrow("artifactBaseDir has no production effect");
     expect(() => normalizeGatewayConfig({ version: 1, artifactBaseDir: "/tmp/artifacts" }))

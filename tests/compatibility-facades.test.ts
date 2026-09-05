@@ -266,7 +266,7 @@ describe("provider semantic and native facades", () => {
     }
   });
 
-  it("accepts Antigravity model on request facades via exact model binding", async () => {
+  it("forwards an Antigravity request model as a provider-default preference", async () => {
     const capabilities = {
       get: (operationId: string) => operationId === "agy.request"
         ? {
@@ -304,7 +304,7 @@ describe("provider semantic and native facades", () => {
 
     expect(result.structuredContent).toMatchObject({ ok: true });
     expect(service.execute).toHaveBeenCalledWith(expect.objectContaining({
-      modelPolicy: "exact",
+      modelPolicy: "provider_default",
       requestedModel: "Gemini fixture"
     }));
   });

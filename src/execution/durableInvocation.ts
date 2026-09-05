@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
-import type { NormalizedGatewayConfig } from "../config/schema.js";
+import { isNodeTimerDelayMs, type NormalizedGatewayConfig } from "../config/schema.js";
 import type { DiscoveryManager } from "../discovery/manager.js";
 import { EventRepository } from "../events/repository.js";
 import { JobRepository } from "../jobs/repository.js";
@@ -11,7 +11,7 @@ import { NormalizedExecutionPolicySchema } from "../policy/normalize.js";
 import type { NormalizedExecutionPolicy } from "../policy/types.js";
 import { SessionService } from "../sessions/service.js";
 import { knownSecrets } from "../security/redact.js";
-import { sanitizeStructuredOutput } from "./resultProjection.js";
+import { sanitizeOutputReferences, sanitizeStructuredOutput } from "./resultProjection.js";
 import { executionContextManifestId, type ExecutionSessionBinding } from "./service.js";
 import type { DiscoveryDriverGeneration } from "./freshnessGeneration.js";
 import { InvocationRuntime } from "./invocationRuntime.js";
@@ -37,6 +37,15 @@ function storedSessionBinding(value: unknown): ExecutionSessionBinding | undefin
     throw new Error("capability_drift: stored session binding is invalid");
   }
   return freezeInvocationData(structuredClone(value) as unknown as ExecutionSessionBinding);
+}
+
+function storedExecutionTimeoutMs(payload: Record<string, unknown>): number | undefined {
+  if (!("executionLimits" in payload)) return undefined;
+  const limits = payload.executionLimits;
+  if (!isRecord(limits) || Object.keys(limits).length !== 1 || !isNodeTimerDelayMs(limits.timeoutMs)) {
+    incompatible("legacy_binding_incomplete");
+  }
+  return limits.timeoutMs;
 }
 
 function promisedStructuredOutput(operationId: string, args: Record<string, unknown>): boolean {
@@ -89,6 +98,8 @@ export interface DurableInvocationWorkerRequest {
   readonly catalog: Pick<VerifiedDriverCatalog, "resolveBound">;
   readonly acquireFreshness?: (provider: ProviderId) => Promise<DiscoveryDriverGeneration>;
   readonly config: NormalizedGatewayConfig;
+  /** Keeps OperationRegistry bound to the unscoped runtime config when drivers use a persisted job budget. */
+  readonly registryConfig?: NormalizedGatewayConfig;
   readonly sessionService?: SessionService;
   readonly eventRepository?: EventRepository;
   /** Isolated test fixture only; production resolves the canonical registry. */
@@ -253,7 +264,8 @@ export class DurableInvocationAdapter {
         await assertContinuationLease();
         if (fork) {
           gatewaySessionId = this.options.sessionService.commitFork(continuation, {
-            gatewaySessionId: context.job.jobId,
+            // A Gateway session is a distinct durable identity, never a job id.
+            gatewaySessionId: randomUUID(),
             provider: spec.provider,
             nativeConversationId: normalized.nativeSessionId,
             nativeIdentityVerified: true,
@@ -267,7 +279,9 @@ export class DurableInvocationAdapter {
               workspaceScope: policy.workspaceScope,
               memory: policy.memory,
               sandboxStrength: policy.requiredSandboxStrength,
-              sideEffect: policy.sideEffect
+              sideEffect: policy.sideEffect,
+              ...(policy.nativePermissions === "full_access" ? { nativePermissions: "full_access" as const } : {}),
+              writableRoots: [...policy.writableRoots]
             },
             policyRevision: spec.policyRevision,
             providerFingerprint: verified.binding.descriptorHash,
@@ -286,42 +300,38 @@ export class DurableInvocationAdapter {
           }).gatewaySessionId;
         }
       } else if (normalized.nativeSessionId) {
-        const existing = this.options.sessionService?.get(context.job.jobId);
         const nativeIds = spec.provider === "codex" || spec.provider === "agy"
           ? { nativeConversationId: normalized.nativeSessionId }
           : { nativeSessionId: normalized.nativeSessionId };
-        if (existing) {
-          if (existing.provider !== spec.provider || existing.nativeSessionId !== nativeIds.nativeSessionId ||
-              existing.nativeConversationId !== nativeIds.nativeConversationId) {
-            throw new Error("capability_drift: persisted Gateway session identity changed");
-          }
-          gatewaySessionId = existing.gatewaySessionId;
-        } else {
-          if (!this.options.sessionService) throw new Error("capability_unavailable: durable session state is unavailable");
-          gatewaySessionId = this.options.sessionService.create({
-            gatewaySessionId: context.job.jobId,
-            provider: spec.provider,
-            ...nativeIds,
-            nativeIdentityVerified: true,
-            driverId: spec.driverId,
-            workspaceIdentity: sessionWorkspaceIdentity(spec.executionCwd),
-            modelPolicy,
-            requestedModel,
-            actualModel: normalized.actualModel ?? null,
-            effort,
-            executionAccessProfile: {
-              workspaceScope: policy.workspaceScope,
-              memory: policy.memory,
-              sandboxStrength: policy.requiredSandboxStrength,
-              sideEffect: policy.sideEffect
-            },
-            policyRevision: spec.policyRevision,
-            providerFingerprint: verified.binding.descriptorHash,
-            contextManifestId: spec.contextManifestId,
-            sensitivity: policy.sensitivity,
-            origin: "gateway_created"
-          }).gatewaySessionId;
-        }
+        if (!this.options.sessionService) throw new Error("capability_unavailable: durable session state is unavailable");
+        gatewaySessionId = this.options.sessionService.create({
+          // The terminal result records this association for later history
+          // queries; using a job id here would leak execution identity into the
+          // public session namespace.
+          gatewaySessionId: randomUUID(),
+          provider: spec.provider,
+          ...nativeIds,
+          nativeIdentityVerified: true,
+          driverId: spec.driverId,
+          workspaceIdentity: sessionWorkspaceIdentity(spec.executionCwd),
+          modelPolicy,
+          requestedModel,
+          actualModel: normalized.actualModel ?? null,
+          effort,
+          executionAccessProfile: {
+            workspaceScope: policy.workspaceScope,
+            memory: policy.memory,
+            sandboxStrength: policy.requiredSandboxStrength,
+            sideEffect: policy.sideEffect,
+            ...(policy.nativePermissions === "full_access" ? { nativePermissions: "full_access" as const } : {}),
+            writableRoots: [...policy.writableRoots]
+          },
+          policyRevision: spec.policyRevision,
+          providerFingerprint: verified.binding.descriptorHash,
+          contextManifestId: spec.contextManifestId,
+          sensitivity: policy.sensitivity,
+          origin: "gateway_created"
+        }).gatewaySessionId;
       }
       const providerWarnings = normalized.warnings.map(warning => ({ code: warning.code, message: warning.message }));
       let publicStructured: unknown;
@@ -347,11 +357,13 @@ export class DurableInvocationAdapter {
         ...(typeof normalized.actualModel === "string" ? { actualModel: normalized.actualModel } : {}),
         ...(gatewaySessionId ? { session: { gatewaySessionId } } : {})
       };
+      const outputReferences = sanitizeOutputReferences(normalized.files, normalized.links, knownSecrets([]));
       return {
         structuredContent: {
           ok: true,
           ...(typeof normalized.text === "string" ? { text: normalized.text } : {}),
           ...(publicStructured === undefined ? {} : { structured: publicStructured }),
+          ...outputReferences,
           warnings: providerWarnings,
           ...(Object.keys(metadata).length === 0 ? {} : { metadata })
         }
@@ -388,10 +400,11 @@ export class DurableInvocationAdapter {
     if ((modelPolicy !== "exact" && modelPolicy !== "provider_default") ||
         (requestedModel !== null && typeof requestedModel !== "string") ||
         (effort !== null && typeof effort !== "string") ||
-        (modelPolicy === "exact" ? typeof requestedModel !== "string" : requestedModel !== null)) {
+        (modelPolicy === "exact" && typeof requestedModel !== "string")) {
       incompatible("legacy_binding_incomplete");
     }
     if (!isRecord(envelope.payload)) incompatible("legacy_binding_incomplete");
+    const executionTimeoutMs = storedExecutionTimeoutMs(envelope.payload);
     const continuationOperation = isContinuationOperation(spec.operationId);
     let sessionBinding: ExecutionSessionBinding | undefined;
     try {
@@ -445,8 +458,9 @@ export class DurableInvocationAdapter {
       modelPolicy,
       ...(requestedModel ? { requestedModel } : {}),
       ...(effort ? { effort } : {}),
-      ...(sessionBinding ? { sessionBinding } : {})
-    }, spec.executionCwd, context.operation.arguments, verified.binding);
+      ...(sessionBinding ? { sessionBinding } : {}),
+      ...(executionTimeoutMs === undefined ? {} : { timeoutMs: executionTimeoutMs })
+    }, spec.executionCwd, context.operation.arguments, verified.binding, this.options.config.executionMode);
     if (expectedManifest !== spec.contextManifestId) incompatible("binding_manifest_mismatch");
 
     const bound: BoundInvocationV1 = freezeInvocationData({
@@ -486,7 +500,7 @@ export class DurableInvocationAdapter {
         contextTransferMode
       },
       limits: {
-        timeoutMs: this.options.config.timeouts.requestMs,
+        timeoutMs: executionTimeoutMs ?? this.options.config.timeouts.requestMs,
         maxOutputBytes: this.options.config.output.maxBytes
       }
     });
@@ -528,7 +542,7 @@ export async function runDurableInvocationWorker(
   return await new JobWorker(request.repository, {
     ownerId: request.ownerId,
     ...(request.policyRevision ? { policyRevision: request.policyRevision } : {}),
-    config: request.config,
+    config: request.registryConfig ?? request.config,
     ...(request.registry ? { registry: request.registry } : {}),
     preflight: context => adapter.preflight(context),
     execute: context => adapter.execute(context)

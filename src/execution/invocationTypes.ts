@@ -86,6 +86,8 @@ export interface InvocationNormalizedResult {
   readonly operationId: string;
   readonly text?: string;
   readonly structured?: unknown;
+  readonly files?: readonly { path: string; mimeType?: string }[];
+  readonly links?: readonly string[];
   readonly actualModel?: string;
   readonly nativeSessionId?: string;
   readonly warnings: readonly ProviderWarning[];

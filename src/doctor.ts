@@ -139,7 +139,12 @@ async function verifiedExecutionAvailability(
     });
     const catalog = new VerifiedDriverCatalog({ config, resolveDrivers: () => drivers });
     await catalog.verify(snapshot);
-    const verified = catalog.candidates(snapshot);
+    // A runnable compatibility adapter does not prove a CLI is installed.
+    // This diagnostic distinction does not restrict ordinary invocation.
+    const verified = catalog.candidates(snapshot).filter(candidate => {
+      const provider = snapshot.providers[candidate.driver.descriptor.provider];
+      return provider.binary === "present" && provider.authentication !== "missing";
+    });
     const providers = [...new Set(verified.map(candidate => candidate.driver.descriptor.provider))];
     return {
       driverCount: verified.length,
@@ -220,7 +225,7 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
     }
   }
   const orphaned = options.jobRepository?.list()
-    .filter(job => job.state === "orphan_process_unknown")
+    .filter(job => job.state === "orphan_process_unknown" && !job.terminationConfirmed)
     .map(job => ({
       jobId: job.jobId,
       state: "orphan_process_unknown" as const,
@@ -373,7 +378,7 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
     }
     nextSteps.push(`After fixing a provider, re-run: npx -y '${releaseAssetUrl()}' doctor`);
   } else {
-    nextSteps.push("In your MCP client, try agent_run with a short prompt (routingMode defaults to auto).");
+    nextSteps.push("In your MCP client, try agent_run with a provider and a short prompt.");
   }
 
   // De-dupe next steps while preserving order

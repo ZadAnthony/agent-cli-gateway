@@ -18,8 +18,10 @@ import {
 } from "../src/cli.js";
 import { normalizeGatewayConfig } from "../src/config/schema.js";
 import { JobRepository } from "../src/jobs/repository.js";
+import { JobDispatcher } from "../src/jobs/dispatcher.js";
+import { StateStore } from "../src/state/store.js";
 import { createGatewayServer, type GatewayServer } from "../src/server.js";
-import { openFixtureStateStore } from "../src/state/testing.js";
+import { inspectStateRows, openFixtureStateStore } from "../src/state/testing.js";
 import { executableOnPath, withHermeticTestEnvironment } from "../scripts/run-hermetic-tests.mjs";
 
 function runPathCommand(command: string, env: NodeJS.ProcessEnv): Promise<number | null> {
@@ -62,6 +64,351 @@ function waitForChild(child: ReturnType<typeof spawn>): Promise<{ code: number |
 }
 
 describe("cli", () => {
+  it.each([
+    { signal: "SIGTERM" as const, replay: false },
+    { signal: "SIGINT" as const, replay: false },
+    { signal: "SIGKILL" as const, replay: false },
+    { signal: "SIGTERM" as const, replay: true }
+  ])("settles a one-shot owned Grok job before exiting on $signal (startup replay: $replay)", { timeout: 20_000 }, async ({ signal, replay }) => {
+    const directory = await mkdtemp(join(tmpdir(), "gateway-cli-signal-"));
+    const binary = join(directory, "grok-fixture");
+    const ready = join(directory, "ready");
+    const finish = join(directory, "finish");
+    const configPath = join(directory, "config.json");
+    const databasePath = join(directory, "state", "state.sqlite");
+    let child: ReturnType<typeof spawn> | undefined;
+    let providerPid = 0;
+    try {
+      await writeFile(binary, [
+        "#!/bin/sh",
+        "case \"$1\" in",
+        "  --version) echo 'grok 1.0.0' ;;",
+        "  inspect) echo '{\"authenticated\":true}' ;;",
+        "  models) echo 'grok-real (default)' ;;",
+        "  --help) echo 'grok fixture help' ;;",
+        "  acp) exit 2 ;;",
+        `  *) exec node -e 'const fs=require("fs"); fs.writeFileSync(process.argv[1], String(process.pid)); setInterval(() => { if(fs.existsSync(process.argv[2])) process.exit(0); }, 20)' '${ready}' '${finish}' ;;`,
+        "esac"
+      ].join("\n"), { mode: 0o755 });
+      await writeFile(configPath, JSON.stringify({
+        version: 2,
+        stateBaseDir: join(directory, "state"),
+        providers: { grok: { binary } },
+        timeouts: { healthMs: 500, requestMs: 30_000, idleMs: 1_000 }
+      }));
+      if (replay) {
+        const seed = await runCommandCaptured(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+          import { loadGatewayConfig } from './src/config/load.ts';
+          import { providerScopedConfig } from './src/cli.ts';
+          import { createGatewayServer } from './src/server.ts';
+          import { callAgentTool } from './src/tools/agentTools.ts';
+          const loaded = await loadGatewayConfig({ path: ${JSON.stringify(configPath)} });
+          process.chdir(${JSON.stringify(directory)});
+          const runtime = createGatewayServer({
+            config: providerScopedConfig(loaded.config, 'grok'),
+            workerSpawner: async () => undefined
+          });
+          await runtime.startup();
+          await runtime.jobDispatcher.stop();
+          const result = await callAgentTool('agent_run', {
+            prompt: 'queued fixture', responseMode: 'async', provider: 'grok', idempotencyKey: 'queued-fixture'
+          }, { resolveExecutionService: () => runtime.executionService });
+          const job = runtime.jobRepository.get(result.structuredContent.job.jobId);
+          runtime.jobRepository.exchangeForWorkerLease(job.jobId, job.fence, 'seed-worker');
+          runtime.jobRepository.requeueUnspawned(job.jobId, job.fence, 'seed-worker');
+          console.log(JSON.stringify(result));
+          await runtime.close();
+        `], process.env);
+        expect(seed.code, seed.stdout + seed.stderr).toBe(0);
+        expect(inspectStateRows(databasePath, "jobs")).toEqual([expect.objectContaining({ state: "queued" })]);
+      }
+      child = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", "run", "--provider", "grok",
+        "--cwd", directory, "--config", configPath], {
+        cwd: process.cwd(), env: process.env, stdio: ["pipe", "pipe", "pipe"]
+      });
+      const exited = waitForChild(child);
+      let output = "";
+      let stdout = "";
+      child.stdout!.on("data", chunk => { output += chunk.toString(); });
+      child.stdout!.on("data", chunk => { stdout += chunk.toString(); });
+      child.stderr!.on("data", chunk => { output += chunk.toString(); });
+      child.stdin!.end("fixture request");
+      const deadline = Date.now() + 10_000;
+      while (!providerPid && Date.now() < deadline) {
+        try { providerPid = Number(await readFile(ready, "utf8")); } catch { /* wait for actual provider spawn */ }
+        if (!providerPid) await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      expect(providerPid, output).toBeGreaterThan(1);
+      child.kill(signal);
+      const exit = await exited;
+      expect(exit.code).not.toBe(0);
+      if (signal === "SIGKILL") {
+        const store = StateStore.open({ path: databasePath, clock: () => new Date(Date.now() + 60_000) });
+        try {
+          const repository = new JobRepository(store);
+          const spawnWorker = vi.fn();
+          const scanner = new JobDispatcher(repository, spawnWorker, { ownerId: "restart-fixture" });
+          await scanner.scanOnce();
+          const orphan = repository.list()[0]!;
+          expect(orphan).toMatchObject({ state: "orphan_process_unknown", terminationConfirmed: false, quarantined: true });
+          // Fresh jobs no longer take global provider/workspace locks. The
+          // orphan remains quarantined because its observed process boundary
+          // is unresolved, even with no session conversation lock to retain.
+          expect(repository.locksFor(orphan.jobId)).toEqual([]);
+          const events = inspectStateRows(databasePath, "job_events");
+          await writeFile(finish, "exit");
+          const exitDeadline = Date.now() + 2_000;
+          while (Date.now() < exitDeadline) {
+            try { process.kill(-providerPid, 0); } catch { break; }
+            await new Promise(resolve => setTimeout(resolve, 20));
+          }
+          await scanner.scanOnce();
+          expect(repository.get(orphan.jobId)).toMatchObject({
+            state: "orphan_process_unknown", terminationConfirmed: true,
+            fence: orphan.fence, processIdentity: orphan.processIdentity
+          });
+          expect(repository.get(orphan.jobId)?.quarantined).toBeUndefined();
+          expect(repository.locksFor(orphan.jobId)).toEqual([]);
+          expect(inspectStateRows(databasePath, "job_events")).toEqual(events);
+          await scanner.scanOnce();
+          expect(spawnWorker).not.toHaveBeenCalled();
+        } finally { store.close(); }
+        return;
+      }
+      expect(JSON.parse(stdout)).toMatchObject({ ok: false, code: "cancelled" });
+      const jobs = inspectStateRows(databasePath, "jobs");
+      expect(jobs).toHaveLength(replay ? 2 : 1);
+      expect(jobs).toEqual(expect.arrayContaining(
+        Array.from({ length: replay ? 2 : 1 }, () => expect.objectContaining({
+          state: "cancelled", termination_confirmed: 1, lease_owner: null
+        }))
+      ));
+      expect(inspectStateRows(databasePath, "resource_locks")).toEqual([]);
+      expect(() => process.kill(-providerPid, 0)).toThrow();
+    } finally {
+      if (child?.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      if (providerPid > 1) {
+        try { process.kill(-providerPid, "SIGKILL"); } catch { /* already closed */ }
+      }
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { requestMs: 2_000, expectedExitCode: 1, expectedOk: false, expectedState: "failed" },
+    { requestMs: 6_000, expectedExitCode: 0, expectedOk: true, expectedState: "succeeded" }
+  ])("uses requestMs rather than idleMs for a silent Grok provider process ($expectedState)", { timeout: 30_000 }, async ({
+    requestMs, expectedExitCode, expectedOk, expectedState
+  }) => {
+    const directory = await mkdtemp(join(tmpdir(), "gateway-cli-grok-timeout-"));
+    const binary = join(directory, "grok-fixture");
+    const providerPidPath = join(directory, "provider.pid");
+    const configPath = join(directory, "config.json");
+    const databasePath = join(directory, "state", "state.sqlite");
+    const providerDelayMs = 3_500;
+    const idleMs = 1_000;
+    const delayedGrokProgram = [
+      "const fs = require('node:fs');",
+      "fs.writeFileSync(process.argv[1], String(process.pid));",
+      "setTimeout(() => process.stdout.write(JSON.stringify({ type: 'text', data: 'delayed Grok result' }) + '\\n'), Number(process.argv[2]));"
+    ].join(" ");
+    let child: ReturnType<typeof spawn> | undefined;
+    let providerPid = 0;
+    try {
+      await writeFile(binary, [
+        "#!/bin/sh",
+        "case \"$1\" in",
+        "  --version) printf '%s\\n' 'grok 1.0.0' ;;",
+        "  inspect) printf '%s\\n' '{\"authenticated\":true}' ;;",
+        "  models) printf '%s\\n' 'grok-real (default)' ;;",
+        "  --help) printf '%s\\n' 'grok fixture help' ;;",
+        "  acp) exit 2 ;;",
+        `  *) exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(delayedGrokProgram)} ${JSON.stringify(providerPidPath)} ${providerDelayMs} ;;`,
+        "esac"
+      ].join("\n"), { mode: 0o755 });
+      await writeFile(configPath, JSON.stringify({
+        version: 2,
+        stateBaseDir: join(directory, "state"),
+        providers: { grok: { binary } },
+        timeouts: { healthMs: 500, requestMs, idleMs }
+      }));
+
+      child = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", "run", "--provider", "grok",
+        "--cwd", directory, "--config", configPath], {
+        cwd: process.cwd(), env: process.env, stdio: ["pipe", "pipe", "pipe"]
+      });
+      const exited = waitForChild(child);
+      let stdout = "";
+      child.stdout!.on("data", chunk => { stdout += chunk.toString(); });
+      child.stderr!.resume();
+      child.stdin!.end("same silent delayed request");
+
+      const exit = await exited;
+      expect(exit).toEqual({ code: expectedExitCode, signal: null });
+      const payload = JSON.parse(stdout) as Record<string, unknown>;
+      expect(payload).toMatchObject({ ok: expectedOk, provider: "grok" });
+      if (expectedOk) {
+        expect(payload).toMatchObject({ value: { text: "delayed Grok result" } });
+      } else {
+        expect(payload).toMatchObject({
+          code: "timeout", details: { state: "failed", reason: "provider_process" }
+        });
+      }
+
+      const jobs = inspectStateRows(databasePath, "jobs");
+      expect(jobs).toEqual([expect.objectContaining({
+        state: expectedState, lease_owner: null, lease_kind: null
+      })]);
+      expect(inspectStateRows(databasePath, "resource_locks")).toEqual([]);
+      const terminal = JSON.parse(String(jobs[0]!.terminal_result_json)) as Record<string, unknown>;
+      if (expectedOk) {
+        expect(terminal).toMatchObject({
+          structuredContent: { ok: true, text: "delayed Grok result" }
+        });
+      } else {
+        expect(terminal).toMatchObject({
+          ok: false, code: "timeout", details: { stage: "provider_process" }
+        });
+      }
+
+      providerPid = Number(await readFile(providerPidPath, "utf8"));
+      expect(providerPid).toBeGreaterThan(1);
+      expect(() => process.kill(providerPid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+      expect(() => process.kill(-providerPid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+    } finally {
+      if (child?.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      if (!providerPid) {
+        try { providerPid = Number(await readFile(providerPidPath, "utf8")); } catch { /* not spawned */ }
+      }
+      if (providerPid > 1) {
+        try { process.kill(-providerPid, "SIGKILL"); } catch { /* already closed */ }
+      }
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { label: "fails on oversized streaming stdout", maxBytes: 1_024, progressBytes: 2_048, stderrBytes: 0, expectedOk: false },
+    { label: "accepts the same stdout below a larger finite cap", maxBytes: 4_096, progressBytes: 2_048, stderrBytes: 0, expectedOk: true },
+    { label: "fails on oversized provider stderr", maxBytes: 1_024, progressBytes: 64, stderrBytes: 2_048, expectedOk: false },
+    { label: "accepts the same stderr below a larger finite cap", maxBytes: 4_096, progressBytes: 64, stderrBytes: 2_048, expectedOk: true },
+    {
+      label: "does not aggregate separately bounded stdout and stderr",
+      maxBytes: 1_024,
+      progressBytes: 640,
+      stderrBytes: 640,
+      expectedOk: true,
+      separatelyBounded: true
+    }
+  ])("enforces configured Grok output caps: $label", { timeout: 30_000 }, async ({
+    maxBytes, progressBytes, stderrBytes, expectedOk, separatelyBounded
+  }) => {
+    const directory = await mkdtemp(join(tmpdir(), "gateway-cli-grok-output-cap-"));
+    const binary = join(directory, "grok-fixture");
+    const providerPidPath = join(directory, "provider.pid");
+    const configPath = join(directory, "config.json");
+    const databasePath = join(directory, "state", "state.sqlite");
+    const progressFrame = JSON.stringify({ type: "progress", text: "p".repeat(progressBytes) }) + "\n";
+    const terminalFrame = JSON.stringify({ type: "result", text: "tiny final" }) + "\n";
+    const rawStdoutBytes = Buffer.byteLength(progressFrame + terminalFrame, "utf8");
+    const streamingGrokProgram = [
+      "const fs = require('node:fs');",
+      "const progressBytes = Number(process.argv[2]);",
+      "const stderrBytes = Number(process.argv[3]);",
+      "fs.writeFileSync(process.argv[1], String(process.pid));",
+      "process.stdout.write(JSON.stringify({ type: 'progress', text: 'p'.repeat(progressBytes) }) + '\\n');",
+      "process.stderr.write('e'.repeat(stderrBytes));",
+      "process.stdout.write(JSON.stringify({ type: 'result', text: 'tiny final' }) + '\\n');"
+    ].join(" ");
+    let child: ReturnType<typeof spawn> | undefined;
+    let providerPid = 0;
+    try {
+      await writeFile(binary, [
+        "#!/bin/sh",
+        "case \"$1\" in",
+        "  --version) printf '%s\\n' 'grok 1.0.0' ;;",
+        "  inspect) printf '%s\\n' '{\"authenticated\":true}' ;;",
+        "  models) printf '%s\\n' 'grok-real (default)' ;;",
+        "  --help) printf '%s\\n' 'grok fixture help' ;;",
+        "  acp) exit 2 ;;",
+        `  *) exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(streamingGrokProgram)} ${JSON.stringify(providerPidPath)} ${progressBytes} ${stderrBytes} ;;`,
+        "esac"
+      ].join("\n"), { mode: 0o755 });
+      await writeFile(configPath, JSON.stringify({
+        version: 2,
+        stateBaseDir: join(directory, "state"),
+        providers: { grok: { binary } },
+        timeouts: { healthMs: 500, requestMs: 10_000, idleMs: 1_000 },
+        output: { maxBytes }
+      }));
+
+      if (separatelyBounded) {
+        expect(rawStdoutBytes).toBeLessThan(maxBytes);
+        expect(stderrBytes).toBeLessThan(maxBytes);
+        expect(rawStdoutBytes + stderrBytes).toBeGreaterThan(maxBytes);
+      } else if (expectedOk) {
+        expect(rawStdoutBytes).toBeLessThan(maxBytes);
+        expect(stderrBytes).toBeLessThan(maxBytes);
+      } else {
+        expect(Math.max(rawStdoutBytes, stderrBytes)).toBeGreaterThan(maxBytes);
+      }
+
+      child = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", "run", "--provider", "grok",
+        "--cwd", directory, "--config", configPath], {
+        cwd: process.cwd(), env: process.env, stdio: ["pipe", "pipe", "pipe"]
+      });
+      const exited = waitForChild(child);
+      let stdout = "";
+      child.stdout!.on("data", chunk => { stdout += chunk.toString(); });
+      child.stderr!.resume();
+      child.stdin!.end("output cap fixture request");
+
+      const exit = await exited;
+      expect(exit).toEqual({ code: expectedOk ? 0 : 1, signal: null });
+      const payload = JSON.parse(stdout) as Record<string, unknown>;
+      expect(payload).toMatchObject({ ok: expectedOk, provider: "grok" });
+      if (expectedOk) {
+        expect(payload).toMatchObject({ value: { text: "tiny final" } });
+      } else {
+        expect(payload).toMatchObject({
+          code: "output_overflow", details: { state: "failed", reason: "provider_process" }
+        });
+      }
+
+      const jobs = inspectStateRows(databasePath, "jobs");
+      expect(jobs).toEqual([expect.objectContaining({
+        state: expectedOk ? "succeeded" : "failed",
+        lease_owner: null,
+        lease_kind: null,
+        lease_expires_at: null,
+        lease_expires_at_ms: null
+      })]);
+      expect(inspectStateRows(databasePath, "resource_locks")).toEqual([]);
+      const terminal = JSON.parse(String(jobs[0]!.terminal_result_json)) as Record<string, unknown>;
+      if (expectedOk) {
+        expect(terminal).toMatchObject({ structuredContent: { ok: true, text: "tiny final" } });
+      } else {
+        expect(terminal).toMatchObject({
+          ok: false, code: "output_overflow", details: { stage: "provider_process" }
+        });
+      }
+
+      providerPid = Number(await readFile(providerPidPath, "utf8"));
+      expect(providerPid).toBeGreaterThan(1);
+      expect(() => process.kill(providerPid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+      expect(() => process.kill(-providerPid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+    } finally {
+      if (child?.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      if (!providerPid) {
+        try { providerPid = Number(await readFile(providerPidPath, "utf8")); } catch { /* not spawned */ }
+      }
+      if (providerPid > 1) {
+        try { process.kill(-providerPid, "SIGKILL"); } catch { /* already closed */ }
+      }
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("provisions and removes an isolated HOME, XDG state, and temporary directory", async () => {
     const restrictedEnvironmentKeys = [
       "AGENT_CLI_GATEWAY_CONFIG",
@@ -357,7 +704,7 @@ describe("cli", () => {
     expect(() => JSON.parse(stdout.join(""))).not.toThrow();
   });
 
-  it("rejects global configured models and keeps doctor on the provider default", { timeout: 30_000 }, async () => {
+  it("accepts configured models while doctor reports the provider default", { timeout: 30_000 }, async () => {
     const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-cli-doctor-model-"));
     const binary = join(directory, "grok-fixture");
     const configPath = join(directory, "config.json");
@@ -389,22 +736,24 @@ describe("cli", () => {
       }), "utf8");
 
       await writeConfig("grok-missing");
-      const invalidOutput: string[] = [];
-      const invalidCode = await main(["doctor", "--json", "--config", configPath], {
-        stdout: text => invalidOutput.push(text),
+      const configuredOutput: string[] = [];
+      const configuredCode = await main(["doctor", "--json", "--config", configPath], {
+        stdout: text => configuredOutput.push(text),
         stderr: () => undefined,
         env: {} as NodeJS.ProcessEnv
       });
-      const invalid = JSON.parse(invalidOutput.join(""));
-      expect(invalidCode).toBe(2);
-      expect(invalid).toMatchObject({
-        ok: false,
-        status: "runtime_error",
-        config: {
-          valid: false,
-          error: expect.stringContaining("providers.grok.model is unsupported")
-        },
-        warnings: [expect.stringContaining("providers.grok.model is unsupported")]
+      const configured = JSON.parse(configuredOutput.join(""));
+      expect(configuredCode).toBe(0);
+      expect(configured).toMatchObject({
+        ok: true,
+        config: { valid: true },
+        catalogs: { source: "live", ready: true },
+        providers: expect.arrayContaining([expect.objectContaining({
+          provider: "grok",
+          requestedModel: "unknown",
+          requestEligibility: "eligible",
+          summary: "ready"
+        })])
       });
 
       await writeConfig();
@@ -436,7 +785,8 @@ describe("cli", () => {
     const stdout: string[] = [];
     const requests: unknown[] = [];
     const code = await main([
-      "run", "--provider", "codex", "--model", "gpt-test", "--effort", "high", "--cwd", process.cwd()
+      "run", "--provider", "codex", "--model", "gpt-test", "--effort", "high",
+      "--timeout-ms", "900000", "--cwd", process.cwd()
     ], {
       stdout: text => stdout.push(text),
       stderr: () => undefined,
@@ -459,9 +809,35 @@ describe("cli", () => {
 
     expect(code).toBe(0);
     expect(requests).toEqual([expect.objectContaining({
-      prompt: "digest this input", provider: "codex", model: "gpt-test", effort: "high", cwd: process.cwd()
+      prompt: "digest this input", provider: "codex", model: "gpt-test", effort: "high",
+      timeoutMs: 900_000, cwd: process.cwd()
     })]);
     expect(JSON.parse(stdout.join(""))).toMatchObject({ ok: true, value: { text: "processed" } });
+  });
+
+  it.each(["0", "2147483648"]) ("rejects an invalid per-job timeout (%s) before invocation", async value => {
+    const stdout: string[] = [];
+    const runOneShot = vi.fn();
+    const code = await main(["run", "--provider", "codex", "--timeout-ms", value], {
+      stdout: text => stdout.push(text),
+      stderr: () => undefined,
+      env: {} as NodeJS.ProcessEnv,
+      stdin: async () => "fixture"
+    }, {
+      loadConfig: async () => ({
+        path: "/tmp/config.json", loaded: false, valid: true, config: normalizeGatewayConfig({})
+      }),
+      startMcp: async () => undefined,
+      runOneShot
+    });
+
+    expect(code).toBe(2);
+    expect(runOneShot).not.toHaveBeenCalled();
+    expect(JSON.parse(stdout.join(""))).toMatchObject({
+      ok: false,
+      code: "unsupported_field",
+      message: expect.stringContaining("--timeout-ms must be a positive safe integer")
+    });
   });
 
   it("passes an exact Grok X-search operation and bounded limit to one-shot execution", async () => {
@@ -472,6 +848,7 @@ describe("cli", () => {
       "--provider", "grok",
       "--operation", "grok.x_search",
       "--limit", "5",
+      "--timeout-ms", "900000",
       "--cwd", process.cwd()
     ], {
       stdout: text => stdout.push(text),
@@ -505,6 +882,7 @@ describe("cli", () => {
       provider: "grok",
       operation: "grok.x_search",
       limit: 5,
+      timeoutMs: 900_000,
       cwd: process.cwd()
     })]);
     expect(JSON.parse(stdout.join(""))).toMatchObject({
@@ -824,7 +1202,7 @@ describe("cli", () => {
       }
     });
 
-    const scoped = providerScopedConfig(config, "codex", "gpt-5.6-sol", "high");
+    const scoped = providerScopedConfig(config, "codex", "gpt-5.6-sol", "high", undefined, 900_000);
 
     expect(scoped.providers.codex).toMatchObject({
       enabled: true, model: "gpt-5.6-sol", effort: "high"
@@ -832,7 +1210,9 @@ describe("cli", () => {
     expect(scoped.providers.claude.enabled).toBe(false);
     expect(scoped.providers.grok.enabled).toBe(false);
     expect(scoped.providers.agy.enabled).toBe(false);
+    expect(scoped.timeouts.requestMs).toBe(900_000);
     expect(config.providers.claude.enabled).toBe(true);
+    expect(config.timeouts.requestMs).toBe(600_000);
   });
 
   it("adds the exact Grok X opt-in only to the scoped one-shot config", () => {

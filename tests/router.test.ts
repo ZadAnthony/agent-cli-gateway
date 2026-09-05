@@ -160,7 +160,7 @@ describe("deterministic router hard filters", () => {
       code: "policy_denied"
     },
     {
-      name: "operation side effects",
+      name: "read-only policy cannot satisfy workspace-write operation requirements",
       candidate: () => candidate("codex", { operationRequirements: { sideEffect: "workspace_write", workspaceScope: "workspace", networkDomains: [], tools: ["request"] } }),
       policy: { sideEffect: "read_only", sideEffectPolicy: "read_only" },
       code: "policy_denied"
@@ -258,27 +258,43 @@ describe("deterministic router hard filters", () => {
     expect(plan.rejected).toContainEqual(expect.objectContaining({ code: "model_binding_unverifiable" }));
   });
 
-  it("does not require requested-model eligibility for provider-default routing", () => {
+  it("allows a workspace-write policy to satisfy a read-only operation requirement", () => {
+    const ranked = fixtureRouter().rank(planInput({
+      candidates: [candidate("codex", {
+        operationRequirements: {
+          sideEffect: "read_only",
+          workspaceScope: "workspace",
+          networkDomains: [],
+          tools: ["request"]
+        }
+      })]
+    }, {
+      sideEffect: "workspace_write",
+      sideEffectPolicy: "allow_workspace"
+    }));
+
+    expect(ranked.candidates).toHaveLength(1);
+    expect(ranked.rejected).toEqual([]);
+    expect(ranked.candidateSecurityFacts[ranked.candidates[0]!.candidateId]).toMatchObject({
+      sideEffect: "workspace_write"
+    });
+  });
+
+  it("does not require requested-model eligibility for a provider-default model preference", () => {
     const plan = fixtureRouter().plan(planInput({
-      candidates: [candidate("codex", { requestedModelEligibility: "unknown" })],
+      candidates: [candidate("codex", {
+        requestedModelEligibility: "unknown",
+        nativeFallbackControl: "unknown",
+        actualModelVerification: false
+      })],
       modelPolicy: "provider_default",
-      requestedModel: undefined
+      requestedModel: "gpt-5.6-sol"
     }));
 
     expect(plan.candidates).toHaveLength(1);
     expect(plan.rejected).toEqual([]);
   });
 
-  it("treats every concrete requested model as exact", () => {
-    const plan = fixtureRouter().plan(planInput({
-      candidates: [candidate("codex")],
-      modelPolicy: "provider_default",
-      requestedModel: "gpt-5.2-codex"
-    }));
-
-    expect(plan.candidates).toEqual([]);
-    expect(plan.rejected).toContainEqual(expect.objectContaining({ code: "model_binding_unverifiable" }));
-  });
 });
 
 describe("deterministic scoring and candidate identity", () => {

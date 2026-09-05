@@ -5,6 +5,7 @@ import { appendPublicJobEventInDatabase } from "../events/persistence.js";
 import { JOB_STATE_ACCESS, StateStore, StateStoreError } from "../state/store.js";
 import type { Lease } from "../state/leases.js";
 import { validateLockRequests } from "./locks.js";
+import { sessionIdentityForOperation } from "./operationBinding.js";
 import {
   JobError,
   JOB_FAILURE_REASONS,
@@ -57,9 +58,63 @@ interface JobRow {
   updated_at: string;
 }
 
+interface JobPayloadRow extends JobRow {
+  payload_json: string | null;
+}
+
 function parseJson(value: string | null): unknown {
   if (value === null) return undefined;
   try { return JSON.parse(value) as unknown; } catch { return undefined; }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function payloadBody(payloadJson: string | null): Record<string, unknown> | undefined {
+  const stored = parseJson(payloadJson);
+  if (!isRecord(stored)) return undefined;
+  const body = stored.version === 1 && Object.hasOwn(stored, "body") ? stored.body : stored;
+  return isRecord(body) ? body : undefined;
+}
+
+function providerFor(row: JobRow): "claude" | "codex" | "grok" | "agy" | undefined {
+  const spec = parseJson(row.operation_spec_json);
+  const provider = isRecord(spec) ? spec.provider : undefined;
+  return provider === "claude" || provider === "codex" || provider === "grok" || provider === "agy"
+    ? provider
+    : undefined;
+}
+
+function sessionIdentityForRow(row: JobPayloadRow): string | undefined {
+  const provider = providerFor(row);
+  const body = payloadBody(row.payload_json);
+  const args = body?.arguments;
+  if (!provider || !isRecord(args)) return undefined;
+  return sessionIdentityForOperation(provider, args, body?.sessionBinding);
+}
+
+function gatewaySessionIdFromPayload(payloadJson: string | null): string | undefined {
+  const binding = payloadBody(payloadJson)?.sessionBinding;
+  return isRecord(binding) && typeof binding.gatewaySessionId === "string"
+    ? binding.gatewaySessionId
+    : undefined;
+}
+
+function gatewaySessionIdFromResult(resultJson: string | null): string | undefined {
+  const result = parseJson(resultJson);
+  const structured = isRecord(result) ? result.structuredContent : undefined;
+  const metadata = isRecord(structured) ? structured.metadata : undefined;
+  const session = isRecord(metadata) ? metadata.session : undefined;
+  return isRecord(session) && typeof session.gatewaySessionId === "string"
+    ? session.gatewaySessionId
+    : undefined;
+}
+
+function readLimit(limit: number | undefined): number {
+  if (limit === undefined) return 100;
+  if (!Number.isInteger(limit) || limit < 1) throw new RangeError("invalid read limit");
+  return Math.min(limit, 100);
 }
 
 function record(row: JobRow): DurableJobRecord {
@@ -82,8 +137,25 @@ function record(row: JobRow): DurableJobRecord {
     ...(row.terminal_result_json ? { result: parseJson(row.terminal_result_json) } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-    ...(state === "orphan_process_unknown" ? { quarantined: true } : {})
+    ...(state === "orphan_process_unknown" && row.termination_confirmed === 0 ? { quarantined: true } : {})
   };
+}
+
+function hasUsableProcessIdentity(value: unknown): value is ProcessIdentity {
+  if (!value || Array.isArray(value) || typeof value !== "object") return false;
+  const identity = value as Partial<ProcessIdentity>;
+  return Number.isSafeInteger(identity.pid) && identity.pid! > 1 && identity.pid! <= 2_147_483_647 &&
+    Number.isSafeInteger(identity.pgid) && identity.pgid === identity.pid;
+}
+
+function processIsConfirmedAbsent(target: number): boolean {
+  try {
+    process.kill(target, 0);
+    return false;
+  } catch (error) {
+    return Boolean(error && typeof error === "object" && "code" in error &&
+      (error as NodeJS.ErrnoException).code === "ESRCH");
+  }
 }
 
 function assertAllowedSensitivity(sensitivity: JobSensitivity): void {
@@ -223,7 +295,42 @@ export class JobRepository {
 
   list(): DurableJobRecord[] {
     return this.store[JOB_STATE_ACCESS](({ database }) =>
-      (database.prepare("SELECT * FROM jobs ORDER BY created_at, job_id").all() as unknown as JobRow[]).map(record));
+      (database.prepare("SELECT * FROM jobs ORDER BY created_at, rowid").all() as unknown as JobRow[]).map(record));
+  }
+
+  /** Public listings are bounded newest-first; lifecycle callers retain list(). */
+  listRecent(limit = 100): DurableJobRecord[] {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("invalid read limit");
+    return this.store[JOB_STATE_ACCESS](({ database }) =>
+      (database.prepare(`
+        SELECT * FROM jobs
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT ?
+      `).all(limit) as unknown as JobRow[]).map(record));
+  }
+
+  /**
+   * Return the bounded chronological ledger for one durable Gateway session.
+   * Fresh sessions use the terminal projection as their origin association;
+   * older rows retain their historical job-id association.
+   */
+  listForSession(gatewaySessionId: string, limit?: number): DurableJobRecord[] {
+    if (!TOKEN.test(gatewaySessionId)) throw new JobError("job_not_found");
+    const boundedLimit = readLimit(limit);
+    return this.store[JOB_STATE_ACCESS](({ database }) => {
+      const rows = database.prepare(`
+        SELECT j.*, p.payload_json
+        FROM jobs j LEFT JOIN job_payloads p ON p.job_id = j.job_id
+        ORDER BY j.created_at ASC, j.rowid ASC
+      `).all() as unknown as JobPayloadRow[];
+      return rows.filter(row =>
+        row.job_id === gatewaySessionId ||
+        gatewaySessionIdFromPayload(row.payload_json) === gatewaySessionId ||
+        gatewaySessionIdFromResult(row.terminal_result_json) === gatewaySessionId
+      // Keep the newest bounded window but present it in chronological order,
+      // so consumers can safely select `.at(-1)` as the last session turn.
+      ).slice(-boundedLimit).map(record);
+    });
   }
 
   findIdempotent(key: string, requestHash: string): DurableJobRecord | undefined {
@@ -243,26 +350,106 @@ export class JobRepository {
   claimQueued(jobId: string, owner: string): JobLeaseClaim | undefined {
     if (!TOKEN.test(owner)) throw new JobError("job_state_invalid", "invalid lease owner");
     return this.store[JOB_STATE_ACCESS](({ database, nowIso, nowMs }) => {
-      const current = this.findInDatabase(database, jobId);
+      const current = database.prepare(`
+        SELECT j.*, p.payload_json
+        FROM jobs j LEFT JOIN job_payloads p ON p.job_id = j.job_id
+        WHERE j.job_id = ?
+      `).get(jobId) as JobPayloadRow | undefined;
       if (!current || current.state !== "queued") return undefined;
-      const fence = current.fence + 1;
-      const changed = database.prepare(`
-        UPDATE jobs SET state = 'dispatching', fence = ?, lease_owner = ?, lease_kind = 'dispatch',
-          lease_expires_at = ?, lease_expires_at_ms = ?, updated_at = ?
-        WHERE job_id = ? AND state = 'queued' AND fence = ?
-      `).run(
-        fence, owner, new Date(nowMs + this.dispatchLeaseMs).toISOString(), nowMs + this.dispatchLeaseMs,
-        nowIso, jobId, current.fence
-      ).changes;
-      return Number(changed) === 1 ? this.getInDatabase(database, jobId) : undefined;
+      const sessionIdentity = sessionIdentityForRow(current);
+      if (sessionIdentity && this.hasActiveSessionInDatabase(database, sessionIdentity)) return undefined;
+      return this.claimQueuedRowInDatabase(database, current, owner, nowIso, nowMs);
+    });
+  }
+
+  /**
+   * Claim durable work immediately after accepting one request. For a bound
+   * session, the requested job may be behind an older queued peer, so claim
+   * that peer instead and let the terminal worker hand off the next turn.
+   */
+  claimForHandoff(jobId: string, owner: string): JobLeaseClaim | undefined {
+    if (!TOKEN.test(owner)) throw new JobError("job_state_invalid", "invalid lease owner");
+    return this.store[JOB_STATE_ACCESS](({ database, nowIso, nowMs }) => {
+      const target = database.prepare(`
+        SELECT j.*, p.payload_json
+        FROM jobs j LEFT JOIN job_payloads p ON p.job_id = j.job_id
+        WHERE j.job_id = ?
+      `).get(jobId) as JobPayloadRow | undefined;
+      if (!target || target.state !== "queued") return undefined;
+      const sessionIdentity = sessionIdentityForRow(target);
+      if (sessionIdentity === undefined) {
+        return this.claimQueuedRowInDatabase(database, target, owner, nowIso, nowMs);
+      }
+      if (this.hasActiveSessionInDatabase(database, sessionIdentity)) return undefined;
+      const queued = database.prepare(`
+        SELECT j.*, p.payload_json
+        FROM jobs j LEFT JOIN job_payloads p ON p.job_id = j.job_id
+        WHERE j.state = 'queued'
+        ORDER BY j.created_at ASC, j.rowid ASC
+      `).all() as unknown as JobPayloadRow[];
+      const oldestPeer = queued.find(row => sessionIdentityForRow(row) === sessionIdentity);
+      return oldestPeer
+        ? this.claimQueuedRowInDatabase(database, oldestPeer, owner, nowIso, nowMs)
+        : undefined;
     });
   }
 
   claimNextQueued(owner: string): JobLeaseClaim | undefined {
-    const candidate = this.store[JOB_STATE_ACCESS](({ database }) => database.prepare(
-      "SELECT job_id FROM jobs WHERE state = 'queued' ORDER BY created_at, job_id LIMIT 1"
-    ).get() as { job_id: string } | undefined);
-    return candidate ? this.claimQueued(candidate.job_id, owner) : undefined;
+    if (!TOKEN.test(owner)) throw new JobError("job_state_invalid", "invalid lease owner");
+    return this.store[JOB_STATE_ACCESS](({ database, nowIso, nowMs }) => {
+      const activeRows = database.prepare(`
+        SELECT j.*, p.payload_json
+        FROM jobs j LEFT JOIN job_payloads p ON p.job_id = j.job_id
+        WHERE j.state IN ('dispatching', 'running', 'waiting_for_approval', 'cancelling')
+          OR (j.state = 'orphan_process_unknown' AND j.termination_confirmed = 0)
+      `).all() as unknown as JobPayloadRow[];
+      const activeSessions = new Set(
+        activeRows.map(sessionIdentityForRow).filter((identity): identity is string => identity !== undefined)
+      );
+      const queuedRows = database.prepare(`
+        SELECT j.*, p.payload_json
+        FROM jobs j LEFT JOIN job_payloads p ON p.job_id = j.job_id
+        WHERE j.state = 'queued'
+        ORDER BY j.created_at ASC, j.rowid ASC
+      `).all() as unknown as JobPayloadRow[];
+      const candidate = queuedRows.find(row => {
+        const sessionIdentity = sessionIdentityForRow(row);
+        return sessionIdentity === undefined || !activeSessions.has(sessionIdentity);
+      });
+      if (!candidate) return undefined;
+      return this.claimQueuedRowInDatabase(database, candidate, owner, nowIso, nowMs);
+    });
+  }
+
+  /**
+   * A detached worker calls this only after it has committed a safe terminal
+   * state. It advances one queued turn in the same native/Gateway session.
+   */
+  claimSessionSuccessor(completedJobId: string, owner: string): JobLeaseClaim | undefined {
+    if (!TOKEN.test(owner)) throw new JobError("job_state_invalid", "invalid lease owner");
+    return this.store[JOB_STATE_ACCESS](({ database, nowIso, nowMs }) => {
+      const completed = database.prepare(`
+        SELECT j.*, p.payload_json
+        FROM jobs j LEFT JOIN job_payloads p ON p.job_id = j.job_id
+        WHERE j.job_id = ?
+      `).get(completedJobId) as JobPayloadRow | undefined;
+      if (!completed || !TERMINAL_STATES.has(completed.state as JobState) ||
+          (completed.state === "orphan_process_unknown" && completed.termination_confirmed === 0)) {
+        return undefined;
+      }
+      const sessionIdentity = sessionIdentityForRow(completed);
+      if (sessionIdentity === undefined || this.hasActiveSessionInDatabase(database, sessionIdentity)) return undefined;
+      const queued = database.prepare(`
+        SELECT j.*, p.payload_json
+        FROM jobs j LEFT JOIN job_payloads p ON p.job_id = j.job_id
+        WHERE j.state = 'queued'
+        ORDER BY j.created_at ASC, j.rowid ASC
+      `).all() as unknown as JobPayloadRow[];
+      const successor = queued.find(row => sessionIdentityForRow(row) === sessionIdentity);
+      return successor
+        ? this.claimQueuedRowInDatabase(database, successor, owner, nowIso, nowMs)
+        : undefined;
+    });
   }
 
   exchangeForWorkerLease(jobId: string, fence: number, owner: string): JobLeaseClaim {
@@ -309,6 +496,64 @@ export class JobRepository {
     );
   }
 
+  /**
+   * A detached worker process did not cross the OS spawn barrier. The exact
+   * dispatch lease remains authoritative, so publish a durable failure rather
+   * than leaving an accepted job in dispatching until a later scanner run.
+   */
+  failDispatchSpawn(jobId: string, fence: number, owner: string): DurableJobRecord {
+    if (!TOKEN.test(owner)) throw new JobError("stale_fence");
+    return this.store[JOB_STATE_ACCESS](({ database, nowIso, nowMs }) => {
+      const current = database.prepare(`
+        SELECT j.*, p.payload_json
+        FROM jobs j LEFT JOIN job_payloads p ON p.job_id = j.job_id
+        WHERE j.job_id = ?
+      `).get(jobId) as JobPayloadRow | undefined;
+      const sessionIdentity = current ? sessionIdentityForRow(current) : undefined;
+      const result = JSON.stringify({
+        ok: false,
+        code: "spawn_failed",
+        details: { stage: "provider_process", reason: "spawn_failure" }
+      });
+      const changed = database.prepare(`
+        UPDATE jobs SET state = 'failed', terminal_result_json = ?, termination_confirmed = 1,
+          lease_owner = NULL, lease_kind = NULL, lease_expires_at = NULL, lease_expires_at_ms = NULL,
+          updated_at = ?
+        WHERE job_id = ? AND fence = ? AND state = 'dispatching' AND lease_owner = ?
+          AND lease_kind = 'dispatch' AND lease_expires_at_ms > ?
+          AND spawn_intent_at IS NULL AND process_identity_json IS NULL
+      `).run(result, nowIso, jobId, fence, owner, nowMs).changes;
+      if (Number(changed) !== 1) throw new JobError("stale_fence");
+      this.appendEventInDatabase(database, jobId, { type: "terminal", state: "failed", at: nowIso });
+      this.releaseLocksInDatabase(database, jobId, fence);
+
+      // A failed detached handoff cannot safely advance its native session.
+      // Stop only peers still queued in this transaction; active peers retain
+      // their own owner and terminal path.
+      if (sessionIdentity !== undefined) {
+        const queuedPeers = database.prepare(`
+          SELECT j.*, p.payload_json
+          FROM jobs j LEFT JOIN job_payloads p ON p.job_id = j.job_id
+          WHERE j.state = 'queued'
+          ORDER BY j.created_at ASC, j.rowid ASC
+        `).all() as unknown as JobPayloadRow[];
+        for (const peer of queuedPeers) {
+          if (sessionIdentityForRow(peer) !== sessionIdentity) continue;
+          const terminalized = database.prepare(`
+            UPDATE jobs SET state = 'failed', terminal_result_json = ?, termination_confirmed = 1,
+              lease_owner = NULL, lease_kind = NULL, lease_expires_at = NULL, lease_expires_at_ms = NULL,
+              updated_at = ?
+            WHERE job_id = ? AND state = 'queued' AND fence = ?
+          `).run(result, nowIso, peer.job_id, peer.fence).changes;
+          if (Number(terminalized) !== 1) continue;
+          this.appendEventInDatabase(database, peer.job_id, { type: "terminal", state: "failed", at: nowIso });
+          this.releaseLocksInDatabase(database, peer.job_id, peer.fence);
+        }
+      }
+      return this.getInDatabase(database, jobId);
+    });
+  }
+
   private authorizeWorkerAction(
     jobId: string,
     fence: number,
@@ -340,6 +585,21 @@ export class JobRepository {
         WHERE job_id = ? AND fence = ? AND state IN ('running', 'cancelling')
       `).run(nowIso, nowIso, jobId, fence).changes;
       if (Number(changed) !== 1) throw new JobError("stale_fence");
+    });
+  }
+
+  /** A competing session turn has not crossed a provider boundary, so retry it in queue order. */
+  requeueUnspawned(jobId: string, fence: number, owner: string): DurableJobRecord {
+    return this.mutateAsWorker(jobId, fence, owner, ({ database, nowIso }) => {
+      const changed = database.prepare(`
+        UPDATE jobs SET state = 'queued', fence = fence + 1,
+          lease_owner = NULL, lease_kind = NULL, lease_expires_at = NULL, lease_expires_at_ms = NULL,
+          updated_at = ?
+        WHERE job_id = ? AND fence = ? AND state = 'running'
+          AND spawn_intent_at IS NULL AND cancellation_requested_at IS NULL
+      `).run(nowIso, jobId, fence).changes;
+      if (Number(changed) !== 1) throw new JobError("stale_fence");
+      this.releaseLocksInDatabase(database, jobId, fence);
     });
   }
 
@@ -586,6 +846,29 @@ export class JobRepository {
     });
   }
 
+  resolveOrphanProcessExit(jobId: string, expectedFence: number): DurableJobRecord {
+    return this.store[JOB_STATE_ACCESS](({ database, nowIso }) => {
+      const current = this.getInDatabase(database, jobId);
+      if (current.fence !== expectedFence) throw new JobError("stale_fence");
+      if (current.state !== "orphan_process_unknown" || current.terminationConfirmed ||
+          !hasUsableProcessIdentity(current.processIdentity)) {
+        throw new JobError("job_state_invalid", "process_exit_unconfirmed");
+      }
+
+      const pidAbsent = processIsConfirmedAbsent(current.processIdentity.pid);
+      const groupAbsent = processIsConfirmedAbsent(-current.processIdentity.pgid);
+      if (!pidAbsent || !groupAbsent) throw new JobError("job_state_invalid", "process_exit_unconfirmed");
+
+      const changed = database.prepare(`
+        UPDATE jobs SET termination_confirmed = 1, updated_at = ?
+        WHERE job_id = ? AND fence = ? AND state = 'orphan_process_unknown' AND termination_confirmed = 0
+      `).run(nowIso, jobId, expectedFence).changes;
+      if (Number(changed) !== 1) throw new JobError("job_state_invalid", "process_exit_unconfirmed");
+      database.prepare("DELETE FROM resource_locks WHERE job_id = ? AND quarantined = 1").run(jobId);
+      return this.getInDatabase(database, jobId);
+    });
+  }
+
   reconcile(jobId: string): DurableJobRecord {
     return this.store[JOB_STATE_ACCESS](({ database, nowIso, nowMs }) => {
       const current = this.getInDatabase(database, jobId);
@@ -619,7 +902,21 @@ export class JobRepository {
         SELECT job_id FROM jobs WHERE lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?
         ORDER BY lease_expires_at_ms, job_id LIMIT ?
       `).all(nowMs, limit) as Array<{ job_id: string }>).map(row => row.job_id));
-    return ids.map(jobId => this.reconcile(jobId));
+    const reconciled = new Map(ids.map(jobId => [jobId, this.reconcile(jobId)]));
+    const orphans = this.store[JOB_STATE_ACCESS](({ database }) => database.prepare(`
+      SELECT job_id, fence FROM jobs
+      WHERE state = 'orphan_process_unknown' AND termination_confirmed = 0
+        AND process_identity_json IS NOT NULL
+    `).all() as Array<{ job_id: string; fence: number }>);
+    for (const orphan of orphans) {
+      try {
+        reconciled.set(orphan.job_id, this.resolveOrphanProcessExit(orphan.job_id, orphan.fence));
+      } catch (error) {
+        // 仍存活、身份不明或其它 scanner 已收口的任务保持原状态；真实存储故障继续上报。
+        if (!(error instanceof JobError) || !["job_state_invalid", "stale_fence"].includes(error.code)) throw error;
+      }
+    }
+    return [...reconciled.values()];
   }
 
   acquireScannerLease(owner: string): Lease | undefined {
@@ -777,6 +1074,35 @@ export class JobRepository {
       fence: row.fence,
       quarantined: row.quarantined === 1
     }));
+  }
+
+  private claimQueuedRowInDatabase(
+    database: DatabaseSync,
+    candidate: JobPayloadRow,
+    owner: string,
+    nowIso: string,
+    nowMs: number
+  ): JobLeaseClaim | undefined {
+    const nextFence = candidate.fence + 1;
+    const changed = database.prepare(`
+      UPDATE jobs SET state = 'dispatching', fence = ?, lease_owner = ?, lease_kind = 'dispatch',
+        lease_expires_at = ?, lease_expires_at_ms = ?, updated_at = ?
+      WHERE job_id = ? AND state = 'queued' AND fence = ?
+    `).run(
+      nextFence, owner, new Date(nowMs + this.dispatchLeaseMs).toISOString(), nowMs + this.dispatchLeaseMs,
+      nowIso, candidate.job_id, candidate.fence
+    ).changes;
+    return Number(changed) === 1 ? this.getInDatabase(database, candidate.job_id) : undefined;
+  }
+
+  private hasActiveSessionInDatabase(database: DatabaseSync, sessionIdentity: string): boolean {
+    const activeRows = database.prepare(`
+      SELECT j.*, p.payload_json
+      FROM jobs j LEFT JOIN job_payloads p ON p.job_id = j.job_id
+      WHERE j.state IN ('dispatching', 'running', 'waiting_for_approval', 'cancelling')
+        OR (j.state = 'orphan_process_unknown' AND j.termination_confirmed = 0)
+    `).all() as unknown as JobPayloadRow[];
+    return activeRows.some(row => sessionIdentityForRow(row) === sessionIdentity);
   }
 
   private appendEventInDatabase(database: DatabaseSync, jobId: string, event: unknown): void {

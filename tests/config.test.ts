@@ -11,7 +11,13 @@ import {
   expandHomePath
 } from "../src/config/paths.js";
 import { loadGatewayConfig } from "../src/config/load.js";
-import { defaultGatewayConfig, isSupportedNode, isSupportedPlatform, normalizeGatewayConfig } from "../src/config/schema.js";
+import {
+  defaultGatewayConfig,
+  isSupportedNode,
+  isSupportedPlatform,
+  MAX_NODE_TIMER_DELAY_MS,
+  normalizeGatewayConfig
+} from "../src/config/schema.js";
 import { writeDefaultConfig } from "../src/config/init.js";
 
 describe("gateway config", () => {
@@ -23,7 +29,7 @@ describe("gateway config", () => {
     expect(Object.keys(config.providers)).toEqual(["claude", "codex", "grok", "agy"]);
     expect(config.providers.codex).toEqual({ enabled: true, binary: "codex" });
     expect(config.tools).toEqual({ experimental: [], allowlist: [], disabled: [], surface: "default" });
-    expect(config.timeouts).toEqual({ healthMs: 30_000, requestMs: 180_000, idleMs: 30_000 });
+    expect(config.timeouts).toEqual({ healthMs: 30_000, requestMs: 600_000, idleMs: 30_000 });
   });
 
   it("reuses the v0.1 XDG state database path on upgrade", () => {
@@ -65,6 +71,15 @@ describe("gateway config", () => {
     expect(config.tools.allowlist).toEqual(["provider_health", "grok_x_search"]);
     expect(config.tools.disabled).toEqual(["grok_generate_video"]);
     expect(config.timeouts).toEqual({ healthMs: 30_000, requestMs: 12_000, idleMs: 30_000 });
+  });
+
+  it("accepts only timer-safe durable timeout budgets", () => {
+    expect(normalizeGatewayConfig({
+      timeouts: { requestMs: MAX_NODE_TIMER_DELAY_MS }
+    }).timeouts.requestMs).toBe(MAX_NODE_TIMER_DELAY_MS);
+    expect(() => normalizeGatewayConfig({
+      timeouts: { requestMs: MAX_NODE_TIMER_DELAY_MS + 1 }
+    })).toThrow(/positive safe integer/u);
   });
 
   it("reports supported runtime helpers", () => {

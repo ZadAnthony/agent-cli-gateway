@@ -4,7 +4,12 @@ import { describe, expect, it } from "vitest";
 
 import { CONTRACT_VERSION } from "../src/contracts/index.js";
 import { immutableRequestHash } from "../src/jobs/idempotency.js";
-import { boundOperationDigest, canonicalOperationLocks } from "../src/jobs/operationBinding.js";
+import {
+  boundOperationDigest,
+  canonicalExecutionCwd,
+  canonicalOperationLocks,
+  materializeOperationArguments
+} from "../src/jobs/operationBinding.js";
 import { OperationRegistry } from "../src/jobs/operationRegistry.js";
 import {
   OPERATION_SPEC_VERSION,
@@ -79,6 +84,28 @@ function registry(): OperationRegistry {
 }
 
 describe("durable operation compatibility", () => {
+  it("uses common cwd for every provider and only locks a bound session identity", () => {
+    for (const provider of ["claude", "codex", "grok", "agy"] as const) {
+      expect(canonicalExecutionCwd(provider, { cwd: ".", workingDir: "/ignored" }, process.cwd()))
+        .toBe(executionCwd);
+      expect(materializeOperationArguments(provider, { prompt: "cwd" }, executionCwd)).toMatchObject({
+        cwd: executionCwd,
+        ...(provider === "codex" ? { workingDir: executionCwd } : {})
+      });
+    }
+    const native = {
+      gatewaySessionId: "gateway-a",
+      provider: "claude" as const,
+      nativeSessionId: "native-shared"
+    };
+    expect(canonicalOperationLocks("claude", { prompt: "one" }, cwdIdentity, native))
+      .toEqual(canonicalOperationLocks("claude", { prompt: "two" }, cwdIdentity, {
+        ...native,
+        gatewaySessionId: "gateway-alias"
+      }));
+    expect(canonicalOperationLocks("claude", { prompt: "fresh" }, cwdIdentity)).toEqual([]);
+  });
+
   it("allows a historical product patch when every execution revision still matches", () => {
     const spec = operationSpec();
 

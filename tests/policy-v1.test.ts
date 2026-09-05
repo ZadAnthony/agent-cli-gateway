@@ -76,6 +76,44 @@ describe("v1 driver policy evaluation", () => {
     expect(normalizeExecutionPolicy({}, { provider: "agy", continuation: false })).toMatchObject({ memory: "native" });
   });
 
+  it("keeps the full-access marker opt-in and binds it only to unrestricted Antigravity policy", () => {
+    const ordinary = normalizeExecutionPolicy({
+      sideEffect: "external_write",
+      sideEffectPolicy: "allow_external"
+    }, { provider: "agy" });
+    expect(ordinary).not.toHaveProperty("nativePermissions");
+    // Persisted policies created before this marker existed remain canonical.
+    expect(parseNormalizedExecutionPolicy(structuredClone(ordinary))).toEqual(ordinary);
+
+    const full = normalizeExecutionPolicy({
+      sideEffect: "external_write",
+      sideEffectPolicy: "allow_external",
+      nativePermissions: "full_access",
+      riskAcknowledgement: "host_privileged_native_memory"
+    }, { provider: "agy" });
+    expect(full).toMatchObject({
+      sideEffect: "external_write",
+      sideEffectPolicy: "allow_external",
+      nativePermissions: "full_access"
+    });
+    expect(evaluateDriverPolicy(agyDescriptor(), full)).toMatchObject({ eligible: true });
+    expect(evaluateDriverPolicy(verifiedDescriptor(), full)).toMatchObject({
+      eligible: false,
+      code: "policy_denied"
+    });
+
+    const mismatched = normalizeExecutionPolicy({
+      sideEffect: "workspace_write",
+      sideEffectPolicy: "allow_workspace",
+      nativePermissions: "full_access",
+      riskAcknowledgement: "host_privileged_native_memory"
+    }, { provider: "agy" });
+    expect(evaluateDriverPolicy(agyDescriptor(), mismatched)).toMatchObject({
+      eligible: false,
+      code: "policy_denied"
+    });
+  });
+
   it("rejects Antigravity when explicit memory isolation is requested", () => {
     const result = evaluateDriverPolicy(agyDescriptor(), { ...defaultExecutionPolicy(), memory: "disabled" });
 
@@ -153,6 +191,18 @@ describe("v1 driver policy evaluation", () => {
       eligible: false,
       code: "policy_denied"
     });
+  });
+
+  it("allows a rootless native workspace-write request without claiming containment", () => {
+    const policy = normalizeExecutionPolicy({
+      sideEffect: "workspace_write",
+      sideEffectPolicy: "allow_workspace",
+      requiredSandboxStrength: "provider_policy"
+    });
+
+    expect(policy.writableRoots).toEqual([]);
+    expect(evaluateDriverPolicy(verifiedDescriptor({ writableRoots: "unenforced" } as never), policy))
+      .toMatchObject({ eligible: true });
   });
 
   it("rejects Antigravity bounded workspace writes because its baseline root boundary is unenforceable", () => {

@@ -46,7 +46,7 @@ describe("model binding", () => {
     })).toThrow("model_binding_unverifiable");
   });
 
-  it("binds provider_default without naming a model", () => {
+  it("keeps provider-default model selection advisory", () => {
     const unverified = driver({ nativeFallbackControl: "unknown", actualModelVerification: false });
     expect(bindModel(unverified, {
       modelPolicy: "provider_default"
@@ -65,12 +65,18 @@ describe("model binding", () => {
     }, "unverified-claim")).toEqual({
       modelPolicy: "provider_default", requestedModel: null, actualModel: "unknown"
     });
+    expect(bindModel(unverified, {
+      modelPolicy: "provider_default", requestedModel: "native-model-preference"
+    })).toEqual({
+      modelPolicy: "provider_default", requestedModel: "native-model-preference", actualModel: "unknown"
+    });
   });
 
-  it("treats every concrete caller model as exact and never downgrades it", () => {
+  it("keeps exact binding explicit when a provider-default request names a model", () => {
     const verified = driver({ nativeFallbackControl: "verified_absent", actualModelVerification: true });
-    expect(() => bindModel(verified, { modelPolicy: "provider_default", requestedModel: "model-x" }))
-      .toThrow("model_binding_unverifiable");
+    expect(bindModel(verified, { modelPolicy: "provider_default", requestedModel: "model-x" })).toEqual({
+      modelPolicy: "provider_default", requestedModel: "model-x", actualModel: "unknown"
+    });
     expect(() => bindModel(verified, { modelPolicy: "exact" }))
       .toThrow("model_binding_unverifiable");
     expect(bindModel(verified, { modelPolicy: "exact", requestedModel: "model-x" })).toEqual({
@@ -89,6 +95,12 @@ describe("model binding", () => {
     expect(verifyActualModel(verified, defaultBinding, undefined)).toEqual(defaultBinding);
     expect(verifyActualModel(verified, defaultBinding, "provider-model")).toEqual({
       ...defaultBinding, actualModel: "provider-model"
+    });
+    const preferredBinding = bindModel(verified, {
+      modelPolicy: "provider_default", requestedModel: "native-model-preference"
+    });
+    expect(verifyActualModel(verified, preferredBinding, "provider-selected-model")).toEqual({
+      ...preferredBinding, actualModel: "provider-selected-model"
     });
   });
 });

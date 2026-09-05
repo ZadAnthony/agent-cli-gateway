@@ -5,8 +5,9 @@ import { defaultGatewayConfig } from "../src/config/schema.js";
 import { ExecutionService, type ExecutionCreateRequest } from "../src/execution/service.js";
 import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
 import { JobDispatcher } from "../src/jobs/dispatcher.js";
+import type { OperationRegistry, ResolvedOperation } from "../src/jobs/operationRegistry.js";
 import { JobRepository } from "../src/jobs/repository.js";
-import type { OperationSpec } from "../src/jobs/types.js";
+import type { JobLockRequest, OperationSpec } from "../src/jobs/types.js";
 import { JobWorker, type JobCrashPoint } from "../src/jobs/worker.js";
 import { driverEnforcementMatrix } from "../src/policy/enforcementMatrix.js";
 import { createGatewayRouterAuthority } from "../src/routing/planStore.js";
@@ -37,6 +38,27 @@ function operation() {
     sensitivity: "internal" as const,
     payload: { prompt: "crash fixture" },
     locks: [{ type: "provider", key: "codex" }]
+  };
+}
+
+function resolvingRegistry(locks: readonly JobLockRequest[]): OperationRegistry {
+  const resolved: ResolvedOperation = {
+    spec: operation().operationSpec as unknown as OperationSpec,
+    requestToolName: "codex_exec",
+    arguments: { prompt: "worker lock fixture" },
+    locks,
+    revisions: { catalog: "fixture-catalog", router: "fixture-router", policy: "fixture-policy" }
+  };
+  return { resolve: vi.fn(() => resolved) } as unknown as OperationRegistry;
+}
+
+function operationWithLocks(suffix: string, locks: readonly JobLockRequest[]) {
+  const request = operation();
+  return {
+    ...request,
+    operationSpec: { ...request.operationSpec, payloadId: `payload-${suffix}` },
+    requestHash: `sha256:${suffix}`,
+    locks
   };
 }
 
@@ -273,9 +295,13 @@ describe("durable job crash recovery", () => {
     }
   });
 
-  it.each(["remove", "add", "reorder"] as const)(
-    "rejects persisted lock graph %s tampering before spawn_intent",
-    async tamper => {
+  it.each([
+    ["remove", "succeeded", 1],
+    ["add", "incompatible", 0],
+    ["reorder", "succeeded", 1]
+  ] as const)(
+    "accepts only the empty fresh-session lock graph after %s tampering",
+    async (tamper, expectedState, expectedCalls) => {
       const fixture = openFixtureStateStore();
       try {
         const repository = new JobRepository(fixture.store);
@@ -295,14 +321,92 @@ describe("durable job crash recovery", () => {
 
         await new JobWorker(repository, { ownerId: "worker-lock-graph", execute }).run(job.jobId, claim.fence);
 
-        expect(repository.get(job.jobId)).toMatchObject({ state: "incompatible" });
-        expect(repository.get(job.jobId)?.spawnIntentAt).toBeUndefined();
-        expect(execute).not.toHaveBeenCalled();
+        expect(repository.get(job.jobId)).toMatchObject({ state: expectedState });
+        expect(execute).toHaveBeenCalledTimes(expectedCalls);
+        expect(repository.get(job.jobId)?.spawnIntentAt).toEqual(
+          expectedState === "incompatible" ? undefined : expect.any(String)
+        );
       } finally {
         fixture.close();
       }
     }
   );
+
+  it.each([
+    ["provider", { type: "provider", key: "codex" }],
+    ["resource", { type: "cwd", key: "sha256:shared-worker-cwd" }]
+  ] as const)("requeues a pre-spawn %s lock conflict without disturbing its holder", async (_kind, lock) => {
+    const fixture = openFixtureStateStore();
+    try {
+      const repository = new JobRepository(fixture.store);
+      const locks = [lock];
+      const holder = repository.create(operationWithLocks(`lock-holder-${_kind}`, locks));
+      const holderClaim = repository.claimQueued(holder.jobId, "dispatcher-lock-holder")!;
+      repository.exchangeForWorkerLease(holder.jobId, holderClaim.fence, "worker-lock-holder");
+      repository.acquireLocks(holder.jobId, holderClaim.fence, "worker-lock-holder", locks);
+      const holderBefore = repository.get(holder.jobId)!;
+      const holderLocksBefore = repository.locksFor(holder.jobId);
+
+      const contender = repository.create(operationWithLocks(`lock-contender-${_kind}`, locks));
+      const contenderClaim = repository.claimQueued(contender.jobId, "dispatcher-lock-contender")!;
+      const execute = vi.fn(async () => ({ ok: true }));
+      const worker = new JobWorker(repository, {
+        ownerId: "worker-lock-contender",
+        registry: resolvingRegistry(locks),
+        execute
+      });
+
+      await expect(worker.run(contender.jobId, contenderClaim.fence)).resolves.toMatchObject({
+        state: "queued",
+        fence: contenderClaim.fence + 1
+      });
+
+      const queued = repository.get(contender.jobId)!;
+      expect(queued.state).toBe("queued");
+      expect(queued.spawnIntentAt).toBeUndefined();
+      expect(queued.leaseOwner).toBeUndefined();
+      expect(queued.leaseKind).toBeUndefined();
+      expect(repository.locksFor(contender.jobId)).toEqual([]);
+      expect(execute).not.toHaveBeenCalled();
+      expect(repository.get(holder.jobId)).toEqual(holderBefore);
+      expect(repository.locksFor(holder.jobId)).toEqual(holderLocksBefore);
+
+      fixture.setNow("2026-07-11T00:00:20.000Z");
+      expect(repository.reconcile(contender.jobId)).toMatchObject({
+        state: "queued",
+        fence: contenderClaim.fence + 1
+      });
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("keeps the uncontended pre-spawn path able to execute and release its lock", async () => {
+    const fixture = openFixtureStateStore();
+    try {
+      const repository = new JobRepository(fixture.store);
+      const locks = [{ type: "cwd" as const, key: "sha256:uncontended-worker-cwd" }];
+      const job = repository.create(operationWithLocks("uncontended-worker", locks));
+      const claim = repository.claimQueued(job.jobId, "dispatcher-uncontended-worker")!;
+      const execute = vi.fn(async () => ({ ok: true }));
+      const worker = new JobWorker(repository, {
+        ownerId: "worker-uncontended",
+        registry: resolvingRegistry(locks),
+        execute
+      });
+
+      await expect(worker.run(job.jobId, claim.fence)).resolves.toMatchObject({
+        state: "succeeded",
+        fence: claim.fence
+      });
+
+      expect(repository.get(job.jobId)?.spawnIntentAt).toBeDefined();
+      expect(repository.locksFor(job.jobId)).toEqual([]);
+      expect(execute).toHaveBeenCalledTimes(1);
+    } finally {
+      fixture.close();
+    }
+  });
 
   it("loses ownership before spawn_intent without spawning or committing a terminal result", async () => {
     const fixture = openFixtureStateStore();

@@ -13,7 +13,9 @@ const ExecutionAccessProfileSchema = z.object({
   workspaceScope: z.enum(["none", "explicit_paths", "workspace", "workspace_plus"]).optional(),
   memory: z.enum(["disabled", "session_only", "native"]).optional(),
   sandboxStrength: z.enum(["none", "provider_policy", "os_enforced"]).optional(),
-  sideEffect: z.enum(["read_only", "workspace_write", "external_write"]).optional()
+  sideEffect: z.enum(["read_only", "workspace_write", "external_write"]).optional(),
+  nativePermissions: z.literal("full_access").optional(),
+  writableRoots: z.array(z.string().min(1)).optional()
 }).strict();
 
 const StoredSessionSchema = z.object({
@@ -53,6 +55,10 @@ const CreateSessionSchema = StoredSessionSchema.omit({
 
 export type PersistentSession = z.infer<typeof StoredSessionSchema>;
 export type CreatePersistentSessionInput = z.infer<typeof CreateSessionSchema>;
+export interface SessionListInput {
+  readonly provider?: ProviderId;
+  readonly limit?: number;
+}
 
 export interface AcquiredSessionContinuation {
   session: PersistentSession;
@@ -132,8 +138,15 @@ function sameSourceIdentity(current: PersistentSession, leased: PersistentSessio
     current.nativeConversationId === leased.nativeConversationId;
 }
 
-function continuationLeaseName(source: Pick<PersistentSession, "provider" | "workspaceIdentity">): string {
-  return `session-continue:${source.provider}:${source.workspaceIdentity}`;
+function continuationLeaseName(
+  source: Pick<PersistentSession, "provider" | "nativeSessionId" | "nativeConversationId">
+): string {
+  // Native identity is the provider's actual mutable conversation.  A
+  // Gateway alias must therefore contend with the original session, while
+  // distinct conversations in the same workspace may progress independently.
+  const identity = nativeId(source);
+  if (!identity) throw new SessionError("session_continuation_unavailable");
+  return `session-continue:${source.provider}:${createHash("sha256").update(identity).digest("hex")}`;
 }
 
 function continuationLeaseOwnerPrefix(source: Pick<PersistentSession, "gatewaySessionId">): string {
@@ -238,6 +251,30 @@ export class SessionRepository {
         ORDER BY last_used_at DESC, gateway_session_id DESC LIMIT 1
       `).get(provider, workspaceIdentity) as unknown as SessionRow | undefined;
       return found ? parseRow(found) : undefined;
+    });
+  }
+
+  /** Bounded session discovery for the public Gateway session surface. */
+  list(input: SessionListInput = {}): PersistentSession[] {
+    const provider = input.provider === undefined ? undefined : ProviderIdSchema.parse(input.provider);
+    const limit = input.limit === undefined
+      ? 100
+      : (() => {
+          if (!Number.isInteger(input.limit) || input.limit < 1) throw new RangeError("invalid session read limit");
+          return Math.min(input.limit, 100);
+        })();
+    return this.store[STATE_READ_ACCESS](({ database }) => {
+      const rows = provider === undefined
+        ? database.prepare(`
+            SELECT gateway_session_id, payload_json, updated_at FROM sessions
+            ORDER BY last_used_at DESC, gateway_session_id DESC LIMIT ?
+          `).all(limit) as unknown as SessionRow[]
+        : database.prepare(`
+            SELECT gateway_session_id, payload_json, updated_at FROM sessions
+            WHERE provider = ?
+            ORDER BY last_used_at DESC, gateway_session_id DESC LIMIT ?
+          `).all(provider, limit) as unknown as SessionRow[];
+      return rows.map(parseRow);
     });
   }
 

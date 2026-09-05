@@ -43,7 +43,9 @@ export class Router {
       candidateFactsHashes[candidate.candidateId] = candidateFactsHash(candidateInput);
       candidateSecurityFacts[candidate.candidateId] = {
         gatewayPersistence: input.policy.gatewayPersistence,
-        sideEffect: candidateInput.operationRequirements.sideEffect,
+        // Requirements are only a minimum. Persist the caller-authorized
+        // scope that the bound provider invocation will actually receive.
+        sideEffect: input.policy.sideEffect,
         nativeFallbackControl: candidateInput.nativeFallbackControl,
         maturity: candidateInput.maturity
       };

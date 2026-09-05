@@ -39,9 +39,15 @@ function textPayload(result: { content?: Array<{ type: string; text?: string }> 
 }
 
 describe("Gateway durable lifecycle", () => {
-  it("rejects a custom worker spawner before constructing a second execution path", () => {
-    expect(() => createGatewayServer({ workerSpawner: async () => undefined }))
-      .toThrow("Custom workerSpawner is incompatible with the exact unified execution worker");
+  it("accepts an explicit worker-spawner test seam", async () => {
+    const workerSpawner = vi.fn(async () => undefined);
+    const runtime = createGatewayServer({ workerSpawner });
+    try {
+      expect(runtime.jobDispatcher).toBeUndefined();
+      expect(workerSpawner).not.toHaveBeenCalled();
+    } finally {
+      await runtime.close();
+    }
   });
 
   it("imports the compatibility singleton without filesystem effects", async () => {

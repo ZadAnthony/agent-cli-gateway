@@ -518,8 +518,11 @@ function validateInitialize(value: unknown, profile: CodexAppServerProtocolProfi
   const compatibilityMatch = /^([A-Za-z0-9._-]+)\/(\d+\.\d+\.\d+)(?:\s|$)/u.exec(userAgent);
   const accepted = profile.version.cli.match === "exact"
     ? userAgent === `codex_app_server/${profileVersion}`
-    : compatibilityMatch?.[1] === CODEX_APP_SERVER_CLIENT_INFO.name &&
-      `${CODEX_CLI_VERSION_PREFIX}${compatibilityMatch[2]}`.startsWith(profile.version.cli.value);
+    // The compatibility profile records a known wire baseline, not an
+    // app-server release admission gate. Ordinary calls still require the
+    // Gateway client identity and a basic native semver, then validate the
+    // real RPC responses below. Exact profiles retain release equality.
+    : compatibilityMatch?.[1] === CODEX_APP_SERVER_CLIENT_INFO.name;
   if (!accepted) {
     return fail(
       "capability_drift",
@@ -985,8 +988,8 @@ function bindTurnSandbox(
       [workspaceWrite.rootsField]: writableRoots
     },
     writableRoots,
-    // Thread creation carries only the coarse mode.  The subsequent required
-    // settings frame proves the concrete roots that `turn/start` installs.
+    // Thread creation carries only the coarse mode. When the compatibility
+    // protocol emits a settings frame, validate the concrete roots it reports.
     threadBinding: { type: "workspaceWrite", networkAccess: input.networkAccess }
   });
 }
@@ -1358,7 +1361,10 @@ export function createCodexAppServerTurnExecutor(
           approvalPolicy: "never",
           sandbox: sandbox.threadSandbox,
           ...(input.webSearch ? { config: { [webSearch!.configField]: webSearch!.configValue } } : {}),
-          ...(input.modelPolicy === "exact" ? { model: input.requestedModel } : {})
+          // provider_default may carry a model preference. It remains a
+          // provider-native selection, while exact continues to require the
+          // response-side identity proof below.
+          ...(input.requestedModel === undefined ? {} : { model: input.requestedModel })
         };
         const threadParams = threadMethod === "thread/start"
           ? {
@@ -1445,7 +1451,12 @@ export function createCodexAppServerTurnExecutor(
         if (input.webSearch === true && !webSearchObserved) {
           return fail("provider_failure", "Codex app-server web-search turn reached terminal without a native web-search item");
         }
-        if (input.sandbox.mode === "workspace_write" && !workspaceSettings) {
+        // Newer ordinary app-server builds omit settings updates when the
+        // effective thread settings did not change. The bound thread/start and
+        // turn/start parameters remain the enforcement request; validate a
+        // settings notification when it is emitted, but do not make its
+        // absence a postcondition for compatibility execution.
+        if (input.sandbox.mode === "workspace_write" && profile.mode === "strict" && !workspaceSettings) {
           return fail("provider_failure", "Codex workspace-write turn reached terminal without a native sandbox-settings proof");
         }
         assertWorkspaceSettings();

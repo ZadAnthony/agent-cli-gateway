@@ -6,7 +6,8 @@ import {
   SessionError,
   SessionRepository,
   type CreatePersistentSessionInput,
-  type PersistentSession
+  type PersistentSession,
+  type SessionListInput
 } from "./repository.js";
 
 const DEFAULT_CONTINUATION_LEASE_MS = 30_000;
@@ -36,6 +37,11 @@ export class SessionService {
 
   get(gatewaySessionId: string): PersistentSession | undefined {
     return this.repository.get(gatewaySessionId);
+  }
+
+  /** Bounded public session discovery; repository owns ordering and storage access. */
+  list(input: SessionListInput = {}): PersistentSession[] {
+    return this.repository.list(input);
   }
 
   requireContinuable(gatewaySessionId: string): PersistentSession {
@@ -101,5 +107,6 @@ export class SessionService {
 export {
   SessionError,
   type CreatePersistentSessionInput,
-  type PersistentSession
+  type PersistentSession,
+  type SessionListInput
 } from "./repository.js";

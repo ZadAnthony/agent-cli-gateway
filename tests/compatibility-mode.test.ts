@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -279,17 +279,78 @@ describe("grok media compat", () => {
       .toThrow(/image is required/i);
   });
 
-  it("extracts existing media path from streaming text", () => {
-    const existing = "~/.grok/sessions/%2Fprivate%2Ftmp%2Fgrok-img-probe-PRUXWy/019f6459-2272-7b42-be0f-52a8a5392267/images/1.jpg";
-    // Skip if the live probe file is gone
-    const stdout = [
-      `{"type":"text","data":"done "}`,
-      ...existing.split("").map(ch => JSON.stringify({ type: "text", data: ch })),
-      `{"type":"end","stopReason":"EndTurn"}`
-    ].join("\n");
-    const path = extractCompatMediaPath(stdout, "", "grok.generate_image", Date.now() - 60_000);
-    if (path) {
-      expect(path.endsWith(".jpg") || path.endsWith(".png")).toBe(true);
+  it("uses only recent media attributed to the minted Grok session for direct paths and fallback", async () => {
+    const sessionsRoot = await mkdtemp(join(tmpdir(), "gateway-grok-sessions-"));
+    const executionCwd = await mkdtemp(join(tmpdir(), "gateway-grok-media-cwd-"));
+    const thisSession = "11111111-1111-4111-8111-111111111111";
+    const otherSession = "22222222-2222-4222-8222-222222222222";
+    const startedAtMs = Date.now();
+    try {
+      const encodedCwd = encodeURIComponent(await realpath(executionCwd));
+      const otherPath = join(sessionsRoot, encodedCwd, otherSession, "images", "other.png");
+      await mkdir(join(sessionsRoot, encodedCwd, otherSession, "images"), { recursive: true });
+      await writeFile(otherPath, "other invocation media");
+
+      expect(extractCompatMediaPath(
+        "", "", "grok.generate_image", startedAtMs,
+        executionCwd, thisSession, sessionsRoot
+      )).toBeUndefined();
+      expect(extractCompatMediaPath(
+        JSON.stringify({ type: "text", data: otherPath }), "", "grok.generate_image", startedAtMs,
+        executionCwd, thisSession, sessionsRoot
+      )).toBeUndefined();
+
+      const thisPath = join(sessionsRoot, encodedCwd, thisSession, "images", "this.png");
+      await mkdir(join(sessionsRoot, encodedCwd, thisSession, "images"), { recursive: true });
+      await writeFile(thisPath, "this invocation media");
+      expect(extractCompatMediaPath(
+        "", "", "grok.generate_image", startedAtMs,
+        executionCwd, thisSession, sessionsRoot
+      )).toBe(thisPath);
+
+      // A foreign path reported in stdout cannot override the current
+      // invocation's session inventory.
+      expect(extractCompatMediaPath(
+        JSON.stringify({ type: "text", data: otherPath }), "", "grok.generate_image", startedAtMs,
+        executionCwd, thisSession, sessionsRoot
+      )).toBe(thisPath);
+      expect(extractCompatMediaPath(
+        JSON.stringify({ type: "text", data: thisPath }), "", "grok.generate_image", startedAtMs,
+        executionCwd, thisSession, sessionsRoot
+      )).toBe(thisPath);
+      expect(extractCompatMediaPath(
+        JSON.stringify({ type: "text", data: thisPath }), "", "grok.generate_image", startedAtMs,
+        executionCwd, "not-a-minted-session", sessionsRoot
+      )).toBeUndefined();
+    } finally {
+      await rm(sessionsRoot, { recursive: true, force: true });
+      await rm(executionCwd, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a foreign direct path when the current Grok session has only stale media", async () => {
+    const sessionsRoot = await mkdtemp(join(tmpdir(), "gateway-grok-sessions-"));
+    const executionCwd = await mkdtemp(join(tmpdir(), "gateway-grok-media-cwd-"));
+    const thisSession = "33333333-3333-4333-8333-333333333333";
+    const otherSession = "44444444-4444-4444-8444-444444444444";
+    const startedAtMs = Date.now();
+    try {
+      const encodedCwd = encodeURIComponent(await realpath(executionCwd));
+      const stalePath = join(sessionsRoot, encodedCwd, thisSession, "images", "stale.png");
+      const foreignPath = join(sessionsRoot, encodedCwd, otherSession, "images", "foreign.png");
+      await mkdir(join(sessionsRoot, encodedCwd, thisSession, "images"), { recursive: true });
+      await mkdir(join(sessionsRoot, encodedCwd, otherSession, "images"), { recursive: true });
+      await writeFile(stalePath, "stale current-session media");
+      await writeFile(foreignPath, "foreign media");
+      await utimes(stalePath, new Date(startedAtMs - 10_000), new Date(startedAtMs - 10_000));
+
+      expect(extractCompatMediaPath(
+        JSON.stringify({ type: "text", data: foreignPath }), "", "grok.generate_image", startedAtMs,
+        executionCwd, thisSession, sessionsRoot
+      )).toBeUndefined();
+    } finally {
+      await rm(sessionsRoot, { recursive: true, force: true });
+      await rm(executionCwd, { recursive: true, force: true });
     }
   });
 });
@@ -496,7 +557,10 @@ describe.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
       const config = normalizeGatewayConfig({
         version: 1,
         executionMode: "compatibility",
-        stateBaseDir: join(temporary, "state")
+        stateBaseDir: join(temporary, "state"),
+        // This regression covers legacy provider facades, which intentionally
+        // live on the opt-in full surface.
+        tools: { surface: "full" }
       });
       let revision = 0;
       let snapshot: DiscoverySnapshot | undefined;
@@ -602,12 +666,14 @@ describe.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
         const compatibilityConfig = normalizeGatewayConfig({
           version: 1,
           executionMode: "compatibility",
-          stateBaseDir: join(temporary, "state-compat")
+          stateBaseDir: join(temporary, "state-compat"),
+          tools: { surface: "full" }
         });
         const strictConfig = normalizeGatewayConfig({
           version: 1,
           executionMode: "strict",
-          stateBaseDir: join(temporary, "state-strict")
+          stateBaseDir: join(temporary, "state-strict"),
+          tools: { surface: "full" }
         });
 
         let snapshot: DiscoverySnapshot | undefined;
@@ -700,7 +766,7 @@ describe.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
 );
 
 describe("Gateway compatibility execution without a binary SHA", () => {
-  it("routes one bounded Grok X search and returns a generic identity warning", { timeout: 30_000 }, async () => {
+  it("executes full-surface Grok X search synchronously and through job_start under read-only policy", { timeout: 30_000 }, async () => {
     const temporary = await mkdtemp(join(tmpdir(), "gateway-compat-no-sha-"));
     await mkdir(join(temporary, "grok-context"));
     const config = normalizeGatewayConfig({
@@ -713,7 +779,7 @@ describe("Gateway compatibility execution without a binary SHA", () => {
         grok: { enabled: true, binary: "grok" },
         agy: { enabled: false }
       },
-      tools: { experimental: ["grok.x_search"] }
+      tools: { surface: "full", experimental: ["grok.x_search"] }
     });
     const unavailable = (provider: "claude" | "codex" | "agy") => ({
       provider,
@@ -750,9 +816,9 @@ describe("Gateway compatibility execution without a binary SHA", () => {
         agy: unavailable("agy")
       }
     };
-    let executions = 0;
-    const processExecutor = async (_command: { argv: string[] }) => {
-      executions += 1;
+    const nativeCommands: Array<{ argv: readonly string[] }> = [];
+    const processExecutor = async (command: { argv: string[] }) => {
+      nativeCommands.push({ argv: [...command.argv] });
       return {
         exitCode: 0,
         signal: null,
@@ -782,6 +848,10 @@ describe("Gateway compatibility execution without a binary SHA", () => {
     try {
       await runtime.startup();
       await Promise.all([runtime.server.connect(serverTransport), client.connect(clientTransport)]);
+      const listed = await client.listTools();
+      expect(listed.tools.map(tool => tool.name)).toEqual(expect.arrayContaining([
+        "grok_x_search", "job_start", "job_result"
+      ]));
       const request = client.callTool({
         name: "grok_x_search",
         arguments: { query: "from:OpenAI", limit: 1 }
@@ -813,9 +883,51 @@ describe("Gateway compatibility execution without a binary SHA", () => {
           }
         }
       });
-      expect(executions).toBe(1);
       const jobId = (result.structuredContent.job as { jobId: string }).jobId;
+      expect(runtime.jobRepository!.executionEnvelope(jobId).routeDecision).toMatchObject({
+        executionAccessProfile: { sideEffect: "read_only", sideEffectPolicy: "read_only" }
+      });
       expect(runtime.sessionService?.get(jobId)).toBeUndefined();
+
+      const started = await client.callTool({
+        name: "job_start",
+        arguments: {
+          toolName: "grok_x_search",
+          arguments: { query: "from:OpenAI", limit: 1 }
+        }
+      });
+      expect(started.structuredContent).toMatchObject({
+        ok: true,
+        operation: "job_start",
+        job: { state: expect.any(String) }
+      });
+      const startedJobId = (started.structuredContent!.job as { jobId: string }).jobId;
+      expect(runtime.jobRepository!.executionEnvelope(startedJobId).routeDecision).toMatchObject({
+        executionAccessProfile: { sideEffect: "read_only", sideEffectPolicy: "read_only" }
+      });
+
+      await runtime.jobDispatcher?.scanOnce();
+      expect(runtime.jobRepository!.get(startedJobId)).toMatchObject({ state: "succeeded" });
+      const completed = await client.callTool({ name: "job_result", arguments: { jobId: startedJobId } });
+      expect(completed.structuredContent).toMatchObject({
+        ok: true,
+        value: {
+          job: { jobId: startedJobId, state: "succeeded" },
+          result: {
+            ok: true,
+            structured: {
+              query: "from:OpenAI",
+              results: [{ url: "https://x.com/OpenAI/status/123" }]
+            }
+          }
+        }
+      });
+      expect(nativeCommands).toHaveLength(2);
+      for (const command of nativeCommands) {
+        expect(command.argv).toEqual(expect.arrayContaining([
+          "-p", "--output-format", "json", "--tools", "x_search", "--no-memory", "--no-subagents"
+        ]));
+      }
     } finally {
       await client.close().catch(() => undefined);
       await runtime.close().catch(() => undefined);

@@ -39,6 +39,8 @@ export interface ExecutionPolicyInput {
   writableRoots?: string[];
   sideEffect?: SideEffect;
   sideEffectPolicy?: "read_only" | "allow_workspace" | "allow_external";
+  /** Provider-native permission mode. It is intentionally absent unless requested. */
+  nativePermissions?: "full_access";
   gatewayPersistenceMode?: "auto" | "ephemeral" | "durable";
   inputMaterialization?: "snapshot" | "reference";
   providerLocalPersistencePolicy?: "native" | "suppress_if_supported" | "require_suppressed";
@@ -69,6 +71,8 @@ export interface NormalizedExecutionPolicy {
   writableRoots: string[];
   sideEffect: SideEffect;
   sideEffectPolicy: "read_only" | "allow_workspace" | "allow_external";
+  /** Carries an explicitly selected provider-native full-access contract. */
+  nativePermissions?: "full_access";
   gatewayPersistenceMode: "auto" | "ephemeral" | "durable";
   gatewayPersistence: "ephemeral" | "durable";
   inputMaterialization: "snapshot" | "reference";

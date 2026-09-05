@@ -21,6 +21,7 @@ import {
 import { createToolPolicy } from "./policy.js";
 import {
   agentTools,
+  agentToolsForSurface,
   callAgentTool,
   stableExecutionOutputSchema,
   type AgentToolOptions
@@ -40,25 +41,23 @@ export type ToolRegistrationOptions = ProviderToolOptions &
     executionOperationAvailable?: (operationId: string) => boolean;
   } & AgentToolOptions;
 
-export const stableJobToolNames = new Set(["job_list", "job_status", "job_result", "job_cancel", "job_events"]);
+export const stableJobToolNames = new Set(["job_list", "job_wait", "job_status", "job_result", "job_cancel", "job_events"]);
 export const stableAgentToolNames = new Set(agentTools.map(tool => tool.name));
 
-/** Default product ListTools — hide control-plane / job OS noise. */
+/** The default product surface is deliberately the ordinary task lifecycle. */
 const DEFAULT_PUBLIC_CONTROL = new Set(["gateway_status"]);
-const DEFAULT_PUBLIC_JOBS = new Set(["job_status", "job_result", "job_cancel"]);
-const DEFAULT_HIDDEN_SEMANTIC = new Set([
-  "provider_native_invoke",
-  "claude_structured_request",
-  "codex_review",
-  "codex_fork_session"
-]);
-const DEFAULT_HIDDEN_LEGACY = new Set([
-  "provider_health",
-  "provider_capabilities",
+const DEFAULT_PUBLIC_TOOLS = new Set([
+  "gateway_status",
   "provider_models",
-  "job_start",
+  "agent_run",
+  "agent_continue",
+  "agent_sessions",
+  "agent_read",
   "job_list",
-  "job_events"
+  "job_wait",
+  "job_status",
+  "job_result",
+  "job_cancel"
 ]);
 
 function overlayTools(...groups: Tool[][]): Tool[] {
@@ -79,17 +78,7 @@ function unifiedCompatibilityFacade(tool: Tool): Tool {
 
 function applyDefaultSurface(tools: Tool[], surface: "default" | "full"): Tool[] {
   if (surface === "full") return tools;
-  return tools.filter(tool => {
-    if (DEFAULT_HIDDEN_LEGACY.has(tool.name)) return false;
-    if (DEFAULT_HIDDEN_SEMANTIC.has(tool.name)) return false;
-    if (tool.name === "agent_fork") return false;
-    if (["provider_catalog", "model_catalog", "capability_catalog", "route_plan", "discovery_refresh"]
-      .includes(tool.name)) {
-      return false;
-    }
-    if (tool.name.startsWith("job_") && !DEFAULT_PUBLIC_JOBS.has(tool.name)) return false;
-    return true;
-  });
+  return tools.filter(tool => DEFAULT_PUBLIC_TOOLS.has(tool.name));
 }
 
 export interface UnifiedToolDefinitionOptions {
@@ -119,7 +108,7 @@ export function buildUnifiedToolDefinitions(
     : [];
   const executionTools = overlayTools(
     compatibilityFacades,
-    agentTools,
+    agentToolsForSurface(config.tools.surface),
     stableJobs,
     semantic
   );

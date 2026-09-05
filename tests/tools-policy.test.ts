@@ -37,7 +37,7 @@ describe("tool policy", () => {
 
   it("omits experimental Grok X and advanced control tools from the default MCP surface", async () => {
     const server = new Server({ name: "test", version: "0.1.0" }, { capabilities: { tools: {} } });
-    registerTools(server);
+    registerTools(server, { executionService: {} as never });
 
     const handler = server["_requestHandlers"].get(LIST_TOOLS_METHOD);
     const result = await handler?.({ method: LIST_TOOLS_METHOD, params: {} }, {} as never);
@@ -52,7 +52,7 @@ describe("tool policy", () => {
   it("lists Grok X only for the exact opt-in and still requires the unified verifier", async () => {
     const facadeOnly = new Server({ name: "test", version: "0.1.0" }, { capabilities: { tools: {} } });
     registerTools(facadeOnly, {
-      config: normalizeGatewayConfig({ tools: { allowlist: ["grok_x_search"], disabled: [] } })
+      config: normalizeGatewayConfig({ tools: { surface: "full", allowlist: ["grok_x_search"], disabled: [] } })
     });
     const facadeHandler = facadeOnly["_requestHandlers"].get(LIST_TOOLS_METHOD);
     const facadeResult = await facadeHandler?.({ method: LIST_TOOLS_METHOD, params: {} }, {} as never);
@@ -66,7 +66,7 @@ describe("tool policy", () => {
 
     const normalized = new Server({ name: "test", version: "0.1.0" }, { capabilities: { tools: {} } });
     registerTools(normalized, {
-      config: normalizeGatewayConfig({ tools: { experimental: ["grok.x_search"], disabled: [] } })
+      config: normalizeGatewayConfig({ tools: { surface: "full", experimental: ["grok.x_search"], disabled: [] } })
     });
     const normalizedHandler = normalized["_requestHandlers"].get(LIST_TOOLS_METHOD);
     const normalizedResult = await normalizedHandler?.({ method: LIST_TOOLS_METHOD, params: {} }, {} as never);
@@ -79,7 +79,7 @@ describe("tool policy", () => {
     expect(normalizedCall?.isError).toBe(true);
   });
 
-  it("lists exact experimental Grok X opt-in on the default unified surface", async () => {
+  it("lists exact experimental Grok X opt-in on the full unified surface", async () => {
     const defaults = new Server({ name: "test", version: "0.1.0" }, { capabilities: { tools: {} } });
     registerTools(defaults, { executionService: {} as never });
     const defaultHandler = defaults["_requestHandlers"].get(LIST_TOOLS_METHOD);
@@ -88,7 +88,7 @@ describe("tool policy", () => {
 
     const optedIn = new Server({ name: "test", version: "0.1.0" }, { capabilities: { tools: {} } });
     registerTools(optedIn, {
-      config: normalizeGatewayConfig({ tools: { experimental: ["grok.x_search"] } }),
+      config: normalizeGatewayConfig({ tools: { surface: "full", experimental: ["grok.x_search"] } }),
       executionService: {} as never
     });
     const optedInHandler = optedIn["_requestHandlers"].get(LIST_TOOLS_METHOD);
@@ -98,18 +98,18 @@ describe("tool policy", () => {
 
   it("projects Antigravity facade fields from registered operations", async () => {
     const defaults = new Server({ name: "test", version: "0.1.0" }, { capabilities: { tools: {} } });
-    registerTools(defaults);
+    registerTools(defaults, { config: normalizeGatewayConfig({ tools: { surface: "full" } }) });
     const defaultHandler = defaults["_requestHandlers"].get(LIST_TOOLS_METHOD);
     const defaultResult = await defaultHandler?.({ method: LIST_TOOLS_METHOD, params: {} }, {} as never);
     const defaultAgy = defaultResult?.tools.find(tool => tool.name === "agy_request");
-    expect(defaultAgy?.inputSchema.properties).not.toHaveProperty("model");
+    expect(defaultAgy?.inputSchema.properties).toHaveProperty("model");
     expect(defaultAgy?.inputSchema.properties).not.toHaveProperty("continue");
     expect(defaultAgy?.inputSchema.properties).not.toHaveProperty("sandbox");
 
     const modelOptIn = new Server({ name: "test", version: "0.1.0" }, { capabilities: { tools: {} } });
     registerTools(modelOptIn, {
       config: normalizeGatewayConfig({
-        tools: { experimental: ["agy.exact_model"], disabled: [] }
+        tools: { surface: "full", experimental: ["agy.exact_model"], disabled: [] }
       })
     });
     const modelHandler = modelOptIn["_requestHandlers"].get(LIST_TOOLS_METHOD);
@@ -122,14 +122,14 @@ describe("tool policy", () => {
     const continueOptIn = new Server({ name: "test", version: "0.1.0" }, { capabilities: { tools: {} } });
     registerTools(continueOptIn, {
       config: normalizeGatewayConfig({
-        tools: { experimental: ["agy.continue_session"], disabled: [] }
+        tools: { surface: "full", experimental: ["agy.continue_session"], disabled: [] }
       })
     });
     const continueHandler = continueOptIn["_requestHandlers"].get(LIST_TOOLS_METHOD);
     const continueResult = await continueHandler?.({ method: LIST_TOOLS_METHOD, params: {} }, {} as never);
     const continueAgy = continueResult?.tools.find(tool => tool.name === "agy_resume_conversation");
     expect(continueAgy?.inputSchema.properties).not.toHaveProperty("continue");
-    expect(continueAgy?.inputSchema.properties).not.toHaveProperty("model");
+    expect(continueAgy?.inputSchema.properties).toHaveProperty("model");
     expect(continueAgy?.inputSchema.properties).not.toHaveProperty("sandbox");
   });
 
@@ -141,7 +141,7 @@ describe("tool policy", () => {
     };
 
     const defaults = new Server({ name: "test", version: "0.1.0" }, { capabilities: { tools: {} } });
-    registerTools(defaults, { runner });
+    registerTools(defaults, { runner, config: normalizeGatewayConfig({ tools: { surface: "full" } }) });
     const defaultHandler = defaults["_requestHandlers"].get(CALL_TOOL_METHOD);
     const defaultModel = await defaultHandler?.({
       method: CALL_TOOL_METHOD,
@@ -155,7 +155,9 @@ describe("tool policy", () => {
       method: CALL_TOOL_METHOD,
       params: { name: "agy_request", arguments: { prompt: "x", sandbox: true } }
     }, {} as never);
-    for (const result of [defaultModel, defaultContinue, gatedSandbox]) {
+    expect(defaultModel?.isError).toBe(true);
+    expect(textPayload(defaultModel as never)).toMatchObject({ ok: false, code: "capability_unavailable" });
+    for (const result of [defaultContinue, gatedSandbox]) {
       expect(result?.isError).toBe(true);
       expect(textPayload(result as never)).toMatchObject({ ok: false, code: "unsupported_field" });
     }
@@ -165,7 +167,7 @@ describe("tool policy", () => {
     registerTools(exactModel, {
       runner,
       config: normalizeGatewayConfig({
-        tools: { experimental: ["agy.exact_model"], disabled: [] }
+        tools: { surface: "full", experimental: ["agy.exact_model"], disabled: [] }
       })
     });
     const exactHandler = exactModel["_requestHandlers"].get(CALL_TOOL_METHOD);
@@ -228,7 +230,7 @@ describe("tool policy", () => {
     const server = new Server({ name: "test", version: "0.1.0" }, { capabilities: { tools: {} } });
     registerTools(server, {
       config: normalizeGatewayConfig({
-        tools: { allowlist: ["provider_health"], disabled: [] }
+        tools: { surface: "full", allowlist: ["provider_health"], disabled: [] }
       })
     });
 
@@ -281,14 +283,43 @@ describe("tool policy", () => {
     });
     const defaultList = defaults["_requestHandlers"].get(LIST_TOOLS_METHOD);
     const defaultTools = await defaultList?.({ method: LIST_TOOLS_METHOD, params: {} }, {} as never);
-    expect(defaultTools?.tools.map(tool => tool.name)).not.toEqual(expect.arrayContaining(["route_plan", "job_list"]));
+    const defaultNames = defaultTools?.tools.map(tool => tool.name) ?? [];
+    expect([...defaultNames].sort()).toEqual([
+      "gateway_status",
+      "provider_models",
+      "agent_run",
+      "agent_continue",
+      "agent_sessions",
+      "agent_read",
+      "job_list",
+      "job_wait",
+      "job_status",
+      "job_result",
+      "job_cancel"
+    ].sort());
+    const defaultRun = defaultTools?.tools.find(tool => tool.name === "agent_run");
+    expect(defaultRun?.inputSchema.required).toEqual(["provider", "prompt"]);
+    expect(defaultRun?.inputSchema.properties).not.toHaveProperty("routingMode");
+    expect(defaultRun?.inputSchema.properties).not.toHaveProperty("modelPolicy");
 
     const defaultCall = defaults["_requestHandlers"].get(CALL_TOOL_METHOD);
-    for (const name of ["route_plan", "job_list"]) {
-      const result = await defaultCall?.({ method: CALL_TOOL_METHOD, params: { name, arguments: {} } }, {} as never);
-      expect(result?.isError).toBe(true);
-      expect(textPayload(result as never)).toMatchObject({ ok: false, code: "unsupported_field" });
+    for (const name of [
+      "route_plan",
+      "agent_fork",
+      "provider_health",
+      "codex_exec",
+      "grok_x_search",
+      "grok_generate_image",
+      "grok_generate_video"
+    ]) {
+      const rejected = await defaultCall?.({ method: CALL_TOOL_METHOD, params: { name, arguments: {} } }, {} as never);
+      expect(rejected?.isError).toBe(true);
+      expect(textPayload(rejected as never)).toMatchObject({ ok: false, code: "unsupported_field" });
     }
+
+    const defaultJobList = await defaultCall?.({ method: CALL_TOOL_METHOD, params: { name: "job_list", arguments: {} } }, {} as never);
+    expect(defaultJobList?.isError).toBe(true);
+    expect(textPayload(defaultJobList as never)).toMatchObject({ code: "capability_unavailable" });
     expect(defaultControlServices).not.toHaveBeenCalled();
 
     const fullControlServices = vi.fn(() => ({} as never));
@@ -316,6 +347,7 @@ describe("tool policy", () => {
     const server = new Server({ name: "test", version: "0.1.0" }, { capabilities: { tools: {} } });
     registerTools(server, {
       config: normalizeGatewayConfig({
+        tools: { surface: "full" },
         providers: {
           grok: { enabled: false }
         }
@@ -337,7 +369,7 @@ describe("tool policy", () => {
     const server = new Server({ name: "test", version: "0.1.0" }, { capabilities: { tools: {} } });
     registerTools(server, {
       config: normalizeGatewayConfig({
-        tools: { disabled: ["codex_exec"] }
+        tools: { surface: "full", disabled: ["codex_exec"] }
       })
     });
 
@@ -355,7 +387,7 @@ describe("tool policy", () => {
 
   it("rejects calls to unregistered gated and experimental facades before dispatch", async () => {
     const server = new Server({ name: "test", version: "0.1.0" }, { capabilities: { tools: {} } });
-    registerTools(server);
+    registerTools(server, { config: normalizeGatewayConfig({ tools: { surface: "full" } }) });
 
     const handler = server["_requestHandlers"].get(CALL_TOOL_METHOD);
     for (const [name, code] of [
@@ -376,6 +408,7 @@ describe("tool policy", () => {
     const server = new Server({ name: "test", version: "0.1.0" }, { capabilities: { tools: {} } });
     registerTools(server, {
       config: normalizeGatewayConfig({
+        tools: { surface: "full" },
         providers: {
           grok: { enabled: false }
         }
@@ -400,6 +433,7 @@ describe("tool policy", () => {
     const server = new Server({ name: "test", version: "0.1.0" }, { capabilities: { tools: {} } });
     registerTools(server, {
       config: normalizeGatewayConfig({
+        tools: { surface: "full" },
         providers: {
           grok: { enabled: false }
         }
@@ -424,6 +458,7 @@ describe("tool policy", () => {
     const server = new Server({ name: "test", version: "0.1.0" }, { capabilities: { tools: {} } });
     registerTools(server, {
       config: normalizeGatewayConfig({
+        tools: { surface: "full" },
         providers: {
           grok: { enabled: false }
         }
@@ -453,6 +488,7 @@ describe("tool policy", () => {
 
     const { server } = createGatewayServer({
       config: normalizeGatewayConfig({
+        tools: { surface: "full" },
         providers: {
           codex: { binary: "/custom/codex" }
         }

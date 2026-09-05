@@ -133,6 +133,10 @@ export interface ProviderPublicResult {
   operationId: string;
   text?: string;
   structured?: unknown;
+  /** Provider-reported local artifacts. Projection validates every path before surfacing it. */
+  files?: Array<{ path: string; mimeType?: string }>;
+  /** Provider-reported public links. Projection validates every URL before surfacing it. */
+  links?: string[];
   actualModel?: string;
   nativeSessionId?: string;
   warnings: readonly ProviderWarning[];

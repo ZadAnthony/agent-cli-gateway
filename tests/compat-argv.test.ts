@@ -71,6 +71,25 @@ describe("compatibility argvFor", () => {
     expect(argv).toEqual(expect.arrayContaining(["--reasoning-effort", "high"]));
   });
 
+  it("binds Grok's public schema and web-search controls to the native command", () => {
+    const schema = JSON.stringify({
+      type: "object",
+      additionalProperties: false,
+      properties: { answer: { type: "string" } },
+      required: ["answer"]
+    });
+    const argv = argvFor("grok", "return structured output", null, {
+      jsonSchema: schema,
+      disableWebSearch: true
+    });
+
+    expect(argv).toEqual(expect.arrayContaining([
+      "--output-format", "json",
+      "--json-schema", schema,
+      "--disable-web-search"
+    ]));
+  });
+
   it("keeps native search but isolates read-only Grok runs from ambient mutation tools", () => {
     const argv = argvFor("grok", "hi", null, {
       memory: "disabled",
@@ -80,13 +99,13 @@ describe("compatibility argvFor", () => {
       "--no-memory",
       "--no-subagents",
       "--disallowed-tools",
-      "Agent,run_terminal_cmd,search_replace",
+      "Agent,run_terminal_cmd,run_terminal_command,search_replace,write_file,write",
       "--deny",
       "MCPTool(*)"
     ]));
+    expect(argv).not.toContain("--permission-mode");
     expect(argv.join(",")).not.toContain("search_tool");
     expect(argv.join(",")).not.toContain("use_tool");
-    expect(argv).not.toContain("--permission-mode");
   });
 
   it("preserves requested native memory and resume subagent semantics for Grok", () => {
@@ -138,11 +157,35 @@ describe("compatibility argvFor", () => {
     expect(argv).toEqual(expect.arrayContaining(["--log-file", "/tmp/agy-capture.log"]));
   });
 
+  it("adds Agy's bypass flag only for the explicit full-access marker", () => {
+    const full = argvFor("agy", "hi", "Gemini 3.5 Flash (High)", {
+      effort: "high",
+      nativePermissions: "full_access",
+      resumeId: "agy-conversation-1",
+      logFile: "/tmp/agy-full-access.log"
+    });
+    expect(full).toEqual(expect.arrayContaining([
+      "--model", "Gemini 3.5 Flash (High)",
+      "--effort", "high",
+      "--mode", "accept-edits",
+      "--dangerously-skip-permissions",
+      "--conversation", "agy-conversation-1",
+      "--log-file", "/tmp/agy-full-access.log"
+    ]));
+
+    const externalWrite = argvFor("agy", "hi", null, { sideEffect: "external_write" });
+    expect(externalWrite).not.toContain("--dangerously-skip-permissions");
+    expect(argvFor("codex", "hi", null, { nativePermissions: "full_access" }))
+      .not.toContain("--dangerously-skip-permissions");
+  });
+
   it("extracts session ids from provider output", () => {
     expect(extractCompatSessionId("claude", '{"session_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}', ""))
       .toBe("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
-    expect(extractCompatSessionId("grok", '{"session_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}', ""))
+    expect(extractCompatSessionId("grok", '{"type":"end","session_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}', ""))
       .toBe("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+    expect(extractCompatSessionId("grok", '{"stopReason":"end_turn","sessionId":"bbbbbbbb-cccc-dddd-eeee-ffffffffffff"}', ""))
+      .toBe("bbbbbbbb-cccc-dddd-eeee-ffffffffffff");
     expect(extractCompatSessionId("codex", '{"thread_id":"thread-xyz"}', "")).toBe("thread-xyz");
     expect(extractCompatSessionId("agy", '{"conversationId":"conv-9"}', "")).toBe("conv-9");
     expect(

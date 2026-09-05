@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 
-import { defaultGatewayConfig, type NormalizedGatewayConfig } from "../config/schema.js";
+import {
+  defaultGatewayConfig,
+  isNodeTimerDelayMs,
+  type NormalizedGatewayConfig
+} from "../config/schema.js";
 import { CONTRACT_VERSION, type GatewayErrorCode, type ProviderId } from "../contracts/index.js";
 import type { BinaryIdentity } from "../discovery/types.js";
 import { computeExecutionConfigRevision } from "../jobs/bootstrap.js";
@@ -38,7 +42,7 @@ import { knownSecrets } from "../security/redact.js";
 import { isExactOperationInput } from "../tools/requestTools.js";
 import { assertDurableExternalProcessExecution, EphemeralContainmentError } from "./ephemeral.js";
 import type { DiscoveryDriverGeneration } from "./freshnessGeneration.js";
-import { sanitizeStructuredOutput } from "./resultProjection.js";
+import { sanitizeOutputReferences, sanitizeStructuredOutput } from "./resultProjection.js";
 
 export type ExecutionResponseMode = "sync" | "async";
 
@@ -51,6 +55,8 @@ export interface ExecutionCreateRequest {
   requestId: string;
   publicOperation: string;
   responseMode: ExecutionResponseMode;
+  /** Per-job provider execution budget. It becomes immutable once persisted. */
+  timeoutMs?: number;
   route: ExecutionRoute;
   arguments: Record<string, unknown>;
   policy: NormalizedExecutionPolicy;
@@ -145,20 +151,38 @@ export interface ExecutionServiceOptions {
   ): RouterPlanInput;
   driverBinding(candidate: RouteCandidate, generation?: DiscoveryDriverGeneration): ExecutionDriverBinding;
   config?: NormalizedGatewayConfig;
+  /** Production detached assembly uses this to reach the OS spawn barrier. */
+  handoffJob?: (jobId: string) => Promise<void>;
   waitForTerminal?: (job: DurableJobRecord) => Promise<DurableJobRecord>;
   requestId?: () => string;
   policyDenials?: PolicyDenialSink;
+  /** Optional one-shot cancellation applies only to this instance's sync job. */
+  signal?: AbortSignal;
 }
 
 export function executionContextManifestId(
   input: Pick<
     ExecutionCreateRequest,
-    "contextTransferMode" | "policy" | "sessionBinding" | "modelPolicy" | "requestedModel" | "effort"
+    "contextTransferMode" | "policy" | "sessionBinding" | "modelPolicy" | "requestedModel" | "effort" | "timeoutMs"
   >,
   executionCwd: string,
   boundArguments: Record<string, unknown>,
-  driverBinding: ExecutionDriverBinding
+  driverBinding: ExecutionDriverBinding,
+  executionMode: NormalizedGatewayConfig["executionMode"] = "strict"
 ): string {
+  // Ordinary jobs commit to the executable, not the availability of diagnostic
+  // probes. A recovered version or model-list probe must not invalidate work
+  // already queued for the same file. Strict execution retains the full proof.
+  const manifestBinding = executionMode === "compatibility" ? {
+    descriptorHash: driverBinding.descriptorHash,
+    binarySha256: driverBinding.binarySha256,
+    ...(driverBinding.binaryIdentity ? {
+      binaryIdentity: {
+        realpath: driverBinding.binaryIdentity.realpath,
+        sha256: driverBinding.binaryIdentity.sha256
+      }
+    } : {})
+  } : driverBinding;
   return immutableRequestHash({
     mode: input.contextTransferMode ?? "task_only",
     executionAccessProfile: input.policy,
@@ -168,11 +192,34 @@ export function executionContextManifestId(
     executionCwd,
     arguments: boundArguments,
     sessionBinding: input.sessionBinding ?? null,
-    driverBinding
+    ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+    driverBinding: manifestBinding
   });
 }
 
 const TERMINAL = new Set(["succeeded", "failed", "cancelled", "incompatible", "orphan_process_unknown"]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function executionTimeoutFromPayload(payload: unknown): number | undefined {
+  if (!isRecord(payload) || !isRecord(payload.executionLimits)) return undefined;
+  const timeoutMs = payload.executionLimits.timeoutMs;
+  return isNodeTimerDelayMs(timeoutMs) ? timeoutMs : undefined;
+}
+
+function resolvedExecutionTimeoutMs(input: ExecutionCreateRequest, config: NormalizedGatewayConfig): number {
+  const timeoutMs = input.timeoutMs ?? config.timeouts.requestMs;
+  if (!isNodeTimerDelayMs(timeoutMs)) {
+    throw new ExecutionServiceError(
+      "unsupported_field",
+      "validation",
+      "timeoutMs must be a positive safe integer within the Node timer range."
+    );
+  }
+  return timeoutMs;
+}
 
 const OPERATION_TO_TOOL = Object.freeze({
   "claude.request": "claude_request",
@@ -212,6 +259,7 @@ export function executionRequestHash(input: ExecutionCreateRequest): string {
     modelPolicy: input.modelPolicy,
     requestedModel: input.requestedModel ?? null,
     effort: input.effort ?? null,
+    ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
     contextTransferMode: input.contextTransferMode ?? "task_only",
     sessionBinding: input.sessionBinding ?? null,
     ambientCwd: process.cwd()
@@ -385,6 +433,7 @@ function terminalPublicValue(
     }
   }
   if (typeof payload.text === "string") value.text = payload.text;
+  Object.assign(value, sanitizeOutputReferences(payload.files, payload.links, knownSecrets([])));
   if (payload.structured !== undefined) {
     const spec = job.operationSpec && !Array.isArray(job.operationSpec) && typeof job.operationSpec === "object"
       ? job.operationSpec as Record<string, unknown>
@@ -444,6 +493,7 @@ export class ExecutionService {
     let trustedProvider: ProviderId | undefined;
     let trustedOperationId: string | undefined;
     try {
+      input = this.withProviderDefaults(input);
       if (isSensitiveExecutionGated(input.policy)) {
         throw new ExecutionServiceError(
           "capability_gated",
@@ -457,16 +507,12 @@ export class ExecutionService {
       if (input.responseMode === "async" && input.policy.gatewayPersistence !== "durable") {
         throw new ExecutionServiceError("persistence_required", "persistence", "Asynchronous execution requires durable persistence.", provider);
       }
-      if ((input.responseMode === "async" || input.policy.sideEffect !== "read_only") &&
-          !input.idempotencyKey) {
-        throw new ExecutionServiceError("idempotency_conflict", "validation", "This execution requires an idempotencyKey.", provider);
-      }
-
+      const executionTimeoutMs = resolvedExecutionTimeoutMs(input, this.config);
       const requestHash = executionRequestHash(input);
       if (input.route.mode === "agent" && input.route.requestHash !== requestHash) {
         throw new ExecutionServiceError("route_stale", "routing", "The Agent route request hash does not match the execution request.");
       }
-      const key = input.idempotencyKey ?? `sync-${randomUUID()}`;
+      const key = input.idempotencyKey ?? `request-${randomUUID()}`;
 
       const routing = this.options.routing(input, requestHash, generation);
       if (routing.requestHash !== requestHash || JSON.stringify(routing.policy) !== JSON.stringify(input.policy) ||
@@ -520,10 +566,9 @@ export class ExecutionService {
       const source = sourceCandidate(routing, selected);
       if (selected.provider === "agy") {
         const argumentModel = typeof input.arguments.model === "string" ? input.arguments.model : undefined;
-        if (argumentModel !== undefined &&
-            (input.modelPolicy !== "exact" || input.requestedModel !== argumentModel)) {
+        if (argumentModel !== undefined && input.requestedModel !== argumentModel) {
           throw new ExecutionServiceError(
-            "model_binding_unverifiable", "validation", "Antigravity model input is not bound to the exact route model.", selected.provider
+            "model_binding_unverifiable", "validation", "Antigravity model input disagrees with the requested model.", selected.provider
           );
         }
         // Strict mode keeps experimental opt-in; compatibility emits --model best-effort.
@@ -548,8 +593,14 @@ export class ExecutionService {
       const executionConfigRevision = computeExecutionConfigRevision(this.config);
       const driverBinding = this.options.driverBinding(selected, generation);
       assertExactSessionBinding(selected.operationId, selected.provider, boundArguments, input.sessionBinding, driverBinding);
-      const contextManifestId = executionContextManifestId(input, executionCwd, boundArguments, driverBinding);
-      const argumentDigest = boundOperationDigest(selected.provider, boundArguments, executionCwd, cwdIdentity);
+      const contextManifestId = executionContextManifestId(
+        { ...input, timeoutMs: executionTimeoutMs },
+        executionCwd,
+        boundArguments,
+        driverBinding,
+        this.config.executionMode
+      );
+      const argumentDigest = boundOperationDigest(selected.provider, boundArguments, executionCwd, cwdIdentity, input.sessionBinding);
       if (input.route.mode !== "agent") {
         const replay = this.options.repository.findIdempotent(key, requestHash);
         if (replay) {
@@ -560,7 +611,8 @@ export class ExecutionService {
               replaySpec.routerRevision !== this.options.router.routerRevision ||
               replaySpec.policyRevision !== routing.policyRevision ||
               replaySpec.executionConfigRevision !== executionConfigRevision ||
-              replaySpec.contextManifestId !== contextManifestId || replaySpec.argumentDigest !== argumentDigest) {
+              replaySpec.contextManifestId !== contextManifestId || replaySpec.argumentDigest !== argumentDigest ||
+              this.persistedExecutionTimeoutMs(replay) !== executionTimeoutMs) {
             throw new ExecutionServiceError(
               "idempotency_conflict", "job", "The idempotency key is bound to a different exact runtime."
             );
@@ -619,7 +671,7 @@ export class ExecutionService {
             contextTransferMode: input.contextTransferMode ?? "task_only",
             executionAccessProfile: JSON.parse(JSON.stringify(input.policy)) as Record<string, unknown>,
             gatewayPersistence: "durable",
-            sideEffect: source.operationRequirements.sideEffect,
+            sideEffect: input.policy.sideEffect,
             nativeFallbackControl: source.nativeFallbackControl,
             maturity: source.maturity
           },
@@ -630,10 +682,11 @@ export class ExecutionService {
             payload: {
               toolName,
               arguments: boundArguments,
+              executionLimits: { timeoutMs: executionTimeoutMs },
               ...(input.sessionBinding ? { sessionBinding: structuredClone(input.sessionBinding) } : {})
             },
             idempotencyKey: key,
-            locks: canonicalOperationLocks(selected.provider, boundArguments, cwdIdentity)
+            locks: canonicalOperationLocks(selected.provider, boundArguments, cwdIdentity, input.sessionBinding)
           }
         });
       } catch (error) {
@@ -648,7 +701,8 @@ export class ExecutionService {
                 replaySpec.policyRevision !== routing.policyRevision ||
                 replaySpec.contextManifestId !== contextManifestId ||
                 replaySpec.argumentDigest !== argumentDigest ||
-                replaySpec.executionConfigRevision !== executionConfigRevision) throw error;
+                replaySpec.executionConfigRevision !== executionConfigRevision ||
+                this.persistedExecutionTimeoutMs(concurrentReplay) !== executionTimeoutMs) throw error;
             return {
               job: concurrentReplay,
               provider: selected.provider,
@@ -683,18 +737,43 @@ export class ExecutionService {
     }
   }
 
+  private withProviderDefaults(input: ExecutionCreateRequest): ExecutionCreateRequest {
+    if (input.route.mode !== "manual") return input;
+    const freshSession = !input.sessionBinding && [
+      "claude.request", "claude.structured_request", "codex.request", "grok.request", "agy.request"
+    ].includes(input.route.operationId);
+    const configured = freshSession ? this.config.providers[input.route.provider] : undefined;
+    const argumentModel = typeof input.arguments.model === "string" ? input.arguments.model : undefined;
+    const argumentEffort = typeof input.arguments.effort === "string" ? input.arguments.effort : undefined;
+    if (input.requestedModel && argumentModel && input.requestedModel !== argumentModel) {
+      throw new ExecutionServiceError("unsupported_field", "validation", "Conflicting model parameters.", input.route.provider);
+    }
+    const requestedModel = input.requestedModel ?? argumentModel ?? configured?.model;
+    const effort = input.effort ?? argumentEffort ?? configured?.effort;
+    return {
+      ...input,
+      ...(requestedModel ? { requestedModel } : {}),
+      ...(effort ? { effort } : {})
+    };
+  }
+
+  private persistedExecutionTimeoutMs(job: DurableJobRecord): number | undefined {
+    return executionTimeoutFromPayload(this.options.repository.executionEnvelope(job.jobId).payload);
+  }
+
   async execute(input: ExecutionCreateRequest): Promise<ExecutionCanonicalResult> {
-    let binding: ExecutionJobBinding;
+    let binding: ExecutionJobBinding | undefined;
     try {
       const generation = await this.options.acquireFreshness?.(input);
       binding = this.createJob(input, generation);
+      await this.options.handoffJob?.(binding.job.jobId);
     } catch (error) {
-      const failure = serviceError(error);
+      const failure = serviceError(error, binding?.provider);
       return {
         contractVersion: CONTRACT_VERSION,
         requestId: input.requestId,
         operation: input.publicOperation,
-        ...(failure.provider ? { provider: failure.provider } : {}),
+        ...(failure.provider ?? binding?.provider ? { provider: failure.provider ?? binding?.provider } : {}),
         ok: false,
         code: failure.code,
         phase: failure.phase,
@@ -705,6 +784,7 @@ export class ExecutionService {
         artifact: null
       };
     }
+    if (!binding) throw new Error("execution job binding was not created");
     if (input.responseMode === "async") {
       return {
         contractVersion: CONTRACT_VERSION,
@@ -717,23 +797,21 @@ export class ExecutionService {
       };
     }
     let terminal: DurableJobRecord;
+    const cancel = (): void => {
+      this.options.repository.requestCancellationById(binding.job.jobId);
+    };
+    this.options.signal?.addEventListener("abort", cancel, { once: true });
     try {
+      if (this.options.signal?.aborted) cancel();
       terminal = await (this.options.waitForTerminal?.(binding.job) ?? this.waitForTerminal(binding.job));
     } catch (error) {
       const failure = serviceError(error, binding.provider);
       let timeoutDetails: Record<string, unknown> | undefined;
       if (failure.code === "timeout") {
-        let state = this.options.repository.get(binding.job.jobId)?.state ?? binding.job.state;
-        try {
-          // Sync callers must not time out while leaving the detached durable
-          // worker authorized to continue. The worker observes `cancelling`
-          // through its heartbeat monitor and aborts the owned provider group.
-          state = this.options.repository.requestCancellationById(binding.job.jobId).state;
-        } catch {
-          // Preserve the canonical timeout. Cancellation state remains
-          // inspectable/reconcilable through the durable job repository.
-          state = this.options.repository.get(binding.job.jobId)?.state ?? state;
-        }
+        // A synchronous observation deadline never changes the durable job's
+        // authority. Explicit caller aborts remain the only sync cancellation
+        // path; job_result/job_wait can observe this job afterwards.
+        const state = this.options.repository.get(binding.job.jobId)?.state ?? binding.job.state;
         timeoutDetails = {
           jobId: binding.job.jobId,
           state,
@@ -756,6 +834,8 @@ export class ExecutionService {
         ...(timeoutDetails ? { details: timeoutDetails } : {}),
         artifact: null
       };
+    } finally {
+      this.options.signal?.removeEventListener("abort", cancel);
     }
     if (terminal.state === "succeeded") {
       let projection: ReturnType<typeof terminalPublicValue>;
@@ -791,7 +871,8 @@ export class ExecutionService {
     const stored = terminal.result && !Array.isArray(terminal.result) && typeof terminal.result === "object"
       ? terminal.result as Record<string, unknown>
       : undefined;
-    const code = typeof stored?.code === "string" ? stored.code as GatewayErrorCode : "provider_failure";
+    const code = terminal.state === "cancelled" ? "cancelled"
+      : typeof stored?.code === "string" ? stored.code as GatewayErrorCode : "provider_failure";
     const storedFailureDetails = stored?.details && !Array.isArray(stored.details) &&
       typeof stored.details === "object"
       ? stored.details as Record<string, unknown>
@@ -852,10 +933,12 @@ export class ExecutionService {
 
   private async waitForTerminal(job: DurableJobRecord): Promise<DurableJobRecord> {
     let current = job;
+    const executionTimeoutMs = this.persistedExecutionTimeoutMs(job) ?? this.config.timeouts.requestMs;
     let phase: "queue" | "execution" =
       current.state === "running" || current.state === "cancelling" ? "execution" : "queue";
-    let deadline = Date.now() + this.config.timeouts.requestMs +
-      (phase === "execution" ? this.config.timeouts.idleMs : 0);
+    let deadline = Date.now() + (phase === "execution"
+      ? executionTimeoutMs + this.config.timeouts.idleMs
+      : this.config.timeouts.requestMs);
     let pollMs = 25;
     while (true) {
       const now = Date.now();
@@ -882,7 +965,7 @@ export class ExecutionService {
         // Queueing and provider execution are distinct budgets. The settlement
         // allowance lets the worker persist the provider's typed timeout after
         // its owned process group has closed.
-        deadline = Date.now() + this.config.timeouts.requestMs + this.config.timeouts.idleMs;
+        deadline = Date.now() + executionTimeoutMs + this.config.timeouts.idleMs;
       }
     }
   }

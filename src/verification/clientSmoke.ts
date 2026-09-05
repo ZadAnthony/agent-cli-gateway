@@ -1,20 +1,36 @@
 import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
 import { appendFile, readFile, realpath, stat } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import { normalizeGatewayConfig } from "../config/schema.js";
 import type { BinaryIdentity, DiscoverySnapshot, ProviderDiscovery } from "../discovery/types.js";
+import { runInternalDurableWorkerForTest } from "../execution/internalWorkerRuntime.js";
+import { EventRepository } from "../events/repository.js";
+import { computeJobPolicyRevision } from "../jobs/bootstrap.js";
+import { JobRepository } from "../jobs/repository.js";
 import { PROVIDER_ADAPTER_REVISION } from "../jobs/runtimeRevisions.js";
+import type { WorkerSpawnRequest } from "../jobs/types.js";
 import { driverEnforcementMatrix } from "../policy/enforcementMatrix.js";
 import { runOwnedProcess } from "../process/runner.js";
 import type { ProviderDriver } from "../providers/drivers/types.js";
 import { createGatewayServer, type ExecutionBoundProviderSpec } from "../server.js";
+import { SessionRepository } from "../sessions/repository.js";
+import { SessionService } from "../sessions/service.js";
+import { StateStore } from "../state/store.js";
 import type { ProviderId, PreparedCommand } from "../types.js";
+import { VerifiedDriverCatalog } from "../execution/verifiedDriverCatalog.js";
 
 export const CLIENT_SMOKE_SERVER_ENV = "AGENT_CLI_GATEWAY_CLIENT_SMOKE_SERVER";
+const CLIENT_SMOKE_WORKER_ENV = "AGENT_CLI_GATEWAY_CLIENT_SMOKE_WORKER";
+const CLIENT_SMOKE_WORKER_JOB_ENV = "AGENT_CLI_GATEWAY_CLIENT_SMOKE_WORKER_JOB";
+const CLIENT_SMOKE_WORKER_FENCE_ENV = "AGENT_CLI_GATEWAY_CLIENT_SMOKE_WORKER_FENCE";
+const CLIENT_SMOKE_RENDEZVOUS_ENV = "AGENT_CLI_GATEWAY_SMOKE_RENDEZVOUS";
 
 export interface ClientConfigurationProfile {
   client: "claude_code" | "claude_desktop" | "codex";
@@ -133,6 +149,20 @@ async function appendLedger(ledgerPath: string, value: Record<string, unknown>):
   await appendFile(ledgerPath, `${JSON.stringify(value)}\n`, "utf8");
 }
 
+async function waitForRendezvous(path: string, signal: AbortSignal): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    if (signal.aborted) throw new Error("client_smoke_rendezvous_cancelled");
+    try {
+      await readFile(path, "utf8");
+      return;
+    } catch {
+      await delay(10);
+    }
+  }
+  throw new Error("client_smoke_rendezvous_timeout");
+}
+
 function preparedPrompt(command: PreparedCommand): string {
   const prompt = command.argv[2];
   if (!prompt) throw new Error("client_smoke_prompt_missing");
@@ -143,7 +173,8 @@ function smokeDriver(
   provider: "claude" | "codex" | "agy",
   binarySha256: string,
   ledgerPath: string,
-  config: ReturnType<typeof normalizeGatewayConfig>
+  config: ReturnType<typeof normalizeGatewayConfig>,
+  rendezvousPath: string | undefined
 ): ProviderDriver {
   const isAgy = provider === "agy";
   const isCodex = provider === "codex";
@@ -216,6 +247,7 @@ function smokeDriver(
       if (!processHost) throw new Error("client_smoke_process_host_required");
       const key = preparedPrompt(invocation.command);
       await appendLedger(ledgerPath, { phase: "start", key, provider, pid: process.pid, at: Date.now() });
+      if (rendezvousPath) await waitForRendezvous(rendezvousPath, signal);
       const completed = await runOwnedProcess(invocation.command, processHost.processOptions(signal));
       if (completed.exitCode !== 0 || !completed.termination.closeConfirmed) {
         throw new Error("client_smoke_owned_process_failed");
@@ -236,13 +268,24 @@ function smokeDriver(
   };
 }
 
-async function runClientSmokeServer(): Promise<void> {
+interface SmokeRuntimeFixture {
+  readonly stateBaseDir: string;
+  readonly ledgerPath: string;
+  readonly workspaceIdentity: string;
+  readonly config: ReturnType<typeof normalizeGatewayConfig>;
+  readonly snapshot: DiscoverySnapshot;
+  readonly drivers: readonly ProviderDriver[];
+}
+
+async function smokeRuntimeFixture(): Promise<SmokeRuntimeFixture> {
   const stateBaseDir = process.env.AGENT_CLI_GATEWAY_SMOKE_STATE_DIR;
   const ledgerPath = process.env.AGENT_CLI_GATEWAY_SMOKE_LEDGER;
   const cwd = process.env.AGENT_CLI_GATEWAY_SMOKE_CWD;
   if (!stateBaseDir || !ledgerPath || !cwd) {
     throw new Error("client_smoke_environment_incomplete");
   }
+  const workspaceCwd = await realpath(cwd);
+  const workspaceIdentity = `sha256:${createHash("sha256").update(workspaceCwd, "utf8").digest("hex")}`;
   const executable = await realpath(process.execPath);
   const [binaryContents, binaryMetadata] = await Promise.all([readFile(executable), stat(executable)]);
   const binarySha256 = createHash("sha256").update(binaryContents).digest("hex");
@@ -264,29 +307,113 @@ async function runClientSmokeServer(): Promise<void> {
     }
   };
   const config = normalizeGatewayConfig({
-      version: 2,
-      stateBaseDir,
-      // This shared-process fixture exercises advanced facades including
-      // agent_fork; make that test-only surface choice explicit.
-      tools: { surface: "full" },
-      providers: {
-        claude: { binary: process.execPath },
-        codex: { binary: process.execPath },
-        grok: { binary: process.execPath },
-        agy: { binary: process.execPath }
+    version: 2,
+    stateBaseDir,
+    // This shared-process fixture exercises advanced facades including
+    // agent_fork; make that test-only surface choice explicit.
+    tools: { surface: "full" },
+    providers: {
+      claude: { binary: process.execPath },
+      codex: { binary: process.execPath },
+      grok: { binary: process.execPath },
+      agy: { binary: process.execPath }
+    }
+  });
+  const rendezvousPath = process.env[CLIENT_SMOKE_RENDEZVOUS_ENV];
+  return {
+    stateBaseDir,
+    ledgerPath,
+    workspaceIdentity,
+    config,
+    snapshot,
+    drivers: [
+      smokeDriver("claude", binarySha256, ledgerPath, config, rendezvousPath),
+      smokeDriver("codex", binarySha256, ledgerPath, config, rendezvousPath),
+      smokeDriver("agy", binarySha256, ledgerPath, config, rendezvousPath)
+    ]
+  };
+}
+
+/**
+ * The ordinary server keeps a detached handoff boundary. This fixture needs
+ * its injected drivers on the other side of that boundary, so it starts the
+ * existing test worker assembly in a tracked child process instead of falling
+ * back to the server's synchronous injected-driver seam.
+ */
+async function spawnSmokeWorker(request: WorkerSpawnRequest): Promise<void> {
+  const modulePath = fileURLToPath(import.meta.url);
+  const checkout = join(dirname(modulePath), "..", "..");
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(process.execPath, ["--import", "tsx", modulePath], {
+      cwd: checkout,
+      detached: false,
+      stdio: "ignore",
+      env: {
+        ...process.env,
+        ...request.env,
+        [CLIENT_SMOKE_WORKER_ENV]: "1",
+        [CLIENT_SMOKE_WORKER_JOB_ENV]: request.jobId,
+        [CLIENT_SMOKE_WORKER_FENCE_ENV]: String(request.fence)
       }
     });
+    const onError = (error: Error) => reject(error);
+    child.once("error", onError);
+    child.once("spawn", () => {
+      child.off("error", onError);
+      // Keep the child referenced: fixture server shutdown waits for any
+      // handed-off test turn to close instead of orphaning it.
+      child.on("error", () => undefined);
+      resolve();
+    });
+  });
+}
+
+async function runClientSmokeWorker(): Promise<void> {
+  const jobId = process.env[CLIENT_SMOKE_WORKER_JOB_ENV];
+  const fence = Number(process.env[CLIENT_SMOKE_WORKER_FENCE_ENV]);
+  if (!jobId || !Number.isSafeInteger(fence) || fence < 1) {
+    throw new Error("client_smoke_worker_arguments_invalid");
+  }
+  const fixture = await smokeRuntimeFixture();
+  const store = StateStore.open({
+    path: join(fixture.stateBaseDir, "state.sqlite"),
+    backupDirectory: join(fixture.stateBaseDir, "backups")
+  });
+  try {
+    const repository = new JobRepository(store);
+    const catalog = new VerifiedDriverCatalog({
+      config: fixture.config,
+      resolveDrivers: () => fixture.drivers
+    });
+    await catalog.verify(fixture.snapshot);
+    await runInternalDurableWorkerForTest({
+      jobId,
+      fence,
+      config: fixture.config,
+      policyRevision: computeJobPolicyRevision(fixture.config),
+      repository,
+      ownerId: `client-smoke-worker:${process.pid}`
+    }, {
+      discovery: { current: () => fixture.snapshot },
+      catalog,
+      sessionService: new SessionService(new SessionRepository(store)),
+      eventRepository: new EventRepository(store)
+    });
+  } finally {
+    store.close();
+  }
+}
+
+async function runClientSmokeServer(): Promise<void> {
+  const fixture = await smokeRuntimeFixture();
   const runtime = createGatewayServer({
-    config,
+    config: fixture.config,
     discovery: {
-      startup: async () => snapshot,
-      current: () => snapshot
+      startup: async () => fixture.snapshot,
+      current: () => fixture.snapshot
     } as never,
-    executionDrivers: [
-      smokeDriver("claude", binarySha256, ledgerPath, config),
-      smokeDriver("codex", binarySha256, ledgerPath, config),
-      smokeDriver("agy", binarySha256, ledgerPath, config)
-    ]
+    executionDrivers: fixture.drivers,
+    workerSpawner: spawnSmokeWorker
   });
   await runtime.startup();
   if (!runtime.sessionService?.get("task18-smoke-agy-session")) {
@@ -296,7 +423,32 @@ async function runClientSmokeServer(): Promise<void> {
       nativeConversationId: "task18-shared-native-conversation",
       nativeIdentityVerified: true,
       driverId: "agy.headless",
-      workspaceIdentity: "task18-smoke-workspace",
+      workspaceIdentity: fixture.workspaceIdentity,
+      modelPolicy: "provider_default",
+      requestedModel: null,
+      actualModel: null,
+      effort: null,
+      executionAccessProfile: {
+        workspaceScope: "workspace",
+        memory: "native",
+        sandboxStrength: "none",
+        sideEffect: "external_write"
+      },
+      policyRevision: "task18-smoke-policy",
+      providerFingerprint: "agy.headless-task18-smoke-descriptor",
+      contextManifestId: "task18-smoke-context",
+      sensitivity: "internal",
+      origin: "known_native"
+    });
+  }
+  if (!runtime.sessionService?.get("task18-smoke-agy-alias-session")) {
+    runtime.sessionService?.create({
+      gatewaySessionId: "task18-smoke-agy-alias-session",
+      provider: "agy",
+      nativeConversationId: "task18-shared-native-conversation",
+      nativeIdentityVerified: true,
+      driverId: "agy.headless",
+      workspaceIdentity: fixture.workspaceIdentity,
       modelPolicy: "provider_default",
       requestedModel: null,
       actualModel: null,
@@ -321,7 +473,7 @@ async function runClientSmokeServer(): Promise<void> {
       nativeConversationId: "task18-shared-native-conversation",
       nativeIdentityVerified: true,
       driverId: "codex.exec_review",
-      workspaceIdentity: "task18-smoke-workspace",
+      workspaceIdentity: fixture.workspaceIdentity,
       modelPolicy: "provider_default",
       requestedModel: null,
       actualModel: null,
@@ -342,7 +494,12 @@ async function runClientSmokeServer(): Promise<void> {
   await runtime.server.connect(new StdioServerTransport());
 }
 
-if (process.env[CLIENT_SMOKE_SERVER_ENV] === "1") {
+if (process.env[CLIENT_SMOKE_WORKER_ENV] === "1") {
+  runClientSmokeWorker().catch(error => {
+    process.stderr.write(`${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+    process.exitCode = 1;
+  });
+} else if (process.env[CLIENT_SMOKE_SERVER_ENV] === "1") {
   runClientSmokeServer().catch(error => {
     process.stderr.write(`${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
     process.exitCode = 1;

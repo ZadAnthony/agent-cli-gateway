@@ -90,6 +90,28 @@ describe("SessionService continuation semantics", () => {
     }
   });
 
+  it("serializes Gateway aliases that share one provider-native conversation", () => {
+    const fixture = openFixtureStateStore();
+    try {
+      const service = new SessionService(new SessionRepository(fixture.store));
+      const original = service.create(session({ gatewaySessionId: "agy-native-original" }));
+      const alias = service.create(session({
+        gatewaySessionId: "agy-native-alias",
+        workspaceIdentity: WORKSPACE_B
+      }));
+
+      const lease = service.beginContinuation(original.gatewaySessionId);
+      expect(() => service.beginContinuation(alias.gatewaySessionId))
+        .toThrowError(expect.objectContaining({ code: "session_busy" }));
+      expect(service.endContinuation(lease)).toBe(true);
+      const aliasLease = service.beginContinuation(alias.gatewaySessionId);
+      expect(aliasLease.session.gatewaySessionId).toBe(alias.gatewaySessionId);
+      expect(service.endContinuation(aliasLease)).toBe(true);
+    } finally {
+      fixture.close();
+    }
+  });
+
   it("never changes provider in place and creates cross-provider handoff as a new session", () => {
     const fixture = openFixtureStateStore();
     try {

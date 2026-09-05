@@ -317,8 +317,10 @@ function trustedModelBinding(value: GrokRouteModelBinding): GrokRouteModelBindin
   const hasRequested = Object.hasOwn(source, "requestedModel");
   exactFields(source, ["modelPolicy", ...(hasRequested ? ["requestedModel"] : [])], "trusted Grok model binding");
   if (source.modelPolicy === "provider_default") {
-    if (hasRequested) return fail("capability_drift", "provider-default model binding cannot name a requested model");
-    return Object.freeze({ modelPolicy: "provider_default" });
+    return Object.freeze({
+      modelPolicy: "provider_default",
+      ...(hasRequested ? { requestedModel: safe(source.requestedModel, "trusted requested model", 256) } : {})
+    });
   }
   if (source.modelPolicy !== "exact") return fail("capability_drift", "trusted Grok model policy is invalid");
   return Object.freeze({ modelPolicy: "exact", requestedModel: safe(source.requestedModel, "trusted requested model", 256) });
@@ -336,7 +338,7 @@ function commandFor(
   forcedTool?: string
 ): PreparedCommand {
   const argv = ["-p", naturalText(input.prompt, "prompt", 10 * 1024 * 1024), "--output-format", "streaming-json"];
-  if (input.modelPolicy === "exact") argv.push("--model", safe(input.requestedModel, "requested model", 256));
+  if (input.requestedModel !== undefined) argv.push("--model", safe(input.requestedModel, "requested model", 256));
   if (validatedSchema !== undefined) argv.push("--json-schema", validatedSchema.serialized);
   if (session.action === "fresh") {
     if (session.gatewayCreatedId) argv.push("--session-id", session.gatewayCreatedId);

@@ -1205,14 +1205,35 @@ describe("Codex app-server subset", () => {
 
   it.each([
     "codex_app_server/0.142.5",
-    "other-client/0.146.0 (Mac OS fixture; arm64)",
-    "agent-cli-gateway/0.147.0 (Mac OS fixture; arm64) dumb (agent-cli-gateway; 1.0)"
+    "other-client/0.153.4 (Mac OS fixture; arm64)",
+    "agent-cli-gateway/not-a-semver (Mac OS fixture; arm64) dumb (agent-cli-gateway; 1.0)"
   ])("rejects compatibility user agent %s before thread/start", async userAgent => {
     const lifecycle = lifecycleTurnExecutor({ userAgent }, COMPAT_CODEX_APP_SERVER_0146);
     await expect(lifecycle.executor.execute(appTurnInput(), appTurnContext()))
       .rejects.toMatchObject({ code: "capability_drift" });
     expect(lifecycle.calls).toEqual([]);
     expect(lifecycle.close).toHaveBeenCalledOnce();
+  });
+
+  it("accepts a newer compatibility client semver and validates the actual turn RPC", async () => {
+    const lifecycle = lifecycleTurnExecutor({
+      userAgent: "agent-cli-gateway/0.153.4 (Mac OS fixture; arm64) dumb (agent-cli-gateway; 1.0)"
+    }, COMPAT_CODEX_APP_SERVER_0146);
+    await expect(lifecycle.executor.execute(appTurnInput({ ephemeral: false }), appTurnContext())).resolves.toMatchObject({
+      text: "done",
+      actualModel: "gpt-5.4",
+      nativeSessionId: "thread-1"
+    });
+    expect(lifecycle.calls.map(call => call.method)).toEqual(["thread/start", "turn/start"]);
+  });
+
+  it("retains strict app-server release equality", async () => {
+    const lifecycle = lifecycleTurnExecutor({
+      userAgent: "codex_app_server/0.153.4"
+    }, STRICT_CODEX_APP_SERVER_01425);
+    await expect(lifecycle.executor.execute(appTurnInput(), appTurnContext()))
+      .rejects.toMatchObject({ code: "capability_drift" });
+    expect(lifecycle.calls).toEqual([]);
   });
 
   it("proves exact model and continuation identity inside the app-server executor", async () => {
@@ -1314,7 +1335,7 @@ describe("Codex app-server subset", () => {
     });
   });
 
-  it("requires the operation-scoped workspace settings proof and binds its roots", async () => {
+  it("accepts a completed compatibility workspace-write turn without a settings notification and validates one when emitted", async () => {
     const roots = ["/fixture/workspace", "/fixture/write-root"];
     const frames = [
       { method: "turn/started", params: { threadId: "thread-1", turn: { id: "turn-1", items: [], status: "inProgress" } } },
@@ -1331,6 +1352,18 @@ describe("Codex app-server subset", () => {
       { method: "item/agentMessage/delta", params: { itemId: "message-1", threadId: "thread-1", turnId: "turn-1", delta: "done" } },
       { method: "turn/completed", params: { threadId: "thread-1", turn: { id: "turn-1", items: [], status: "completed" } } }
     ];
+
+    const withoutSettings = lifecycleTurnExecutor({
+      frames: frames.filter(frame => frame.method !== "thread/settings/updated"),
+      workspaceRoots: roots
+    }, COMPAT_CODEX_APP_SERVER_0146);
+    await expect(withoutSettings.executor.execute(appTurnInput({
+      sandbox: { mode: "workspace_write", networkAccess: false, writableRoots: roots }
+    }), appTurnContext())).resolves.toMatchObject({ text: "done" });
+    expect(withoutSettings.calls[1]?.params).toMatchObject({
+      sandboxPolicy: { type: "workspaceWrite", networkAccess: false, writableRoots: roots }
+    });
+
     const lifecycle = lifecycleTurnExecutor({ frames, workspaceRoots: roots }, COMPAT_CODEX_APP_SERVER_0146);
     await expect(lifecycle.executor.execute(appTurnInput({
       sandbox: { mode: "workspace_write", networkAccess: false, writableRoots: roots }

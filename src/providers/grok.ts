@@ -171,16 +171,18 @@ export function preselectGrokV1DriverId(
 ): "grok.acp" | "grok.headless" {
   const requestedModel = input.requestedModel?.trim();
   if (input.modelPolicy === "exact" && !requestedModel) throw new Error("model_binding_unverifiable: exact model is missing");
-  if (input.modelPolicy === "provider_default" && requestedModel) {
-    throw new Error("model_binding_unverifiable: provider-default route cannot name a model");
-  }
   const acpDescriptor = options.acp === undefined
     ? undefined
     : createGrokAcpDescriptor(options.acp.evidence);
   const acpOperation = acpDescriptor?.operations.find(operation => operation.operationId === input.operationId);
   const acpEligible = options.acp !== undefined && GROK_ACP_PRESELECTABLE.has(input.operationId) &&
     acpOperation?.disposition === "exposed" &&
-    (input.modelPolicy === "provider_default" || requestedModel === options.acp.evidence.modelState.currentModelId);
+    // ACP cannot select a model per turn. A provider-default selection
+    // preference therefore uses headless when one was requested, instead of
+    // silently ignoring it on ACP.
+    (input.modelPolicy === "provider_default"
+      ? !requestedModel
+      : requestedModel === options.acp.evidence.modelState.currentModelId);
   if (acpEligible) return "grok.acp";
   const headlessDescriptor = options.headless === undefined
     ? undefined

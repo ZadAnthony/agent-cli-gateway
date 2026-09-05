@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import { FileDiscoveryCache, MemoryDiscoveryCache } from "../src/discovery/cache.js";
 import { DiscoveryManager } from "../src/discovery/manager.js";
 import {
+  availableModelsForProvider,
   UnavailableNativeControlProbe,
   type NativeControlProbe,
   type ProbeEvidence
@@ -221,6 +222,14 @@ describe("deterministic discovery", () => {
       requestedModel: "eligible",
       requestEligibility: "eligible"
     });
+  });
+
+  it("exposes model catalogs as an advisory helper without requiring a snapshot", async () => {
+    const snapshot = await fixtureDiscoveryManager(fixtureRunner()).startup();
+
+    expect(availableModelsForProvider(snapshot, "grok"))
+      .toBe(snapshot.providers.grok.models);
+    expect(availableModelsForProvider(undefined, "grok")).toEqual([]);
   });
 
   it("accepts only canonical Claude model ids for exact execution attempts", async () => {

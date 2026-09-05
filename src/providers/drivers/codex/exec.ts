@@ -272,9 +272,6 @@ function validateForkInput(input: CodexForkInput): void {
   if (input.modelPolicy === "exact" && input.requestedModel === undefined) {
     return fail("model_binding_unverifiable", "Codex fork exact model is missing");
   }
-  if (input.modelPolicy === "provider_default" && input.requestedModel !== undefined) {
-    return fail("model_binding_unverifiable", "Codex provider-default fork cannot name a model");
-  }
 }
 
 function validateExecInput(input: CodexExecInput): void {
@@ -340,7 +337,7 @@ export function buildCodexExecCommand(input: CodexExecInput, options: CodexExecC
   const argv = input.session.action === "fresh"
     ? ["exec", "--json"]
     : ["exec", "resume", input.session.verifiedNativeThreadId, "--json"];
-  if (input.modelPolicy === "exact") argv.push("--model", token(input.requestedModel ?? "", "requested model", 512));
+  if (input.requestedModel !== undefined) argv.push("--model", token(input.requestedModel, "requested model", 512));
   argv.push("--sandbox", input.sandboxMode, "-C", cwd);
   if (input.structuredSchemaPath !== undefined) argv.push("--output-schema", input.structuredSchemaPath);
   for (const directory of uniqueTokens(input.addDirs, "additional directory")) argv.push("--add-dir", directory);

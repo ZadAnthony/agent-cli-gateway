@@ -1,6 +1,7 @@
-import { mkdir, readFile, rm, mkdtemp } from "node:fs/promises";
+import { mkdir, readFile, rm, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -24,7 +25,8 @@ async function connectClient(
   name: string,
   sharedDirectory: string,
   ledgerPath: string,
-  serverCwd: string
+  serverCwd: string,
+  rendezvousPath?: string
 ): Promise<Client> {
   const transport = new StdioClientTransport({
     command: tsxPath,
@@ -35,7 +37,8 @@ async function connectClient(
       [CLIENT_SMOKE_SERVER_ENV]: "1",
       AGENT_CLI_GATEWAY_SMOKE_STATE_DIR: join(sharedDirectory, "state"),
       AGENT_CLI_GATEWAY_SMOKE_LEDGER: ledgerPath,
-      AGENT_CLI_GATEWAY_SMOKE_CWD: serverCwd
+      AGENT_CLI_GATEWAY_SMOKE_CWD: serverCwd,
+      ...(rendezvousPath ? { AGENT_CLI_GATEWAY_SMOKE_RENDEZVOUS: rendezvousPath } : {})
     },
     stderr: "pipe"
   });
@@ -87,6 +90,24 @@ async function records(path: string): Promise<LedgerRecord[]> {
     .map(line => JSON.parse(line) as LedgerRecord);
 }
 
+async function waitForLedger(
+  path: string,
+  predicate: (values: LedgerRecord[]) => boolean,
+  timeoutMs = 10_000
+): Promise<LedgerRecord[]> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const value = await records(path);
+      if (predicate(value)) return value;
+    } catch {
+      // The first worker has not opened the append-only ledger yet.
+    }
+    await delay(10);
+  }
+  throw new Error("client_smoke_ledger_timeout");
+}
+
 function expectSerialized(input: LedgerRecord[], keys: readonly string[]): void {
   expect(input.filter(record => keys.includes(record.key)).map(record => `${record.phase}:${record.key}`)).toEqual([
     expect.stringMatching(/^start:/u),
@@ -94,6 +115,13 @@ function expectSerialized(input: LedgerRecord[], keys: readonly string[]): void 
     expect.stringMatching(/^start:/u),
     expect.stringMatching(/^end:/u)
   ]);
+}
+
+function expectConcurrentStarts(input: LedgerRecord[], keys: readonly string[]): void {
+  const relevant = input.filter(record => keys.includes(record.key));
+  expect(relevant.filter(record => record.phase === "start").map(record => record.key))
+    .toEqual(expect.arrayContaining([...keys]));
+  expect(relevant.filter(record => record.phase === "end")).toHaveLength(0);
 }
 
 function jobId(result: Awaited<ReturnType<Client["callTool"]>>): string {
@@ -135,41 +163,46 @@ describe("two independent stdio clients sharing SQLite", () => {
     }
   }, 60_000);
 
-  it("isolates the provider lock with different cwd identities", async () => {
+  it("runs independent fresh turns concurrently in one provider workspace", async () => {
     const directory = await mkdtemp(join(tmpdir(), "gateway-two-client-provider-"));
-    const cwdA = join(directory, "workspace-a");
-    const cwdB = join(directory, "workspace-b");
+    const cwd = join(directory, "workspace");
     const ledger = join(directory, "ledger.jsonl");
-    await Promise.all([mkdir(cwdA), mkdir(cwdB)]);
+    const rendezvous = join(directory, "release");
+    await Promise.all([mkdir(cwd), writeFile(ledger, "", "utf8")]);
     try {
-      const first = await connectClient("task18-provider-a", directory, ledger, cwdA);
-      const second = await connectClient("task18-provider-b", directory, ledger, cwdB);
+      const first = await connectClient("task18-provider-a", directory, ledger, cwd, rendezvous);
+      const second = await connectClient("task18-provider-b", directory, ledger, cwd, rendezvous);
       const [left, right] = await Promise.all([
         first.callTool({ name: "agent_run", arguments: asyncRun({
           provider: "codex", operationId: "codex.request", idempotencyKey: "provider-a",
-          prompt: "provider lock a", workingDir: cwdA
+          prompt: "provider lock a", workingDir: cwd
         }) }),
         second.callTool({ name: "agent_run", arguments: asyncRun({
           provider: "codex", operationId: "codex.request", idempotencyKey: "provider-b",
-          prompt: "provider lock b", workingDir: cwdB
+          prompt: "provider lock b", workingDir: cwd
         }) })
       ]);
+      expectConcurrentStarts(await waitForLedger(
+        ledger,
+        value => value.filter(record => record.phase === "start").length === 2
+      ), ["provider lock a", "provider lock b"]);
+      await writeFile(rendezvous, "release", "utf8");
       await terminalPair(first, second, jobId(left), jobId(right));
-      expectSerialized(await records(ledger), ["provider lock a", "provider lock b"]);
     } finally {
       await Promise.all(transports.splice(0).map(transport => transport.close().catch(() => undefined)));
       await rm(directory, { recursive: true, force: true });
     }
   }, 60_000);
 
-  it("isolates the cwd lock with different providers", async () => {
+  it("runs independent providers concurrently in one workspace", async () => {
     const directory = await mkdtemp(join(tmpdir(), "gateway-two-client-cwd-"));
     const cwd = join(directory, "workspace");
     const ledger = join(directory, "ledger.jsonl");
-    await mkdir(cwd);
+    const rendezvous = join(directory, "release");
+    await Promise.all([mkdir(cwd), writeFile(ledger, "", "utf8")]);
     try {
-      const first = await connectClient("task18-cwd-a", directory, ledger, cwd);
-      const second = await connectClient("task18-cwd-b", directory, ledger, cwd);
+      const first = await connectClient("task18-cwd-a", directory, ledger, cwd, rendezvous);
+      const second = await connectClient("task18-cwd-b", directory, ledger, cwd, rendezvous);
       const [left, right] = await Promise.all([
         first.callTool({ name: "agent_run", arguments: asyncRun({
           provider: "claude", operationId: "claude.request", idempotencyKey: "cwd-a", prompt: "cwd lock a"
@@ -179,42 +212,54 @@ describe("two independent stdio clients sharing SQLite", () => {
           prompt: "cwd lock b", workingDir: cwd
         }) })
       ]);
+      expectConcurrentStarts(await waitForLedger(
+        ledger,
+        value => value.filter(record => record.phase === "start").length === 2
+      ), ["cwd lock a", "cwd lock b"]);
+      await writeFile(rendezvous, "release", "utf8");
       await terminalPair(first, second, jobId(left), jobId(right));
-      expectSerialized(await records(ledger), ["cwd lock a", "cwd lock b"]);
     } finally {
       await Promise.all(transports.splice(0).map(transport => transport.close().catch(() => undefined)));
       await rm(directory, { recursive: true, force: true });
     }
   }, 60_000);
 
-  it("isolates the conversation lock across different providers and cwd identities", async () => {
+  it("serializes gateway aliases for one native conversation", async () => {
     const directory = await mkdtemp(join(tmpdir(), "gateway-two-client-conversation-"));
-    const cwdA = join(directory, "workspace-a");
-    const cwdB = join(directory, "workspace-b");
+    const cwd = join(directory, "workspace");
     const ledger = join(directory, "ledger.jsonl");
-    await Promise.all([mkdir(cwdA), mkdir(cwdB)]);
+    const rendezvous = join(directory, "release");
+    await Promise.all([mkdir(cwd), writeFile(ledger, "", "utf8")]);
     try {
-      const first = await connectClient("task18-conversation-a", directory, ledger, cwdA);
-      const second = await connectClient("task18-conversation-b", directory, ledger, cwdB);
+      const first = await connectClient("task18-conversation-a", directory, ledger, cwd, rendezvous);
+      const second = await connectClient("task18-conversation-b", directory, ledger, cwd, rendezvous);
       const [left, right] = await Promise.all([
         first.callTool({ name: "agent_continue", arguments: {
           prompt: "conversation lock agy", routingMode: "manual", provider: "agy",
           operationId: "agy.resume_session", sessionId: "task18-smoke-agy-session",
           responseMode: "async", idempotencyKey: "conversation-agy",
+          cwd,
           policy: { riskAcknowledgement: "host_privileged_native_memory" }
         } }),
-        second.callTool({ name: "agent_fork", arguments: {
-          prompt: "conversation lock codex", routingMode: "manual", provider: "codex",
-          operationId: "codex.fork_session", sessionId: "task18-smoke-codex-session",
-          responseMode: "async", idempotencyKey: "conversation-codex",
-          policy: { writableRoots: [cwdB], requiredSandboxStrength: "os_enforced" }
+        second.callTool({ name: "agent_continue", arguments: {
+          prompt: "conversation lock agy alias", routingMode: "manual", provider: "agy",
+          operationId: "agy.resume_session", sessionId: "task18-smoke-agy-alias-session",
+          responseMode: "async", idempotencyKey: "conversation-agy-alias",
+          cwd,
+          policy: { riskAcknowledgement: "host_privileged_native_memory" }
         } })
       ]);
+      await waitForLedger(ledger, value => value.filter(record => record.phase === "start").length === 1);
+      // Each server scans independently. Let both scanner intervals run while
+      // the first turn is held at the provider boundary: the alias must stay
+      // queued rather than fail or begin a second native turn.
+      await delay(1_250);
+      const held = await records(ledger);
+      expect(held.filter(record => record.phase === "start")).toHaveLength(1);
+      expect(held.filter(record => record.phase === "end")).toHaveLength(0);
+      await writeFile(rendezvous, "release", "utf8");
       await terminalPair(first, second, jobId(left), jobId(right));
-      const ledgerRecords = await records(ledger);
-      expect(new Set(ledgerRecords.filter(record => record.phase === "start").map(record => record.provider)))
-        .toEqual(new Set(["agy", "codex"]));
-      expectSerialized(ledgerRecords, ["conversation lock agy", "conversation lock codex"]);
+      expectSerialized(await records(ledger), ["conversation lock agy", "conversation lock agy alias"]);
     } finally {
       await Promise.all(transports.splice(0).map(transport => transport.close().catch(() => undefined)));
       await rm(directory, { recursive: true, force: true });

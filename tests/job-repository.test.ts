@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 
 import { JobRepository } from "../src/jobs/repository.js";
 import type { OperationSpec } from "../src/jobs/types.js";
+import { JOB_STATE_ACCESS } from "../src/state/store.js";
 import {
   durableRouteFixture,
   inspectStateRows,
@@ -35,7 +36,309 @@ function operation(suffix = "1", overrides: Record<string, unknown> = {}) {
   };
 }
 
+function sessionPayload(gatewaySessionId: string, nativeConversationId: string) {
+  return {
+    toolName: "codex_exec",
+    arguments: { prompt: "session turn", sessionId: nativeConversationId, cwd: process.cwd() },
+    sessionBinding: {
+      gatewaySessionId,
+      provider: "codex",
+      providerFingerprint: "fixture-descriptor",
+      nativeConversationId
+    }
+  };
+}
+
+function orphanedJob(repository: JobRepository, suffix: string, withIdentity = true) {
+  const request = operation(suffix, {
+    locks: [
+      { type: "provider", key: `codex-${suffix}` },
+      { type: "cwd", key: `sha256:cwd-${suffix}` },
+      { type: "conversation", key: `conversation-${suffix}` }
+    ]
+  });
+  const job = repository.create(request);
+  const claim = repository.claimQueued(job.jobId, `dispatcher-${suffix}`)!;
+  const owner = `worker-${suffix}`;
+  repository.exchangeForWorkerLease(job.jobId, claim.fence, owner);
+  repository.acquireLocks(job.jobId, claim.fence, owner, request.locks);
+  repository.recordSpawnIntent(job.jobId, claim.fence, owner);
+  const identity = {
+    pid: 43_210,
+    pgid: 43_210,
+    executableRealpath: "/fixture/codex",
+    startIdentity: `start-${suffix}`
+  };
+  if (withIdentity) repository.recordProcessIdentity(job.jobId, claim.fence, owner, identity);
+  const orphan = repository.quarantineUnconfirmedProcess(
+    job.jobId, claim.fence, owner, "termination_unconfirmed"
+  );
+  return { request, job, orphan, identity };
+}
+
+function processProbeError(code: string): NodeJS.ErrnoException {
+  const error = new Error(`synthetic process probe ${code}`) as NodeJS.ErrnoException;
+  error.code = code;
+  return error;
+}
+
 describe("JobRepository durable state machine", () => {
+  it("returns chronological session history from origin metadata, bindings, and legacy ids", () => {
+    const fixture = openFixtureStateStore();
+    try {
+      const repository = new JobRepository(fixture.store);
+      const gatewaySessionId = "gateway-history-session";
+      fixture.setNow("2026-07-11T00:00:01.000Z");
+      const origin = repository.create(operation("history-origin", {
+        payload: { toolName: "codex_exec", arguments: { prompt: "fresh", cwd: process.cwd() } },
+        locks: []
+      }));
+      const originClaim = repository.claimQueued(origin.jobId, "dispatcher-history-origin")!;
+      repository.exchangeForWorkerLease(origin.jobId, originClaim.fence, "worker-history-origin");
+      repository.complete(origin.jobId, originClaim.fence, "worker-history-origin", {
+        structuredContent: { metadata: { session: { gatewaySessionId } } }
+      });
+
+      fixture.setNow("2026-07-11T00:00:02.000Z");
+      const continuation = repository.create(operation("history-continuation", {
+        payload: sessionPayload(gatewaySessionId, "history-native"), locks: []
+      }));
+      fixture.setNow("2026-07-11T00:00:03.000Z");
+      const legacy = repository.create(operation("history-legacy", {
+        jobId: gatewaySessionId, payload: { prompt: "legacy" }, locks: []
+      }));
+
+      expect(repository.listForSession(gatewaySessionId).map(job => job.jobId)).toEqual([
+        origin.jobId, continuation.jobId, legacy.jobId
+      ]);
+      expect(repository.listForSession(gatewaySessionId, 1).map(job => job.jobId)).toEqual([legacy.jobId]);
+      expect(() => repository.listForSession(gatewaySessionId, 0)).toThrow(RangeError);
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("lists a newest-first bounded window without changing lifecycle list ordering", () => {
+    const fixture = openFixtureStateStore();
+    try {
+      const repository = new JobRepository(fixture.store);
+      fixture.setNow("2026-07-11T00:00:01.000Z");
+      const oldest = repository.create(operation("recent-oldest", { locks: [] }));
+      fixture.setNow("2026-07-11T00:00:02.000Z");
+      const middle = repository.create(operation("recent-middle", { locks: [] }));
+      fixture.setNow("2026-07-11T00:00:03.000Z");
+      const newest = repository.create(operation("recent-newest", { locks: [] }));
+
+      expect(repository.list().map(job => job.jobId)).toEqual([oldest.jobId, middle.jobId, newest.jobId]);
+      expect(repository.listRecent(2).map(job => job.jobId)).toEqual([newest.jobId, middle.jobId]);
+      expect(repository.listRecent().map(job => job.jobId)).toEqual([newest.jobId, middle.jobId, oldest.jobId]);
+      expect(() => repository.listRecent(0)).toThrow(RangeError);
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("queues same-native turns while claiming a different session concurrently", () => {
+    const fixture = openFixtureStateStore();
+    try {
+      const repository = new JobRepository(fixture.store);
+      const active = repository.create(operation("queue-active", {
+        payload: sessionPayload("gateway-active", "shared-native"), locks: []
+      }));
+      const activeClaim = repository.claimQueued(active.jobId, "dispatcher-active")!;
+      repository.exchangeForWorkerLease(active.jobId, activeClaim.fence, "worker-active");
+
+      const sameSession = repository.create(operation("queue-same", {
+        payload: sessionPayload("gateway-alias", "shared-native"), locks: []
+      }));
+      const independent = repository.create(operation("queue-independent", {
+        payload: sessionPayload("gateway-independent", "other-native"), locks: []
+      }));
+
+      expect(repository.claimQueued(sameSession.jobId, "dispatcher-direct")).toBeUndefined();
+      expect(repository.claimNextQueued("dispatcher-next")?.jobId).toBe(independent.jobId);
+      expect(repository.get(sameSession.jobId)).toMatchObject({ state: "queued" });
+
+      repository.complete(active.jobId, activeClaim.fence, "worker-active", { ok: true });
+      expect(repository.claimNextQueued("dispatcher-after-active")?.jobId).toBe(sameSession.jobId);
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("hands off the oldest queued peer for a later same-session acceptance", () => {
+    const fixture = openFixtureStateStore();
+    try {
+      const repository = new JobRepository(fixture.store);
+      fixture.setNow("2026-07-11T00:00:01.000Z");
+      const first = repository.create(operation("handoff-first", {
+        payload: sessionPayload("gateway-fifo-first", "handoff-native"), locks: []
+      }));
+      fixture.setNow("2026-07-11T00:00:02.000Z");
+      const later = repository.create(operation("handoff-later", {
+        payload: sessionPayload("gateway-fifo-later", "handoff-native"), locks: []
+      }));
+
+      const firstClaim = repository.claimForHandoff(later.jobId, "dispatcher-handoff");
+      expect(firstClaim).toMatchObject({ jobId: first.jobId, state: "dispatching" });
+      expect(repository.get(later.jobId)).toMatchObject({ state: "queued" });
+      expect(repository.claimForHandoff(later.jobId, "dispatcher-handoff-replay")).toBeUndefined();
+
+      repository.exchangeForWorkerLease(first.jobId, firstClaim!.fence, "worker-handoff-first");
+      const terminal = repository.complete(first.jobId, firstClaim!.fence, "worker-handoff-first", { ok: true });
+      const successor = repository.claimSessionSuccessor(terminal.jobId, "dispatcher-handoff-successor");
+      expect(successor).toMatchObject({ jobId: later.jobId, state: "dispatching" });
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("uses insertion order when same-millisecond jobs sort opposite to their ids", () => {
+    const fixture = openFixtureStateStore();
+    try {
+      const repository = new JobRepository(fixture.store);
+      fixture.setNow("2026-07-11T00:00:00.000Z");
+      const first = repository.create(operation("same-ms-first", {
+        jobId: "job-z-first",
+        payload: sessionPayload("gateway-same-ms", "same-ms-native"),
+        locks: []
+      }));
+      const next = repository.create(operation("same-ms-next", {
+        jobId: "job-a-next",
+        payload: sessionPayload("gateway-same-ms-next", "same-ms-native"),
+        locks: []
+      }));
+      expect(first.jobId > next.jobId).toBe(true);
+
+      const handoff = repository.claimForHandoff(next.jobId, "dispatcher-same-ms-handoff")!;
+      expect(handoff.jobId).toBe(first.jobId);
+      repository.exchangeForWorkerLease(first.jobId, handoff.fence, "worker-same-ms-first");
+      const terminal = repository.complete(first.jobId, handoff.fence, "worker-same-ms-first", { ok: true });
+      expect(repository.claimSessionSuccessor(terminal.jobId, "dispatcher-same-ms-successor"))
+        .toMatchObject({ jobId: next.jobId });
+
+      const queuedFirst = repository.create(operation("same-ms-queued-first", {
+        jobId: "job-z-queued-first", locks: []
+      }));
+      const queuedNext = repository.create(operation("same-ms-queued-next", {
+        jobId: "job-a-queued-next", locks: []
+      }));
+      expect(queuedFirst.jobId > queuedNext.jobId).toBe(true);
+      expect(repository.claimNextQueued("dispatcher-same-ms-next"))
+        .toMatchObject({ jobId: queuedFirst.jobId });
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("does not advance a same-session successor after an unconfirmed orphan", () => {
+    const fixture = openFixtureStateStore();
+    try {
+      const repository = new JobRepository(fixture.store);
+      const first = repository.create(operation("handoff-orphan-first", {
+        payload: sessionPayload("gateway-orphan-first", "handoff-orphan-native"), locks: []
+      }));
+      const later = repository.create(operation("handoff-orphan-later", {
+        payload: sessionPayload("gateway-orphan-later", "handoff-orphan-native"), locks: []
+      }));
+      const claim = repository.claimQueued(first.jobId, "dispatcher-orphan-first")!;
+      repository.exchangeForWorkerLease(first.jobId, claim.fence, "worker-orphan-first");
+      repository.recordSpawnIntent(first.jobId, claim.fence, "worker-orphan-first");
+      const orphan = repository.quarantineUnconfirmedProcess(
+        first.jobId, claim.fence, "worker-orphan-first", "termination_unconfirmed"
+      );
+
+      expect(repository.claimSessionSuccessor(orphan.jobId, "dispatcher-orphan-successor")).toBeUndefined();
+      expect(repository.get(later.jobId)).toMatchObject({ state: "queued" });
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("terminalizes an exact dispatch-spawn failure without leaving a replayable job", () => {
+    const fixture = openFixtureStateStore();
+    try {
+      const repository = new JobRepository(fixture.store);
+      const job = repository.create(operation("dispatch-spawn-failed", { locks: [] }));
+      const claim = repository.claimQueued(job.jobId, "dispatcher-spawn-failed")!;
+
+      const failed = repository.failDispatchSpawn(job.jobId, claim.fence, "dispatcher-spawn-failed");
+      expect(failed).toMatchObject({
+        state: "failed",
+        terminationConfirmed: true,
+        result: {
+          ok: false,
+          code: "spawn_failed",
+          details: { stage: "provider_process", reason: "spawn_failure" }
+        }
+      });
+      expect(repository.claimNextQueued("dispatcher-after-spawn-failed")).toBeUndefined();
+      expect(inspectStateRows(fixture.databasePath, "job_events").at(-1)).toMatchObject({
+        event_kind: "completed", event_json: expect.stringContaining('"state":"failed"')
+      });
+      expect(() => repository.failDispatchSpawn(job.jobId, claim.fence, "dispatcher-spawn-failed"))
+        .toThrowError(expect.objectContaining({ code: "stale_fence" }));
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("terminalizes only queued peers in a failed detached session handoff", () => {
+    const fixture = openFixtureStateStore();
+    try {
+      const repository = new JobRepository(fixture.store);
+      fixture.setNow("2026-07-11T00:00:01.000Z");
+      const first = repository.create(operation("dispatch-failure-first", {
+        payload: sessionPayload("gateway-failure-first", "dispatch-failure-native"), locks: []
+      }));
+      fixture.setNow("2026-07-11T00:00:02.000Z");
+      const second = repository.create(operation("dispatch-failure-second", {
+        payload: sessionPayload("gateway-failure-second", "dispatch-failure-native"), locks: []
+      }));
+      fixture.setNow("2026-07-11T00:00:03.000Z");
+      const third = repository.create(operation("dispatch-failure-third", {
+        payload: sessionPayload("gateway-failure-third", "dispatch-failure-native"), locks: []
+      }));
+      const unrelated = repository.create(operation("dispatch-failure-unrelated", {
+        payload: sessionPayload("gateway-failure-unrelated", "dispatch-unrelated-native"), locks: []
+      }));
+      const active = repository.create(operation("dispatch-failure-active", {
+        payload: sessionPayload("gateway-failure-active", "dispatch-active-native"), locks: []
+      }));
+      const activeClaim = repository.claimQueued(active.jobId, "dispatcher-failure-active")!;
+      repository.exchangeForWorkerLease(active.jobId, activeClaim.fence, "worker-failure-active");
+
+      const claim = repository.claimForHandoff(third.jobId, "dispatcher-failure")!;
+      expect(claim.jobId).toBe(first.jobId);
+      repository.failDispatchSpawn(first.jobId, claim.fence, "dispatcher-failure");
+
+      for (const jobId of [first.jobId, second.jobId, third.jobId]) {
+        expect(repository.get(jobId)).toMatchObject({
+          state: "failed",
+          terminationConfirmed: true,
+          result: {
+            ok: false,
+            code: "spawn_failed",
+            details: { stage: "provider_process", reason: "spawn_failure" }
+          }
+        });
+      }
+      expect(repository.get(unrelated.jobId)).toMatchObject({ state: "queued" });
+      expect(repository.get(active.jobId)).toMatchObject({ state: "running", fence: activeClaim.fence });
+      expect(inspectStateRows(fixture.databasePath, "job_events").filter(event =>
+        [first.jobId, second.jobId, third.jobId].includes(event.job_id as string)
+      )).toHaveLength(3);
+
+      const fresh = repository.create(operation("dispatch-failure-fresh", {
+        payload: sessionPayload("gateway-failure-fresh", "dispatch-failure-native"), locks: []
+      }));
+      expect(repository.claimForHandoff(fresh.jobId, "dispatcher-failure-fresh"))
+        .toMatchObject({ jobId: fresh.jobId, state: "dispatching" });
+    } finally {
+      fixture.close();
+    }
+  });
+
   it("atomically consumes an authoritative route and commits decision, payload, idempotency, and dispatch intent", () => {
     const fixture = openFixtureStateStore();
     const route = durableRouteFixture(fixture.store, "task10-create");
@@ -268,6 +571,139 @@ describe("JobRepository durable state machine", () => {
         event_json: expect.stringContaining("orphan_process_unknown")
       });
     } finally {
+      fixture.close();
+    }
+  });
+
+  it("confirms a quarantined process exit only after both PID probes return ESRCH", () => {
+    const fixture = openFixtureStateStore();
+    const killSpy = vi.spyOn(process, "kill");
+    try {
+      const repository = new JobRepository(fixture.store);
+      const { job, orphan, identity } = orphanedJob(repository, "resolve-absent");
+      fixture.store[JOB_STATE_ACCESS](({ database }) => {
+        database.prepare("UPDATE jobs SET terminal_result_json = ? WHERE job_id = ?").run(
+          JSON.stringify({ historical: "result" }), job.jobId
+        );
+      });
+      const jobBefore = inspectStateRows(fixture.databasePath, "jobs");
+      const eventsBefore = inspectStateRows(fixture.databasePath, "job_events");
+      fixture.setNow("2026-07-11T00:00:00.001Z");
+      killSpy.mockImplementation((pid, signal) => {
+        expect(signal).toBe(0);
+        expect([identity.pid, -identity.pgid]).toContain(pid);
+        throw processProbeError("ESRCH");
+      });
+
+      const resolved = repository.resolveOrphanProcessExit(job.jobId, orphan.fence);
+
+      expect(killSpy).toHaveBeenNthCalledWith(1, identity.pid, 0);
+      expect(killSpy).toHaveBeenNthCalledWith(2, -identity.pgid, 0);
+      expect(killSpy).toHaveBeenCalledTimes(2);
+      expect(resolved).toMatchObject({
+        state: "orphan_process_unknown",
+        fence: orphan.fence,
+        terminationConfirmed: true,
+        processIdentity: identity,
+        spawnIntentAt: orphan.spawnIntentAt,
+        result: { historical: "result" }
+      });
+      expect(resolved).not.toHaveProperty("quarantined");
+      expect(repository.locksFor(job.jobId)).toEqual([]);
+      expect(inspectStateRows(fixture.databasePath, "job_events")).toEqual(eventsBefore);
+      expect(inspectStateRows(fixture.databasePath, "jobs")).toEqual([
+        expect.objectContaining({
+          state: jobBefore[0]!.state,
+          fence: jobBefore[0]!.fence,
+          spawn_intent_at: jobBefore[0]!.spawn_intent_at,
+          process_identity_json: jobBefore[0]!.process_identity_json,
+          terminal_result_json: jobBefore[0]!.terminal_result_json,
+          termination_confirmed: 1,
+          updated_at: "2026-07-11T00:00:00.001Z"
+        })
+      ]);
+
+      const confirmedRows = inspectStateRows(fixture.databasePath, "jobs");
+      expect(() => repository.resolveOrphanProcessExit(job.jobId, orphan.fence))
+        .toThrowError(expect.objectContaining({ code: "job_state_invalid" }));
+      expect(killSpy).toHaveBeenCalledTimes(2);
+      expect(inspectStateRows(fixture.databasePath, "jobs")).toEqual(confirmedRows);
+    } finally {
+      killSpy.mockRestore();
+      fixture.close();
+    }
+  });
+
+  it.each([
+    ["a live PID", "alive", "ESRCH"],
+    ["a live process group", "ESRCH", "alive"],
+    ["an EPERM process probe", "EPERM", "ESRCH"],
+    ["an unknown process probe error", "EIO", "ESRCH"]
+  ] as const)("keeps quarantine when %s prevents conclusive absence", (_label, pidResult, groupResult) => {
+    const fixture = openFixtureStateStore();
+    const killSpy = vi.spyOn(process, "kill");
+    try {
+      const repository = new JobRepository(fixture.store);
+      const { job, orphan, identity } = orphanedJob(repository, `resolve-${pidResult}-${groupResult}`);
+      const jobsBefore = inspectStateRows(fixture.databasePath, "jobs");
+      const locksBefore = inspectStateRows(fixture.databasePath, "resource_locks");
+      const eventsBefore = inspectStateRows(fixture.databasePath, "job_events");
+      killSpy.mockImplementation((pid, signal) => {
+        expect(signal).toBe(0);
+        const result = pid === identity.pid ? pidResult : groupResult;
+        if (result === "alive") return;
+        throw processProbeError(result);
+      });
+
+      expect(() => repository.resolveOrphanProcessExit(job.jobId, orphan.fence))
+        .toThrowError(expect.objectContaining({ code: "job_state_invalid" }));
+
+      expect(killSpy).toHaveBeenNthCalledWith(1, identity.pid, 0);
+      expect(killSpy).toHaveBeenNthCalledWith(2, -identity.pgid, 0);
+      expect(killSpy).toHaveBeenCalledTimes(2);
+      expect(inspectStateRows(fixture.databasePath, "jobs")).toEqual(jobsBefore);
+      expect(inspectStateRows(fixture.databasePath, "resource_locks")).toEqual(locksBefore);
+      expect(inspectStateRows(fixture.databasePath, "job_events")).toEqual(eventsBefore);
+    } finally {
+      killSpy.mockRestore();
+      fixture.close();
+    }
+  });
+
+  it("rejects stale, non-orphan, missing, and invalid identity recovery requests without probing or writing", () => {
+    const fixture = openFixtureStateStore();
+    const killSpy = vi.spyOn(process, "kill");
+    try {
+      const repository = new JobRepository(fixture.store);
+      const { job: orphaned, orphan } = orphanedJob(repository, "resolve-reject");
+      const noIdentity = orphanedJob(repository, "resolve-no-identity", false);
+      const invalidIdentity = orphanedJob(repository, "resolve-invalid-identity", false);
+      fixture.store[JOB_STATE_ACCESS](({ database }) => {
+        database.prepare("UPDATE jobs SET process_identity_json = ? WHERE job_id = ?").run(
+          JSON.stringify({ pid: 43_210, pgid: 43_211 }), invalidIdentity.job.jobId
+        );
+      });
+      const queued = repository.create(operation("resolve-queued"));
+      const jobsBefore = inspectStateRows(fixture.databasePath, "jobs");
+      const locksBefore = inspectStateRows(fixture.databasePath, "resource_locks");
+      const eventsBefore = inspectStateRows(fixture.databasePath, "job_events");
+      killSpy.mockImplementation(() => { throw new Error("process probe must not run"); });
+
+      expect(() => repository.resolveOrphanProcessExit(orphaned.jobId, orphan.fence + 1))
+        .toThrowError(expect.objectContaining({ code: "stale_fence" }));
+      expect(() => repository.resolveOrphanProcessExit(queued.jobId, queued.fence))
+        .toThrowError(expect.objectContaining({ code: "job_state_invalid" }));
+      expect(() => repository.resolveOrphanProcessExit(noIdentity.job.jobId, noIdentity.orphan.fence))
+        .toThrowError(expect.objectContaining({ code: "job_state_invalid" }));
+      expect(() => repository.resolveOrphanProcessExit(invalidIdentity.job.jobId, invalidIdentity.orphan.fence))
+        .toThrowError(expect.objectContaining({ code: "job_state_invalid" }));
+
+      expect(killSpy).not.toHaveBeenCalled();
+      expect(inspectStateRows(fixture.databasePath, "jobs")).toEqual(jobsBefore);
+      expect(inspectStateRows(fixture.databasePath, "resource_locks")).toEqual(locksBefore);
+      expect(inspectStateRows(fixture.databasePath, "job_events")).toEqual(eventsBefore);
+    } finally {
+      killSpy.mockRestore();
       fixture.close();
     }
   });

@@ -64,6 +64,20 @@ export interface DiscoverySnapshot {
   providers: Record<ProviderId, ProviderDiscovery>;
 }
 
+const NO_PROVIDER_MODELS: readonly ProviderModel[] = Object.freeze([]);
+
+/**
+ * Discovery catalogs are advisory data for model selection. Callers can use
+ * this helper to present currently known choices without turning a missing or
+ * stale catalog into an execution gate.
+ */
+export function availableModelsForProvider(
+  snapshot: DiscoverySnapshot | undefined,
+  provider: ProviderId
+): readonly ProviderModel[] {
+  return snapshot?.providers[provider]?.models ?? NO_PROVIDER_MODELS;
+}
+
 export interface CommandProbeDefinition {
   kind: "command";
   provider: ProviderId;

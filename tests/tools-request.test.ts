@@ -77,7 +77,7 @@ describe("request compatibility facades", () => {
       responseMode: "sync",
       route: { mode: "manual", provider: "claude", operationId: "claude.request" },
       arguments: { prompt: "translate once", model: "fixture-model" },
-      modelPolicy: "exact",
+      modelPolicy: "provider_default",
       requestedModel: "fixture-model",
       idempotencyKey: "facade-translation"
     }));

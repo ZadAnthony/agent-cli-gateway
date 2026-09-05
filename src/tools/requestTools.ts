@@ -341,7 +341,6 @@ export const requestToolDefinitions: RequestToolDefinition[] = [
     name: "agy_request",
     operationId: "agy.request",
     fieldOperations: {
-      model: "agy.exact_model",
       continue: "agy.continue_session",
       sandbox: "agy.sandbox"
     },
@@ -363,7 +362,6 @@ export const requestToolDefinitions: RequestToolDefinition[] = [
     name: "agy_resume_conversation",
     operationId: "agy.resume_session",
     fieldOperations: {
-      model: "agy.exact_model",
       continue: "agy.continue_session",
       sandbox: "agy.sandbox"
     },
@@ -427,7 +425,8 @@ export function requestToolDefinitionForOperation(operationId: string): RequestT
 
 export function isExactOperationInput(operationId: string, input: unknown): boolean {
   if (!input || Array.isArray(input) || typeof input !== "object") return false;
-  const record = input as Record<string, unknown>;
+  const { cwd, ...record } = input as Record<string, unknown>;
+  if (cwd !== undefined && (typeof cwd !== "string" || cwd.length === 0)) return false;
 
   // Compatibility resume ops share simple prompt + session identity shapes.
   if (
@@ -445,7 +444,7 @@ export function isExactOperationInput(operationId: string, input: unknown): bool
   if (!publicSchemaValidator.compile({
     ...definition.inputSchema,
     additionalProperties: false
-  })(input)) return false;
+  })(record)) return false;
   if ((operationId === "claude.request" || operationId === "claude.structured_request" ||
        operationId === "grok.request") &&
       (record.sessionId !== undefined || record.continueLatest !== undefined)) return false;
@@ -700,7 +699,8 @@ export async function callRequestTool(
     };
     return toCompactExecutionResult(invalid);
   }
-  if (unifiedExecutionConfigured && provider === "agy" && isRecord(args) && args.model !== undefined) {
+  if (unifiedExecutionConfigured && options.config?.executionMode === "strict" &&
+      provider === "agy" && isRecord(args) && args.model !== undefined) {
     const unavailable: ExecutionCanonicalResult = {
       contractVersion: "1.0",
       requestId: randomUUID(),
@@ -743,12 +743,12 @@ export async function callRequestTool(
       delete executionArguments.idempotencyKey;
       const media = definition.prepare === "media";
       const providerDefaultOnly = media || definition.operationId === "grok.x_search";
-      const configuredModel = providerDefaultOnly ? undefined : options.config?.providers[provider].model;
-      const configuredEffort = providerDefaultOnly ? undefined : options.config?.providers[provider].effort;
       const argumentModel = providerDefaultOnly
         ? undefined
         : isRecord(args) && typeof args.model === "string" ? args.model : undefined;
-      const requestedModel = argumentModel ?? configuredModel;
+      const requestedModel = argumentModel;
+      const effort = !providerDefaultOnly && typeof executionArguments.effort === "string"
+        ? executionArguments.effort : undefined;
       const boundContinuation = bindUnifiedContinuation(
         definition.operationId,
         executionArguments,
@@ -759,7 +759,8 @@ export async function callRequestTool(
       const translatedPolicy = normalizeExecutionPolicy({
         ...policyInput,
         sideEffect,
-        sideEffectPolicy: sideEffect === "external_write" ? "allow_external" : "allow_workspace"
+        sideEffectPolicy: sideEffect === "read_only" ? "read_only" :
+          sideEffect === "external_write" ? "allow_external" : "allow_workspace"
       }, { provider });
       const payload = await executionService.execute({
         requestId: randomUUID(),
@@ -768,10 +769,10 @@ export async function callRequestTool(
         route: { mode: "manual", provider, operationId: definition.operationId },
         arguments: boundContinuation.arguments,
         policy: translatedPolicy,
-        modelPolicy: requestedModel ? "exact" : "provider_default",
+        modelPolicy: requestedModel && options.config?.executionMode === "strict" ? "exact" : "provider_default",
         ...(boundContinuation.sessionBinding ? { sessionBinding: boundContinuation.sessionBinding } : {}),
         ...(requestedModel ? { requestedModel } : {}),
-        ...(configuredEffort ? { effort: configuredEffort } : {}),
+        ...(effort ? { effort } : {}),
         ...(idempotencyKey ? { idempotencyKey } : {})
       });
       return toCompactExecutionResult(payload);

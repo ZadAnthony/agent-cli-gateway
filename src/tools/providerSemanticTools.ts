@@ -244,21 +244,9 @@ export async function callProviderSemanticTool(
       operationInput,
       options.resolveSessionService?.() ?? options.sessionService
     );
-    // Compatibility product path: prompt-only baseline facades use read_only so
-    // catalog floors that over-declare write side-effects do not demand writable
-    // roots. Media tools always need external write (artifact files).
     const mediaOperation = mediaOperationIds.has(operationId);
-    const promptOnly = options.executionMode !== "strict" &&
-      !mediaOperation &&
-      typeof input.prompt === "string" &&
-      Object.keys(input).every(key =>
-        ["prompt", "workingDir", "disableWebSearch", "jsonSchema", "mode", "model", "effort"].includes(key)
-      );
     const sideEffect = mediaOperation
       ? descriptor.sideEffect
-      : promptOnly && name !== "agy_request" &&
-      (descriptor.sideEffect === "workspace_write" || descriptor.sideEffect === "external_write")
-      ? "read_only"
       : (policyInput.sideEffect as typeof descriptor.sideEffect | undefined) ?? descriptor.sideEffect;
     const effectivePolicyInput = { ...policyInput };
     if (mediaOperation) {
@@ -272,9 +260,6 @@ export async function callProviderSemanticTool(
       sideEffectPolicy: sideEffect === "external_write"
         ? "allow_external"
         : sideEffect === "workspace_write" ? "allow_workspace" : "read_only",
-      ...(sideEffect === "workspace_write" && !effectivePolicyInput.writableRoots
-        ? { writableRoots: ["."] }
-        : {}),
       ...effectivePolicyInput,
       ...hostPrivilegePolicyPatch(
         descriptor.provider,
@@ -299,7 +284,7 @@ export async function callProviderSemanticTool(
       route: { mode: "manual", provider: descriptor.provider, operationId },
       arguments: boundContinuation.arguments,
       policy,
-      modelPolicy: requestedModel ? "exact" : "provider_default",
+      modelPolicy: requestedModel && options.executionMode === "strict" ? "exact" : "provider_default",
       ...(requestedModel ? { requestedModel } : {}),
       ...(effort ? { effort } : {}),
       ...(boundContinuation.sessionBinding ? { sessionBinding: boundContinuation.sessionBinding } : {}),

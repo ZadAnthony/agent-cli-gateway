@@ -60,15 +60,17 @@ export class VerifiedDriverCatalog {
     }
     const verified: VerifiedExecutionDriver[] = [];
     for (const driver of registry.list()) {
+      if (!this.options.config.providers[driver.descriptor.provider].enabled) continue;
       const providerDiscovery = snapshot.providers[driver.descriptor.provider];
+      // Compatibility can run despite stale or incomplete probes, but an
+      // explicit binary-not-found result is still a concrete inability to
+      // invoke this provider.
+      if (providerDiscovery.binary === "missing") continue;
+      const compatibility = this.options.config.executionMode === "compatibility";
       const authenticationAccepted = providerDiscovery.authentication === "ready" ||
         providerDiscovery.authentication === "not_required" ||
-        (driver.descriptor.provider === "agy" && providerDiscovery.authentication === "unknown") ||
-        (this.options.config.executionMode === "compatibility" &&
-          providerDiscovery.authentication === "unknown" && providerDiscovery.binary === "present");
-      const compatibilityWithoutIdentity = this.options.config.executionMode === "compatibility" &&
-        providerDiscovery.binary === "present";
-      if ((!providerDiscovery.binaryIdentity && !compatibilityWithoutIdentity) || !authenticationAccepted) continue;
+        (driver.descriptor.provider === "agy" && providerDiscovery.authentication === "unknown");
+      if (!compatibility && (!providerDiscovery.binaryIdentity || !authenticationAccepted)) continue;
       let discoveryEvidence;
       try {
         discoveryEvidence = await driver.discover({
@@ -78,7 +80,7 @@ export class VerifiedDriverCatalog {
           matchMode: this.options.config.executionMode
         });
       } catch { continue; }
-      if (!discoveryEvidence.supported || discoveryEvidence.provider !== driver.descriptor.provider ||
+      if ((!discoveryEvidence.supported && !compatibility) || discoveryEvidence.provider !== driver.descriptor.provider ||
           discoveryEvidence.driverId !== driver.descriptor.driverId ||
           discoveryEvidence.revision !== driver.descriptor.revision ||
           discoveryEvidence.evidenceHashes.length === 0 ||
@@ -148,8 +150,9 @@ export class VerifiedDriverCatalog {
     if (matches.length !== 1) return undefined;
     const candidate = matches[0]!;
     const providerDiscovery = snapshot.providers[spec.provider];
-    if (this.options.config.executionMode === "strict" && !providerDiscovery.binaryIdentity) return undefined;
-    if (providerDiscovery.binary !== "present" && !providerDiscovery.binaryIdentity) return undefined;
+    const compatibility = this.options.config.executionMode === "compatibility";
+    if (providerDiscovery.binary === "missing") return undefined;
+    if (!compatibility && !providerDiscovery.binaryIdentity) return undefined;
     let driver: ProviderDriver;
     try {
       driver = this.registry.resolve({
@@ -176,10 +179,10 @@ export class VerifiedDriverCatalog {
         matchMode: this.options.config.executionMode
       });
     } catch { return undefined; }
-    if (!liveEvidence.supported || liveEvidence.provider !== spec.provider ||
+    if ((!liveEvidence.supported && !compatibility) || liveEvidence.provider !== spec.provider ||
         liveEvidence.driverId !== spec.driverId || liveEvidence.revision !== spec.driverRevision ||
         liveEvidence.evidenceHashes.length === 0 ||
-        !sameEvidenceHashes(liveEvidence.evidenceHashes, candidate.binding.evidenceHashes)) return undefined;
+        (!compatibility && !sameEvidenceHashes(liveEvidence.evidenceHashes, candidate.binding.evidenceHashes))) return undefined;
     return Object.freeze({ ...candidate, driver });
   }
 }

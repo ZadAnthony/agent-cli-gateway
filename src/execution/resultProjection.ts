@@ -32,6 +32,29 @@ const AjvConstructor = Ajv as unknown as new (options: { allErrors: boolean; str
 };
 const publicSchemaValidator = new AjvConstructor({ allErrors: true, strict: false });
 
+/** 文件和链接是普通会话结果，缺少可选引用不影响已经返回的正文。 */
+export function sanitizeOutputReferences(
+  files: unknown,
+  links: unknown,
+  secrets: KnownSecretSet
+): { files?: { path: string; mimeType?: string }[]; links?: string[] } {
+  const publicFiles = Array.isArray(files)
+    ? files.filter((file): file is { path: string; mimeType?: string } =>
+        isRecord(file) && typeof file.path === "string" && file.path.length > 0
+      ).map(file => ({
+        path: file.path,
+        ...(typeof file.mimeType === "string" ? { mimeType: file.mimeType } : {})
+      }))
+    : [];
+  const publicLinks = Array.isArray(links)
+    ? [...new Set(links.filter((link): link is string => typeof link === "string" && link.length > 0))]
+    : [];
+  return redactKnownSecrets({
+    ...(publicFiles.length ? { files: publicFiles } : {}),
+    ...(publicLinks.length ? { links: publicLinks } : {})
+  }, secrets);
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -101,7 +124,9 @@ function requestPublicSchema(operationId: string, args: unknown): Record<string,
       typeof args.jsonSchema !== "string") return undefined;
   const schema = JSON.parse(args.jsonSchema) as unknown;
   assertClosedPublicSchema(schema);
-  if (schema.type !== "object") throw new Error("public structured output schema must describe an object");
+  if (operationId !== "grok.request" && schema.type !== "object") {
+    throw new Error("public structured output schema must describe an object");
+  }
   return schema;
 }
 
