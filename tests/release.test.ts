@@ -419,7 +419,7 @@ describe("release package metadata", () => {
 
         const promptOnly = await client.callTool({
           name: "agent_run",
-          arguments: { prompt: "packaged prompt-only preflight" }
+          arguments: { prompt: "packaged prompt-only preflight", cwd: process.cwd() }
         });
         expect(promptOnly.structuredContent).toMatchObject({
           ok: false,
@@ -437,6 +437,7 @@ describe("release package metadata", () => {
             routingMode: "manual",
             provider: "claude",
             operationId: "claude.request",
+            cwd: process.cwd(),
             responseMode: "sync",
             policy: { sideEffect: "read_only", sideEffectPolicy: "read_only" }
           }

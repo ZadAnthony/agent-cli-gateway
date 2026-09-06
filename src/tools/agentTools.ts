@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
@@ -248,7 +248,9 @@ function fullInputSchemaFor(name: string): Tool["inputSchema"] {
     },
     ...(name === "agent_continue" || name === "agent_fork"
       ? { required: ["prompt", "sessionId"] }
-      : { required: ["prompt"] })
+      // A fresh run must name its own task directory; continuations inherit
+      // the directory their session was created in.
+      : { required: ["prompt", "cwd"] })
   };
 }
 
@@ -279,7 +281,7 @@ function defaultInputSchemaFor(name: "agent_run" | "agent_continue"): Tool["inpu
       idempotencyKey: { type: "string", minLength: 1, description: "Optional key for retry deduplication." },
       ...(name === "agent_continue" ? { sessionId: { type: "string", minLength: 1 } } : {})
     },
-    required: name === "agent_run" ? ["provider", "prompt"] : ["sessionId", "prompt"],
+    required: name === "agent_run" ? ["provider", "prompt", "cwd"] : ["sessionId", "prompt"],
     additionalProperties: false
   } as Tool["inputSchema"];
 }
@@ -867,6 +869,20 @@ export async function callAgentTool(
   let sessionProvider: ProviderId | undefined;
   let continuationSession: PersistentSession | undefined;
   const suppliedCwd = callerCwd(parsed.data);
+  // A fresh run is the caller telling the Gateway where its task lives.  The
+  // Gateway process directory is unrelated to that task, and a relative path
+  // has no reference point the caller can see, so both are refused here rather
+  // than silently resolved against this process.
+  if (name === "agent_run") {
+    if (!suppliedCwd) {
+      return validationError(name, requestId,
+        "agent_run needs an explicit cwd: pass the calling agent's current task directory, or another absolute directory this task should work in.");
+    }
+    if (!isAbsolute(suppliedCwd)) {
+      return validationError(name, requestId,
+        "cwd must be an absolute path so the task directory does not depend on where the Gateway process was started.");
+    }
+  }
   let effectiveCwd = suppliedCwd ? canonicalCwd(suppliedCwd) ?? suppliedCwd : undefined;
 
   if (name === "agent_continue" || name === "agent_fork") {

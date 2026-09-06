@@ -382,6 +382,38 @@ export const requestToolDefinitions: RequestToolDefinition[] = [
   }
 ];
 
+/**
+ * Every dispatch names its own task directory.  The Gateway runs as a separate
+ * process, so its working directory is unrelated to the caller's task and is
+ * not a fallback for it.
+ */
+export const taskDirectoryProperty = {
+  type: "string",
+  minLength: 1,
+  // agent_run rejects a relative path outright.  On this legacy surface a
+  // relative path still resolves against the Gateway process directory, so the
+  // description states what the caller should pass rather than what is enforced.
+  description: "Working directory for this task. Pass an absolute path."
+} as const;
+
+/**
+ * Codex compatibility tools already name their directory through workingDir;
+ * every other tool names it through cwd.  Either way the caller must name one,
+ * so a tool that accepts both requires one of the two rather than both.
+ */
+export function taskDirectoryRequirement(
+  definition: RequestToolDefinition,
+  required: readonly string[]
+): { required: string[]; anyOf?: Array<{ required: string[] }> } {
+  if (definition.inputSchema.properties?.workingDir) {
+    return {
+      required: [...required],
+      anyOf: [{ required: ["cwd"] }, { required: ["workingDir"] }]
+    };
+  }
+  return { required: [...new Set([...required, "cwd"])] };
+}
+
 export const requestTools: Tool[] = requestToolDefinitions.map(definition => ({
   name: definition.name,
   title: definition.title,
@@ -391,6 +423,7 @@ export const requestTools: Tool[] = requestToolDefinitions.map(definition => ({
     additionalProperties: false,
     properties: {
       ...definition.inputSchema.properties,
+      cwd: taskDirectoryProperty,
       idempotencyKey: definition.prepare === "media"
         ? {
             type: "string",
@@ -399,9 +432,9 @@ export const requestTools: Tool[] = requestToolDefinitions.map(definition => ({
           }
         : { type: "string", minLength: 1 }
     },
-    required: definition.prepare === "media"
+    ...taskDirectoryRequirement(definition, definition.prepare === "media"
       ? [...new Set([...(definition.inputSchema.required ?? []), "idempotencyKey"])]
-      : definition.inputSchema.required
+      : (definition.inputSchema.required ?? []))
   },
   annotations: readWriteAnnotations
 }));

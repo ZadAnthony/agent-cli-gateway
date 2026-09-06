@@ -78,6 +78,11 @@ export function canonicalOperationLocks(
     : [{ type: "conversation", key: immutableRequestHash(sessionIdentity) }]);
 }
 
+/**
+ * The Gateway runs as a standalone process, so its own working directory says
+ * nothing about the caller's task.  Falling back to it used to bind jobs to an
+ * unrelated directory silently; the caller must name the directory instead.
+ */
 export function canonicalExecutionCwd(
   provider: ProviderId,
   args: Record<string, unknown>,
@@ -87,7 +92,10 @@ export function canonicalExecutionCwd(
     ? args.cwd
     : provider === "codex" && typeof args.workingDir === "string"
       ? args.workingDir
-      : ambientCwd;
+      : undefined;
+  if (requested === undefined) {
+    throw new Error("This request names no working directory. Supply the task's cwd.");
+  }
   const canonical = realpathSync.native(resolve(ambientCwd, requested));
   if (!statSync(canonical).isDirectory()) throw new Error("Execution cwd is not a directory");
   return canonical;

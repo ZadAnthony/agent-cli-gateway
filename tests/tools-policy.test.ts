@@ -298,7 +298,7 @@ describe("tool policy", () => {
       "job_cancel"
     ].sort());
     const defaultRun = defaultTools?.tools.find(tool => tool.name === "agent_run");
-    expect(defaultRun?.inputSchema.required).toEqual(["provider", "prompt"]);
+    expect(defaultRun?.inputSchema.required).toEqual(["provider", "prompt", "cwd"]);
     expect(defaultRun?.inputSchema.properties).not.toHaveProperty("routingMode");
     expect(defaultRun?.inputSchema.properties).not.toHaveProperty("modelPolicy");
 

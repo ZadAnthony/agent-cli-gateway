@@ -111,7 +111,7 @@ describe("cli", () => {
           await runtime.startup();
           await runtime.jobDispatcher.stop();
           const result = await callAgentTool('agent_run', {
-            prompt: 'queued fixture', responseMode: 'async', provider: 'grok', idempotencyKey: 'queued-fixture'
+            prompt: 'queued fixture', responseMode: 'async', provider: 'grok', cwd: process.cwd(), idempotencyKey: 'queued-fixture'
           }, { resolveExecutionService: () => runtime.executionService });
           const job = runtime.jobRepository.get(result.structuredContent.job.jobId);
           runtime.jobRepository.exchangeForWorkerLease(job.jobId, job.fence, 'seed-worker');

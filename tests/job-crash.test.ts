@@ -144,7 +144,7 @@ function canonicalJob(repository: JobRepository, suffix: string) {
     publicOperation: "agent_run",
     responseMode: "async",
     route: { mode: "manual", provider: "codex", operationId: "codex.request" },
-    arguments: { prompt: suffix },
+    arguments: { prompt: suffix, cwd: process.cwd() },
     policy: durablePolicy,
     modelPolicy: "provider_default",
     idempotencyKey: `canonical-${suffix}`

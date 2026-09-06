@@ -28,7 +28,7 @@ describe("v0 compatibility facades", () => {
   it("translates direct request names to the unified durable service", async () => {
     const service = fakeService();
     const runner = vi.fn();
-    const result = await callRequestTool("codex_exec", { prompt: "fixture" }, {
+    const result = await callRequestTool("codex_exec", { prompt: "fixture", cwd: process.cwd() }, {
       executionService: service as never,
       runner,
       persistenceResolution: {
@@ -50,7 +50,7 @@ describe("v0 compatibility facades", () => {
     const service = fakeService();
     const result = await callJobTool("job_start", {
       toolName: "codex_exec",
-      arguments: { prompt: "fixture" },
+      arguments: { prompt: "fixture", cwd: process.cwd() },
       idempotencyKey: "key-facade"
     }, { executionService: service as never });
 
@@ -69,7 +69,7 @@ describe("v0 compatibility facades", () => {
       }))
     } as never);
     await callRequestTool("codex_fork_session", {
-      prompt: "fork", sessionId: "gateway-codex-session"
+      prompt: "fork", sessionId: "gateway-codex-session", cwd: process.cwd()
     }, {
       executionService: service as never,
       sessionStore,
@@ -83,7 +83,7 @@ describe("v0 compatibility facades", () => {
     });
 
     expect(service.execute).toHaveBeenCalledWith(expect.objectContaining({
-      arguments: { prompt: "fork", sessionId: "native-codex-thread" },
+      arguments: { prompt: "fork", sessionId: "native-codex-thread", cwd: process.cwd() },
       sessionBinding: expect.objectContaining({
         gatewaySessionId: "gateway-codex-session",
         nativeConversationId: "native-codex-thread"

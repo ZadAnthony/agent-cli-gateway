@@ -296,6 +296,7 @@ describe("v2 configuration runtime effects", () => {
             prompt: "host privilege fixture",
             routingMode: "manual",
             provider: "agy",
+            cwd: process.cwd(),
             operationId: "agy.request",
             responseMode: "async",
             idempotencyKey: `config-runtime-host-${hostPrivilegedRouting}`

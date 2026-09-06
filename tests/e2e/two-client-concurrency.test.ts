@@ -68,6 +68,8 @@ function asyncRun(input: {
     operationId: input.operationId,
     responseMode: "async",
     idempotencyKey: input.idempotencyKey,
+    // Every dispatch names its own task directory.
+    cwd: input.workingDir ?? process.cwd(),
     arguments: input.workingDir ? { workingDir: input.workingDir } : {},
     policy: {
       writableRoots: [input.workingDir ?? process.cwd()],

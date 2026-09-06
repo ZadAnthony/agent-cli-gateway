@@ -14,9 +14,9 @@ describe("request compatibility facades", () => {
   });
 
   it.each([
-    ["claude_request", "claude", { prompt: "fixture" }],
-    ["codex_exec", "codex", { prompt: "fixture" }],
-    ["grok_request", "grok", { prompt: "fixture" }],
+    ["claude_request", "claude", { prompt: "fixture", cwd: process.cwd() }],
+    ["codex_exec", "codex", { prompt: "fixture", cwd: process.cwd() }],
+    ["grok_request", "grok", { prompt: "fixture", cwd: process.cwd() }],
     ["agy_request", "agy", { prompt: "fixture" }]
   ] as const)("fails closed without a durable service for %s", async (name, provider, args) => {
     const legacyRunner = vi.fn();
@@ -41,7 +41,7 @@ describe("request compatibility facades", () => {
 
   it("fails closed when a configured durable resolver is temporarily unavailable", async () => {
     const execute = vi.fn();
-    const result = await callRequestTool("codex_exec", { prompt: "fixture" }, {
+    const result = await callRequestTool("codex_exec", { prompt: "fixture", cwd: process.cwd() }, {
       resolveExecutionService: () => undefined
     });
 
@@ -68,6 +68,7 @@ describe("request compatibility facades", () => {
     const result = await callRequestTool("claude_request", {
       prompt: "translate once",
       model: "fixture-model",
+      cwd: process.cwd(),
       idempotencyKey: "facade-translation"
     }, { executionService: { execute } as never });
 
@@ -76,7 +77,7 @@ describe("request compatibility facades", () => {
       publicOperation: "claude_request",
       responseMode: "sync",
       route: { mode: "manual", provider: "claude", operationId: "claude.request" },
-      arguments: { prompt: "translate once", model: "fixture-model" },
+      arguments: { prompt: "translate once", model: "fixture-model", cwd: process.cwd() },
       modelPolicy: "provider_default",
       requestedModel: "fixture-model",
       idempotencyKey: "facade-translation"

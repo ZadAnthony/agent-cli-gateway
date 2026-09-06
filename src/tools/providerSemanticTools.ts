@@ -12,7 +12,9 @@ import { stableExecutionOutputSchema } from "./agentTools.js";
 import {
   bindUnifiedContinuation,
   isExactOperationInput,
-  requestToolDefinitions
+  requestToolDefinitions,
+  taskDirectoryRequirement,
+  taskDirectoryProperty
 } from "./requestTools.js";
 
 const semanticNames = new Set([
@@ -124,6 +126,7 @@ export function buildProviderSemanticTools(
         ...definition.inputSchema,
         properties: {
           ...providerProperties,
+          cwd: taskDirectoryProperty,
           responseMode: { type: "string", enum: ["sync", "async"] },
           idempotencyKey: definition.prepare === "media"
             ? {
@@ -134,9 +137,9 @@ export function buildProviderSemanticTools(
             : { type: "string", minLength: 1 },
           policy: { type: "object" }
         },
-        required: definition.prepare === "media"
+        ...taskDirectoryRequirement(definition, definition.prepare === "media"
           ? [...new Set([...required, "idempotencyKey"])]
-          : required,
+          : required),
         additionalProperties: false
       },
       outputSchema: stableExecutionOutputSchema as Tool["outputSchema"],

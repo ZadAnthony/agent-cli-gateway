@@ -40,7 +40,7 @@ with degraded warnings.
 | Claude Code | `claude` | Must already be authenticated through Claude's native CLI flow | unified default core plus full-surface legacy Claude compatibility facades | MCP inventory is Experimental; exact driver availability is reported separately |
 | Codex CLI | `codex` | Must already be authenticated through Codex's native CLI flow | unified default core plus full-surface legacy Codex compatibility facades, including image generation through `$imagegen` | The default surface exposes the unified core, including `agent_continue`, and hides fork and image generation. The full surface retains legacy request, resume, fork, and image-generation facades. Request/resume uses one app-server lifecycle with thread-response model proof and a required terminal; fork uses the same lifecycle owner for its profile handshake, `thread/fork` proof, and cleanup. Compatibility ignores non-proof additive notification payloads and returns at most one warning; strict inventory drift fails closed. Review and the precise read-only external-`addDirs` provider-default exception retain one direct CLI process; the latter rejects exact-model work rather than spawning a proof sidecar. |
 | Grok CLI | `grok` | Must already be authenticated through Grok's native CLI flow | unified default core plus full-surface legacy Grok compatibility facades | X search is Experimental and callable only with exact opt-in in compatibility mode. Compatibility mode surfaces version/SHA drift from the `0.2.106` qualification baseline as a warning. Strict product X search is currently unavailable because no independent accepted strict X-search evidence exists. A fresh isolated compatibility run validates its bound query and limit plus non-empty structured X status URLs at the Gateway boundary, with timeout/output-cap and zero-exit enforcement. It does not pin a provider model or require private trace, fan-out, or capacity proof; this is not end-to-end native provenance. Media facades use the local Imagine tools and return best-effort local artifact paths. |
-| Antigravity CLI | `agy` | Must already be authenticated through Antigravity's native CLI flow | unified default core; full surface retains the legacy resume facade | Host-privileged native memory; no sandbox or writable-root enforcement claim. Only the compatibility Agy adapter maps explicit `full_access` to native automatic approval. The legacy `agy_resume_conversation` facade can swap a Gateway/native id but cannot recover the original cwd when the Gateway was launched elsewhere. New clients should use `agent_continue` for session cwd/settings inheritance. |
+| Antigravity CLI | `agy` | Must already be authenticated through Antigravity's native CLI flow | unified default core; full surface retains the legacy resume facade | Host-privileged native memory; no sandbox or writable-root enforcement claim. Only the compatibility Agy adapter maps explicit `full_access` to native automatic approval. The legacy `agy_resume_conversation` facade can swap a Gateway/native id but does not inherit the session's original cwd, so its caller must supply that directory. New clients should use `agent_continue` for session cwd/settings inheritance. |
 
 ## Notes
 
@@ -84,6 +84,11 @@ with degraded warnings.
   `disableWebSearch` fields to Grok. A structured result must validate against
   that schema before the existing closed public result envelope contains it;
   calls without a schema keep the ordinary text/JSON behavior.
+- Every execution names its own task directory. Full-surface request and
+  provider-semantic tools require `cwd`, except the Codex tools that already
+  declare `workingDir`, which accept either field and require one of them. The
+  Gateway process directory is not a fallback for a missing directory in any
+  surface.
 - A session can expose optional `nativeResume: { id, cwd, executable, argv }`
   only when it is active, has a verified native identity, and has a recoverable
   matching execution directory. The Gateway session id remains the normal

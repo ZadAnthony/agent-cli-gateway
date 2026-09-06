@@ -2589,6 +2589,11 @@ describe("built-in execution driver assembly", () => {
           idempotencyKey: `product-callthrough-${testCase.operationId}`,
           responseMode: "async"
         };
+        // Every dispatch names its own task directory; cases that already pin
+        // one through workingDir keep it.
+        if (facadeInput.cwd === undefined && facadeInput.workingDir === undefined) {
+          facadeInput.cwd = process.cwd();
+        }
         if (testCase.definition === "request") {
           const definition = requestToolDefinitionForOperation(testCase.operationId);
           expect(definition).toMatchObject({

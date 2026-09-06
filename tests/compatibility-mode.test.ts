@@ -854,7 +854,7 @@ describe("Gateway compatibility execution without a binary SHA", () => {
       ]));
       const request = client.callTool({
         name: "grok_x_search",
-        arguments: { query: "from:OpenAI", limit: 1 }
+        arguments: { query: "from:OpenAI", limit: 1, cwd: process.cwd() }
       });
       for (let attempt = 0; attempt < 100 && runtime.jobRepository!.list().length === 0; attempt += 1) {
         await new Promise<void>(resolve => setImmediate(resolve));
@@ -893,7 +893,7 @@ describe("Gateway compatibility execution without a binary SHA", () => {
         name: "job_start",
         arguments: {
           toolName: "grok_x_search",
-          arguments: { query: "from:OpenAI", limit: 1 }
+          arguments: { query: "from:OpenAI", limit: 1, cwd: process.cwd() }
         }
       });
       expect(started.structuredContent).toMatchObject({

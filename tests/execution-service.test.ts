@@ -26,6 +26,7 @@ const driverBinding = () => ({
 });
 
 function request(mode: "manual" | "agent" | "auto", overrides: Partial<ExecutionCreateRequest> = {}): ExecutionCreateRequest {
+  const { arguments: overriddenArguments, ...rest } = overrides;
   return {
     requestId: `request-${mode}`,
     publicOperation: "agent_run",
@@ -35,11 +36,13 @@ function request(mode: "manual" | "agent" | "auto", overrides: Partial<Execution
       : mode === "auto"
         ? { mode }
         : { mode, routePlanId: "pending", candidateId: "pending", requestHash: "pending" },
-    arguments: { prompt: "fixture" },
     policy,
     modelPolicy: "provider_default",
     idempotencyKey: `key-${mode}`,
-    ...overrides
+    ...rest,
+    // Every execution names its own task directory; the Gateway process
+    // directory is no longer a fallback.
+    arguments: { cwd: process.cwd(), ...(overriddenArguments ?? { prompt: "fixture" }) }
   };
 }
 

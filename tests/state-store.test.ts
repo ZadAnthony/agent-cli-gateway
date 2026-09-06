@@ -128,7 +128,7 @@ function v2BackupJob(repository: JobRepository, prompt: string) {
     publicOperation: "agent_run",
     responseMode: "async",
     route: { mode: "manual", provider: "codex", operationId: "codex.request" },
-    arguments: { prompt },
+    arguments: { prompt, cwd: process.cwd() },
     policy: backupPolicy,
     modelPolicy: "provider_default",
     idempotencyKey: "backup-v2-operation"

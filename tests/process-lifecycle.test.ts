@@ -121,7 +121,9 @@ function canonicalJob(repository: JobRepository, suffix: string, continuation = 
       provider: "codex",
       operationId: continuation ? "codex.resume_session" : "codex.request"
     },
-    arguments: continuation ? { prompt: suffix, sessionId: nativeConversationId } : { prompt: suffix },
+    arguments: continuation
+      ? { prompt: suffix, sessionId: nativeConversationId, cwd: process.cwd() }
+      : { prompt: suffix, cwd: process.cwd() },
     policy: lifecyclePolicy,
     modelPolicy: "provider_default",
     idempotencyKey: `lifecycle-${suffix}`,

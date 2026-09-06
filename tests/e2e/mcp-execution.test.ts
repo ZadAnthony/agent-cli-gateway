@@ -79,6 +79,7 @@ describe("MCP unified execution surface", () => {
         arguments: {
           provider: "codex",
           prompt: "fixture",
+          cwd: process.cwd(),
           responseMode: "async",
           idempotencyKey: "key-mcp"
         }
@@ -233,6 +234,7 @@ describe("MCP unified execution surface", () => {
           routingMode: "manual",
           provider: "codex",
           operationId: "codex.request",
+          cwd: process.cwd(),
           responseMode: "async",
           idempotencyKey: "task17-missing-driver",
           policy: { writableRoots: [process.cwd()] }
@@ -249,6 +251,7 @@ describe("MCP unified execution surface", () => {
           routingMode: "manual",
           provider: "claude",
           operationId: "claude.request",
+          cwd: process.cwd(),
           responseMode: "async",
           idempotencyKey: "task17-runtime",
           policy: { writableRoots: [process.cwd()] }
@@ -267,6 +270,7 @@ describe("MCP unified execution surface", () => {
         name: "claude_request",
         arguments: {
           prompt: "fixture",
+          cwd: process.cwd(),
           responseMode: "async",
           idempotencyKey: "task17-semantic", policy: { writableRoots: [process.cwd()] }
         }
@@ -274,7 +278,7 @@ describe("MCP unified execution surface", () => {
       const automatic = await client.callTool({
         name: "agent_run",
         arguments: {
-          prompt: "fixture-auto", routingMode: "auto", responseMode: "async",
+          prompt: "fixture-auto", routingMode: "auto", cwd: process.cwd(), responseMode: "async",
           idempotencyKey: "task17-auto", policy: { writableRoots: [process.cwd()] }
         }
       });
@@ -290,7 +294,7 @@ describe("MCP unified execution surface", () => {
         publicOperation: "agent_run",
         responseMode: "async",
         route: { mode: "agent", routePlanId: "pending", candidateId: "pending", requestHash: "pending" },
-        arguments: { prompt: "fixture-agent" },
+        arguments: { prompt: "fixture-agent", cwd: process.cwd() },
         policy: agentPolicy,
         modelPolicy: "provider_default",
         idempotencyKey: "task17-agent"
@@ -323,6 +327,7 @@ describe("MCP unified execution surface", () => {
           routePlanId: plan.routePlanId,
           candidateId: plan.candidates[0]!.candidateId,
           requestHash: agentRequestHash,
+          cwd: process.cwd(),
           responseMode: "async",
           idempotencyKey: "task17-agent",
           policy: { sideEffect: "read_only", sideEffectPolicy: "read_only" }
@@ -365,6 +370,7 @@ describe("MCP unified execution surface", () => {
           routingMode: "manual",
           provider: "claude",
           operationId: "claude.request",
+          cwd: process.cwd(),
           responseMode: "sync",
           idempotencyKey: "task17-sync",
           policy: { writableRoots: [process.cwd()] }
@@ -423,7 +429,7 @@ describe("MCP unified execution surface", () => {
         name: "agent_run",
         arguments: {
           prompt: "fixture-drift", routingMode: "manual", provider: "claude",
-          operationId: "claude.request", responseMode: "async", idempotencyKey: "task17-drift",
+          operationId: "claude.request", cwd: process.cwd(), responseMode: "async", idempotencyKey: "task17-drift",
           policy: { writableRoots: [process.cwd()] }
         }
       });
@@ -441,7 +447,7 @@ describe("MCP unified execution surface", () => {
         name: "agent_run",
         arguments: {
           prompt: "fixture-ephemeral", routingMode: "manual", provider: "claude",
-          operationId: "claude.request", responseMode: "sync", idempotencyKey: "task17-ephemeral",
+          operationId: "claude.request", cwd: process.cwd(), responseMode: "sync", idempotencyKey: "task17-ephemeral",
           policy: { gatewayPersistenceMode: "ephemeral", writableRoots: [process.cwd()] }
         }
       });
@@ -449,7 +455,7 @@ describe("MCP unified execution surface", () => {
         name: "agent_run",
         arguments: {
           prompt: "fixture-sensitive", routingMode: "manual", provider: "claude",
-          operationId: "claude.request", responseMode: "async", idempotencyKey: "task17-sensitive",
+          operationId: "claude.request", cwd: process.cwd(), responseMode: "async", idempotencyKey: "task17-sensitive",
           policy: {
             sensitivity: "sensitive", acknowledgeSensitiveStorage: true,
             acknowledgeProviderServiceRetention: true, writableRoots: [process.cwd()]
@@ -646,6 +652,7 @@ describe("MCP unified execution surface", () => {
         arguments: {
           prompt: "blocked continuation",
           conversation: "gateway-agy-session",
+          cwd: process.cwd(),
           responseMode: "async",
           idempotencyKey: "task17-agy-blocked-continuation",
           policy: {
@@ -667,6 +674,7 @@ describe("MCP unified execution surface", () => {
         arguments: {
           prompt: "continue",
           conversation: "gateway-agy-session",
+          cwd: process.cwd(),
           responseMode: "async",
           idempotencyKey: "task17-agy-continuation",
           policy: {

@@ -229,7 +229,7 @@ describe("resident provider CLI hot refresh", () => {
       publicOperation: "claude_request",
       responseMode,
       route: { mode: "manual", provider: "claude", operationId: "claude.request" },
-      arguments: { prompt: requestId },
+      arguments: { prompt: requestId, cwd: process.cwd() },
       policy,
       modelPolicy: "provider_default",
       ...(responseMode === "async" ? { idempotencyKey: requestId } : {})
@@ -317,7 +317,7 @@ describe("resident provider CLI hot refresh", () => {
       publicOperation: "claude_request",
       responseMode: "async",
       route: { mode: "manual", provider: "claude", operationId: "claude.request" },
-      arguments: { prompt: requestId },
+      arguments: { prompt: requestId, cwd: process.cwd() },
       policy,
       modelPolicy: "provider_default",
       idempotencyKey: requestId
@@ -398,7 +398,7 @@ describe("resident provider CLI hot refresh", () => {
         provider,
         operationId: provider === "claude" ? "claude.request" : "codex.request"
       },
-      arguments: { prompt: requestId },
+      arguments: { prompt: requestId, cwd: process.cwd() },
       policy: normalizeExecutionPolicy({
         gatewayPersistenceMode: "durable",
         sideEffect: "read_only",
@@ -467,7 +467,7 @@ describe("resident provider CLI hot refresh", () => {
       publicOperation: "claude_request",
       responseMode: "async",
       route: { mode: "manual", provider: "claude", operationId: "claude.request" },
-      arguments: { prompt: requestId },
+      arguments: { prompt: requestId, cwd: process.cwd() },
       policy: normalizeExecutionPolicy({
         gatewayPersistenceMode: "durable",
         sideEffect: "read_only",
@@ -544,7 +544,7 @@ describe("resident provider CLI hot refresh", () => {
       publicOperation: "claude_request",
       responseMode: "async",
       route: { mode: "manual", provider: "claude", operationId: "claude.request" },
-      arguments: { prompt: requestId },
+      arguments: { prompt: requestId, cwd: process.cwd() },
       policy: normalizeExecutionPolicy({
         gatewayPersistenceMode: "durable",
         sideEffect: "read_only",
@@ -681,7 +681,7 @@ describe("resident provider CLI hot refresh", () => {
       publicOperation: "claude_request",
       responseMode: "async",
       route: { mode: "manual", provider: "claude", operationId: "claude.request" },
-      arguments: { prompt: requestId },
+      arguments: { prompt: requestId, cwd: process.cwd() },
       policy: normalizeExecutionPolicy({
         gatewayPersistenceMode: "durable",
         sideEffect: "read_only",

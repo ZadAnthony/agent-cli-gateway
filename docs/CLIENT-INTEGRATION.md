@@ -195,7 +195,7 @@ node /path/to/agent-cli-gateway/dist/cli.js
 ## Recommended First Calls
 
 Use `gateway_status` with `{}` to verify the MCP connection without invoking a
-model. `agent_run` requires both `provider` and `prompt`, starts
+model. `agent_run` requires `provider`, `prompt`, and `cwd`, starts
 asynchronously by default, and uses `workspace_write` for a coding task unless
 `access: "read_only"` is explicit:
 
@@ -208,10 +208,19 @@ agent_run({
 })
 ```
 
-`cwd` is the task working directory. `workspace_write` requests native CLI edit
-permission; it is not a blanket per-root containment guarantee. Use the
-separately supported explicit `writableRoots` policy boundary when the caller
-needs a stronger declared write scope.
+`cwd` is the task working directory and must be an absolute path. The Gateway is
+a separate long-lived process and the MCP protocol carries no caller directory,
+so the Gateway cannot infer where the calling agent is working and never falls
+back to its own process directory. A request that names no directory is refused
+rather than run somewhere unrelated to the task. Pass the calling agent's current
+task directory when the delegated work belongs to that project — the same
+directory a native sub-agent would inherit — or another absolute directory when
+it does not. Full-surface Codex tools name the same directory through
+`workingDir`; those tools accept either field and require one of them.
+`workspace_write` requests native CLI edit permission; it is not a blanket
+per-root containment guarantee. Use the separately supported explicit
+`writableRoots` policy boundary when the caller needs a stronger declared write
+scope.
 
 For unattended Antigravity file and command tasks, use `provider: "agy"` with
 `access: "full_access"`. Only the compatibility Agy adapter translates this to
@@ -250,7 +259,9 @@ That Gateway session id is distinct from the native provider session.
 `agent_continue` requires `sessionId` and `prompt`, accepts the same optional
 task fields as `agent_run` except `provider`, and preserves the bound provider.
 When continuation fields are omitted, it uses the latest job's `cwd` and the
-explicit model, effort, and access choices from the new session.
+explicit model, effort, and access choices from the new session. A continuation
+therefore stays in the directory its session started in; supplying a different
+`cwd` is refused rather than silently moving the session.
 The inherited access fields and per-invocation memory behavior are defined in
 [Configuration](CONFIGURATION.md#defaults-and-enums).
 

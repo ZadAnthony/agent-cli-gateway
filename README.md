@@ -86,14 +86,20 @@ node /absolute/path/to/agent-cli-gateway/dist/cli.js doctor
 
 ## First call
 
-The default public `agent_run` request requires `provider` and `prompt`. It
-starts an asynchronous job. Coding requests default to `workspace_write`; set
+The default public `agent_run` request requires `provider`, `prompt`, and `cwd`.
+It starts an asynchronous job. Coding requests default to `workspace_write`; set
 `access` to `read_only` when the task should only inspect files.
 
-`cwd` selects the task working directory. `workspace_write` asks the native CLI
-for edit permission; it is not a blanket per-root filesystem-containment
-promise. Callers that need a stronger declared write scope use the separately
-supported explicit `writableRoots` policy boundary.
+`cwd` is the task working directory and must be an absolute path. The Gateway
+runs as its own process, so its working directory says nothing about the calling
+agent's task and is never used as a fallback: a request that names no directory
+is refused instead of running somewhere unrelated. Pass the calling agent's
+current task directory to work on that project, exactly as a native sub-agent
+would inherit it, or another absolute directory for work that belongs outside
+it. `workspace_write` asks the native CLI for edit permission; it is not a
+blanket per-root filesystem-containment promise. Callers that need a stronger
+declared write scope use the separately supported explicit `writableRoots`
+policy boundary.
 
 ```text
 agent_run({
@@ -107,7 +113,7 @@ agent_run({
 The response contains `job.jobId`. Save it before doing anything else with the
 task.
 
-`cwd`, `model`, `effort`, `access`, `responseMode`, `timeoutMs`, and
+`model`, `effort`, `access`, `responseMode`, `timeoutMs`, and
 `idempotencyKey` are optional. `timeoutMs` is a positive integer in
 milliseconds, at most `2147483647`; when omitted, the request uses the selected
 configuration's execution timeout. For a new session in this selected-provider

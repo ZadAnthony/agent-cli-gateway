@@ -314,9 +314,9 @@ Only the compatibility Agy adapter then passes
 not enable this flag. The strict adapter does not support full access.
 
 For a continued task, use `agent_continue`. The full-surface legacy
-`agy_resume_conversation` facade can swap a Gateway/native id but cannot
-recover the original cwd when the Gateway was launched elsewhere; it does not
-have `agent_continue` session cwd/settings inheritance.
+`agy_resume_conversation` facade can swap a Gateway/native id but does not
+inherit the session's original cwd, so its caller has to name that directory
+itself; it does not have `agent_continue` session cwd/settings inheritance.
 
 ## Still stuck?
 

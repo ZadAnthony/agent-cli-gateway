@@ -106,6 +106,13 @@ describe("durable operation compatibility", () => {
     expect(canonicalOperationLocks("claude", { prompt: "fresh" }, cwdIdentity)).toEqual([]);
   });
 
+  it("refuses to invent a task directory when the caller supplies none", () => {
+    for (const provider of ["claude", "codex", "grok", "agy"] as const) {
+      expect(() => canonicalExecutionCwd(provider, { prompt: "no cwd" }))
+        .toThrow(/working directory/i);
+    }
+  });
+
   it("allows a historical product patch when every execution revision still matches", () => {
     const spec = operationSpec();
 

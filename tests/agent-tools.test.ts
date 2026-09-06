@@ -44,14 +44,14 @@ describe("Stable Agent tools", () => {
       "agent_run", "agent_continue", "agent_fork", "agent_sessions", "agent_read"
     ]);
     expect(agentTools.every(tool => tool.outputSchema && tool.inputSchema.additionalProperties === false)).toBe(true);
-    expect(agentTools.find(tool => tool.name === "agent_run")?.inputSchema.required).toEqual(["prompt"]);
+    expect(agentTools.find(tool => tool.name === "agent_run")?.inputSchema.required).toEqual(["prompt", "cwd"]);
     expect(agentTools.find(tool => tool.name === "agent_continue")?.inputSchema.required)
       .toEqual(["prompt", "sessionId"]);
 
     const defaultTools = agentToolsForSurface("default");
     const run = defaultTools.find(tool => tool.name === "agent_run")!;
     const continueTool = defaultTools.find(tool => tool.name === "agent_continue")!;
-    expect(run.inputSchema.required).toEqual(["provider", "prompt"]);
+    expect(run.inputSchema.required).toEqual(["provider", "prompt", "cwd"]);
     expect(run.inputSchema.properties).not.toHaveProperty("routingMode");
     expect(run.inputSchema.properties).not.toHaveProperty("modelPolicy");
     expect(run.inputSchema.properties.access).toMatchObject({
@@ -88,7 +88,8 @@ describe("Stable Agent tools", () => {
       responseMode: "async",
       timeoutMs: 900_000,
       idempotencyKey: "key-agent",
-      ...(name === "agent_run" ? {} : { sessionId: "gateway-session", cwd: process.cwd() })
+      cwd: process.cwd(),
+      ...(name === "agent_run" ? {} : { sessionId: "gateway-session" })
     }, {
       executionService: { execute } as never,
       sessionService: name === "agent_run" ? undefined : {
@@ -104,6 +105,34 @@ describe("Stable Agent tools", () => {
     expect(result.structuredContent).toMatchObject({ ok: true, operation: name });
   });
 
+  it("refuses a fresh run that names no task directory", async () => {
+    const execute = vi.fn();
+    const result = await callAgentTool("agent_run", {
+      prompt: "hello",
+      provider: "codex",
+      responseMode: "async"
+    }, { executionService: { execute } as never });
+
+    expect(execute).not.toHaveBeenCalled();
+    const structured = result.structuredContent as { ok: boolean; phase: string; message: string };
+    expect(structured.ok).toBe(false);
+    expect(structured.phase).toBe("validation");
+    expect(structured.message).toContain("cwd");
+  });
+
+  it("refuses a relative task directory because its reference point is invisible to the caller", async () => {
+    const execute = vi.fn();
+    const result = await callAgentTool("agent_run", {
+      prompt: "hello",
+      provider: "codex",
+      cwd: ".",
+      responseMode: "async"
+    }, { executionService: { execute } as never });
+
+    expect(execute).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({ ok: false, phase: "validation" });
+  });
+
   it("defaults routingMode to auto when omitted", async () => {
     const execute = vi.fn(async input => ({
       contractVersion: "1.0" as const,
@@ -114,6 +143,7 @@ describe("Stable Agent tools", () => {
       job: { jobId: "job-auto", state: "queued" }
     }));
     await callAgentTool("agent_run", {
+      cwd: process.cwd(),
       prompt: "hello",
       responseMode: "async",
       idempotencyKey: "auto-key"
@@ -135,6 +165,7 @@ describe("Stable Agent tools", () => {
       job: { jobId: "job-manual", state: "queued" }
     }));
     await callAgentTool("agent_run", {
+      cwd: process.cwd(),
       prompt: "hello",
       provider: "codex",
       model: "o3",
@@ -160,6 +191,7 @@ describe("Stable Agent tools", () => {
       job: { jobId: "job-exact", state: "queued" }
     }));
     await callAgentTool("agent_run", {
+      cwd: process.cwd(),
       prompt: "hello",
       provider: "codex",
       model: "o3",
@@ -215,6 +247,7 @@ describe("Stable Agent tools", () => {
       provider: "agy",
       prompt: "complete this task",
       access: "full_access",
+      cwd: process.cwd(),
       policy: { writableRoots: [process.cwd()] }
     }, { executionService: { execute } as never });
 
@@ -232,6 +265,7 @@ describe("Stable Agent tools", () => {
   it("rejects full access unless Antigravity is explicitly selected", async () => {
     const execute = vi.fn();
     const result = await callAgentTool("agent_run", {
+      cwd: process.cwd(),
       provider: "codex",
       prompt: "complete this task",
       access: "full_access"
@@ -247,6 +281,7 @@ describe("Stable Agent tools", () => {
   ])("rejects public nativePermissions injection for %s", async (_route, input) => {
     const execute = vi.fn();
     const result = await callAgentTool("agent_run", {
+      cwd: process.cwd(),
       ...input,
       policy: {
         nativePermissions: "full_access",
@@ -275,11 +310,13 @@ describe("Stable Agent tools", () => {
     }));
 
     await callAgentTool("agent_run", {
+      cwd: process.cwd(),
       provider: "claude",
       prompt: "inspect",
       policy: { sideEffect: "read_only", sideEffectPolicy: "read_only" }
     }, { executionService: { execute } as never });
     await callAgentTool("agent_run", {
+      cwd: process.cwd(),
       provider: "claude",
       prompt: "edit",
       access: "workspace_write",
@@ -297,6 +334,7 @@ describe("Stable Agent tools", () => {
   it("returns canonical validation errors for invalid policy", async () => {
     const execute = vi.fn();
     const invalidPolicy = await callAgentTool("agent_run", {
+      cwd: process.cwd(),
       prompt: "fixture", policy: { gatewayPersistenceMode: "bogus" }
     }, { executionService: { execute } as never });
 

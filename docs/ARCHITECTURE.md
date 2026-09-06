@@ -44,12 +44,15 @@ The default public surface is the normal task path:
 
 Those tools are built around starting, observing, and continuing a task:
 
-- `agent_run` requires `provider` and `prompt`. It accepts optional `cwd`,
-  `model`, `effort`, `access`, `responseMode`, `timeoutMs`, and
-  `idempotencyKey`; the default response mode is asynchronous.
+- `agent_run` requires `provider`, `prompt`, and an absolute `cwd`. It accepts
+  optional `model`, `effort`, `access`, `responseMode`, `timeoutMs`, and
+  `idempotencyKey`; the default response mode is asynchronous. The Gateway
+  process directory is not a fallback for a missing `cwd`: the caller names the
+  task directory or the request is refused.
 - `agent_continue` requires `sessionId` and `prompt`, accepts the same optional
   task fields as `agent_run` except `provider`, and uses a prior Gateway session
-  rather than asking the caller to select a provider again.
+  rather than asking the caller to select a provider again. It inherits the
+  session's original working directory and refuses a different one.
 - `job_wait` observes one job for no more than 60 seconds without cancelling
   it. `job_result` retrieves a stored result, and `job_list` returns the latest
   100 jobs in descending order by default or a positive caller-supplied `limit`.

@@ -584,7 +584,18 @@ export class ExecutionService {
           "unsupported_field", "validation", "Execution arguments do not match the exact operation schema.", selected.provider
         );
       }
-      const executionCwd = canonicalExecutionCwd(selected.provider, input.arguments);
+      // A missing or unusable task directory is a caller problem, not a
+      // provider failure; classify it so the caller sees what to fix.
+      let executionCwd: string;
+      try {
+        executionCwd = canonicalExecutionCwd(selected.provider, input.arguments);
+      } catch (error) {
+        throw new ExecutionServiceError(
+          "unsupported_field", "validation",
+          error instanceof Error ? error.message : "This request names no working directory. Supply the task's cwd.",
+          selected.provider
+        );
+      }
       const boundArguments = materializeOperationArguments(selected.provider, input.arguments, executionCwd);
       const cwdIdentity = cwdIdentityFor(executionCwd);
       const runtime = runtimeBindingForDriver(selected.driverId);

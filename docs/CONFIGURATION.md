@@ -57,7 +57,9 @@ split before moving to v2.
 - Execution access, network egress, side effects, and `gatewayPersistenceMode` are invocation-scoped policy inputs. They are intentionally not Gateway-wide v2 settings because different request, job, agent, and semantic calls have distinct policy contracts.
 
 `access: "workspace_write"` requests native CLI edit permission, while `cwd`
-selects the task working directory. Neither statement is a blanket per-root
+names the task working directory. Every fresh run supplies `cwd` as an absolute
+path: the Gateway is a separate process, so its own working directory is never
+used as a fallback. Neither statement is a blanket per-root
 filesystem-containment guarantee. The explicitly configured `writableRoots`
 policy boundary is the separately supported stronger write-scope control.
 
@@ -287,8 +289,8 @@ acknowledgements. Most users should leave the default unchanged and use normal
 `agent_run` or `agent_continue` prompts for ordinary provider work. Legacy
 provider continuation facades on the full surface are compatibility-only and do
 not provide compact `agent_continue` cwd/settings inheritance. In particular,
-`agy_resume_conversation` cannot recover the original cwd when the Gateway was
-launched elsewhere.
+`agy_resume_conversation` does not inherit the session's original cwd, so its
+caller has to name that directory itself.
 
 ## Experimental Operations And Tool Allowlisting
 

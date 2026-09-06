@@ -28,6 +28,9 @@ describe.skipIf(!runSmoke)("MCP session delegation smoke", () => {
   it("writes and continues real CLI sessions through the default public tools", async () => {
     expect(providers.length).toBeGreaterThan(0);
     const root = await mkdtemp(join(tmpdir(), "agent-cli-gateway-live-"));
+    // Start the Gateway somewhere unrelated to every task directory so any
+    // fallback to the server's own process directory would be observable.
+    const serverHome = await mkdtemp(join(tmpdir(), "agent-cli-gateway-home-"));
     const cliPath = process.env.AGENT_CLI_GATEWAY_SMOKE_CLI ?? join(process.cwd(), "dist", "cli.js");
     const configPath = join(root, "gateway.json");
     const cwdByProvider = new Map<ProviderId, string>();
@@ -57,7 +60,7 @@ describe.skipIf(!runSmoke)("MCP session delegation smoke", () => {
     const connect = async () => {
       const client = new Client({ name: "gateway-session-smoke", version: "1" });
       const transport = new StdioClientTransport({
-        command: process.execPath, args: [cliPath], cwd: root, env, stderr: "pipe"
+        command: process.execPath, args: [cliPath], cwd: serverHome, env, stderr: "pipe"
       });
       await client.connect(transport);
       return client;
@@ -89,6 +92,18 @@ describe.skipIf(!runSmoke)("MCP session delegation smoke", () => {
         "gateway_status", "provider_models", "agent_run", "agent_continue", "agent_sessions", "agent_read",
         "job_wait", "job_list", "job_status", "job_result", "job_cancel"
       ].sort());
+      // A fresh run names its own task directory; the server's own directory is
+      // not a fallback, so an unnamed run is refused before any job exists.
+      const jobsBefore = await call("job_list", {});
+      const unnamed = await call("agent_run", {
+        provider: providers[0]!,
+        prompt: "This request must be refused before any provider runs."
+      });
+      expect(unnamed.ok, JSON.stringify(unnamed)).toBe(false);
+      expect(String(unnamed.message)).toContain("cwd");
+      expect((await call("job_list", {})).value?.jobs?.length ?? 0)
+        .toBe(jobsBefore.value?.jobs?.length ?? 0);
+
       const started = await Promise.all(providers.map(async provider => {
         const result = await call("agent_run", {
           provider, cwd: cwdByProvider.get(provider),
@@ -168,11 +183,15 @@ describe.skipIf(!runSmoke)("MCP session delegation smoke", () => {
       const failures = outcomes.flatMap((outcome, index) => outcome.status === "rejected"
         ? [`${started[index]!.provider}: ${String(outcome.reason)}`] : []);
       expect(failures).toEqual([]);
+      // Nothing was written where the Gateway process itself was started.
+      await expect(readFile(join(serverHome, "delegation.txt"), "utf8"))
+        .rejects.toMatchObject({ code: "ENOENT" });
       passed = true;
     } finally {
       for (const jobId of activeJobs) await call("job_cancel", { jobId }).catch(() => undefined);
       await client.close();
       if (passed) await rm(root, { recursive: true, force: true });
+      if (passed) await rm(serverHome, { recursive: true, force: true });
       else console.info(`Live smoke diagnostics retained at ${root}`);
     }
   }, 1_200_000);
