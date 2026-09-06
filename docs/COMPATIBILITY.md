@@ -1,15 +1,18 @@
 # Compatibility
 
-## Runtime modes
+## Runtime matching
 
-| Mode | Default? | What “compatible” means |
-| --- | --- | --- |
-| `executionMode: "compatibility"` | **Yes** | Host CLI on supported platform/arch with present binary may execute via the simple request path. Soft version/fingerprint drift yields degraded warnings, not hard block. Hard platform/adapter mismatches still fail closed. |
-| `executionMode: "strict"` | Opt-in | Exact accepted fingerprints and their evidence are required. Soft drift fails closed. |
+A host CLI on a supported platform/architecture with a present binary executes
+through the simple request path. Version and fingerprint drift — a CLI upgrade,
+for example — yields degraded warnings, not a hard block. Hard platform and
+adapter-revision mismatches still fail closed, and a missing binary is still an
+inability to run.
 
-Default product usability is **compatibility**. The fingerprint table below is
-the strict-mode engineering baseline (`darwin/arm64`), not a compatibility
-runtime pin or ordinary success gate.
+The exact-fingerprint "strict" execution mode was removed in 0.4.0. Older config
+files that still set `executionMode` continue to load; the setting no longer
+changes behavior. The fingerprint table below records the versions this release
+was qualified against — it is engineering provenance, not a runtime pin or a
+success gate.
 
 ## Runtime
 
@@ -22,24 +25,23 @@ runtime pin or ordinary success gate.
 
 ## Accepted Provider Fingerprints
 
-These versions are the accepted exact evidence pins for `executionMode:
-"strict"`. Under the compatibility default, newer host patches may still run
-with degraded warnings.
+These are the versions this release was qualified against. Newer host versions
+still run, with degraded warnings.
 
 | Provider | Accepted version | Platform | Evidence boundary |
 | --- | --- | --- | --- |
-| Claude Code | Claude Code `2.1.202` | `darwin/arm64` | exact binary/help evidence in accepted driver descriptors |
-| Codex CLI | Codex CLI `0.142.5` | `darwin/arm64` | exact exec/review and bounded app-server evidence |
-| Grok CLI | Grok CLI `0.2.93` | `darwin/arm64` | accepted strict-mode `grok.headless` identity; no accepted strict X-search evidence (`0.2.106` is compatibility X-search qualification only) |
-| Antigravity CLI | Antigravity CLI `1.1.0` | `darwin/arm64` | exact host-privileged headless/config/model-catalog evidence |
+| Claude Code | Claude Code `2.1.202` | `darwin/arm64` | binary/help evidence observed at qualification |
+| Codex CLI | Codex CLI `0.142.5` | `darwin/arm64` | bounded app-server evidence |
+| Grok CLI | Grok CLI `0.2.106` | `darwin/arm64` | X-search qualification baseline |
+| Antigravity CLI | Antigravity CLI `1.1.0` | `darwin/arm64` | host-privileged config/model-catalog evidence |
 
 ## Providers
 
 | Provider | Binary | Login Precondition | Supported Tools | Known Limitations |
 | --- | --- | --- | --- | --- |
 | Claude Code | `claude` | Must already be authenticated through Claude's native CLI flow | unified default core plus full-surface legacy Claude compatibility facades | MCP inventory is Experimental; exact driver availability is reported separately |
-| Codex CLI | `codex` | Must already be authenticated through Codex's native CLI flow | unified default core plus full-surface legacy Codex compatibility facades, including image generation through `$imagegen` | The default surface exposes the unified core, including `agent_continue`, and hides fork and image generation. The full surface retains legacy request, resume, fork, and image-generation facades. Request/resume uses one app-server lifecycle with thread-response model proof and a required terminal; fork uses the same lifecycle owner for its profile handshake, `thread/fork` proof, and cleanup. Compatibility ignores non-proof additive notification payloads and returns at most one warning; strict inventory drift fails closed. Review and the precise read-only external-`addDirs` provider-default exception retain one direct CLI process; the latter rejects exact-model work rather than spawning a proof sidecar. |
-| Grok CLI | `grok` | Must already be authenticated through Grok's native CLI flow | unified default core plus full-surface legacy Grok compatibility facades | X search is Experimental and callable only with exact opt-in in compatibility mode. Compatibility mode surfaces version/SHA drift from the `0.2.106` qualification baseline as a warning. Strict product X search is currently unavailable because no independent accepted strict X-search evidence exists. A fresh isolated compatibility run validates its bound query and limit plus non-empty structured X status URLs at the Gateway boundary, with timeout/output-cap and zero-exit enforcement. It does not pin a provider model or require private trace, fan-out, or capacity proof; this is not end-to-end native provenance. Media facades use the local Imagine tools and return best-effort local artifact paths. |
+| Codex CLI | `codex` | Must already be authenticated through Codex's native CLI flow | unified default core plus full-surface legacy Codex compatibility facades, including image generation through `$imagegen` | The default surface exposes the unified core, including `agent_continue`, and hides fork and image generation. The full surface retains legacy request, resume, fork, and image-generation facades. Request/resume uses one app-server lifecycle with thread-response model proof and a required terminal; fork uses the same lifecycle owner for its profile handshake, `thread/fork` proof, and cleanup. Non-proof additive notification payloads are ignored and yield at most one warning. |
+| Grok CLI | `grok` | Must already be authenticated through Grok's native CLI flow | unified default core plus full-surface legacy Grok compatibility facades | X search is Experimental and callable only with exact opt-in in compatibility mode. Version/SHA drift from the `0.2.106` qualification baseline is surfaced as a warning. A fresh isolated run validates its bound query and limit plus non-empty structured X status URLs at the Gateway boundary, with timeout/output-cap and zero-exit enforcement. It does not pin a provider model or require private trace, fan-out, or capacity proof; this is not end-to-end native provenance. Media facades use the local Imagine tools and return best-effort local artifact paths. |
 | Antigravity CLI | `agy` | Must already be authenticated through Antigravity's native CLI flow | unified default core; full surface retains the legacy resume facade | Host-privileged native memory; no sandbox or writable-root enforcement claim. Only the compatibility Agy adapter maps explicit `full_access` to native automatic approval. The legacy `agy_resume_conversation` facade can swap a Gateway/native id but does not inherit the session's original cwd, so its caller must supply that directory. New clients should use `agent_continue` for session cwd/settings inheritance. |
 
 ## Notes
@@ -97,8 +99,7 @@ with degraded warnings.
 - The internal 0.146 compatibility profile can map native `outputSchema`, image
   inputs, workspace-write roots/network policy, and `webSearch` as thread
   config `web_search: "live"` when a caller maps them. That is not a default
-  product-operation registration, accepted strict fingerprint update, or live
-  publication claim.
+  product-operation registration or a live publication claim.
 - Grok X search is unregistered by default. Exact `grok.x_search` opt-in
   registers it. Every invocation uses a fresh Gateway-issued session and a
   private Gateway-owned context directory rather than the canonical caller
@@ -106,11 +107,8 @@ with degraded warnings.
   provider process cwd, and the operation fails closed if the isolated directory
   is equal to or nested within that workspace. This cwd separation is not an OS
   sandbox: global or provider-defined ancestor context may remain. In
-  compatibility mode, runtime version/SHA drift from the `0.2.106`
-  qualification baseline is a structured warning. Strict product X search is
-  currently unavailable because there is no independent accepted strict
-  X-search evidence; the qualification baseline does not enable it. Normal
-  compatibility success validates the bound query and limit, non-empty
+  Runtime version/SHA drift from the `0.2.106` qualification baseline is a
+  structured warning. Normal success validates the bound query and limit, non-empty
   structured X status URLs, zero exit, and the configured timeout/output cap at
   the Gateway boundary. It does not use a fixed provider `--model`, private
   trace, native fan-out, or trace-derived capacity as a success gate, and trace
@@ -139,9 +137,7 @@ with degraded warnings.
 - Job, session, and event state is restart-safe SQLite state. Provider/cwd/
   conversation leases and idempotency work across independent Gateway processes.
 - Binary presence does not by itself prove authentication or catalog readiness.
-  Under **compatibility**, soft fingerprint drift is allowed with degraded
-  warnings. Under **strict**, version/build/evidence, authentication, policy,
-  and requested-model checks each fail closed against the accepted pins above.
-- Exact-driver evidence is narrower than ordinary compatibility-mode support.
-  Deterministic tests do not prove that a provider account, model, or upstream
+  Soft fingerprint drift is allowed with degraded warnings; a missing binary,
+  an unsupported platform, or an adapter-revision mismatch still fails closed.
+- Deterministic tests do not prove that a provider account, model, or upstream
   service is currently available; `doctor` reports the current machine.

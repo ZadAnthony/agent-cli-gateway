@@ -219,9 +219,8 @@ The compatibility wrapper is Experimental and off by default. Use the full tool
 surface and enable the exact normalized operation id `grok.x_search` in
 `tools.experimental`; the facade name `grok_x_search` is not a valid opt-in id.
 
-`grok.x_search` is currently unavailable in strict product mode because it has
-no independent accepted strict X-search evidence; the Grok CLI `0.2.106`
-compatibility qualification baseline does not make it strict-capable. A
+The Grok CLI `0.2.106` qualification baseline is what X search was validated
+against; newer CLI versions run with a drift warning. A
 compatibility call can still return `capability_unavailable` when
 isolated-context preparation fails. In compatibility mode, runtime version/SHA
 drift is a warning rather than a normal success gate. Each request uses a fresh
@@ -311,7 +310,7 @@ When the task should run with automatic tool approval, set
 Only the compatibility Agy adapter then passes
 `--dangerously-skip-permissions` to that invocation. Ordinary
 `workspace_write`, the legacy `external_write` policy, and other providers do
-not enable this flag. The strict adapter does not support full access.
+not enable this flag.
 
 For a continued task, use `agent_continue`. The full-surface legacy
 `agy_resume_conversation` facade can swap a Gateway/native id but does not

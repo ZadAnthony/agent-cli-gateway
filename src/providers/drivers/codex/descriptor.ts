@@ -5,7 +5,6 @@ import type { DriverDescriptor, DriverOperationDescriptor } from "../types.js";
 
 export const CODEX_BASELINE_VERSION = "codex-cli 0.142.5" as const;
 export const CODEX_ADAPTER_REVISION = PROVIDER_ADAPTER_REVISION;
-export const CODEX_EXEC_REVIEW_DRIVER_REVISION = "codex.exec_review-v1" as const;
 export const CODEX_APP_SERVER_DRIVER_REVISION = "codex.app_server-v1" as const;
 
 export const CODEX_APP_SERVER_METHODS = Object.freeze([
@@ -142,27 +141,6 @@ export const COMPAT_CODEX_APP_SERVER_0146: CodexAppServerProtocolProfile = deepF
   },
   additiveNotifications: "ignore_method_only_warn_once"
 });
-
-const EXEC_REVIEW_NATIVE_SURFACE = Object.freeze({
-  provider: "codex",
-  version: CODEX_BASELINE_VERSION,
-  executable: "codex",
-  commands: Object.freeze(["exec", "app-server"]),
-  argv: Object.freeze([
-    "--json", "--model", "--sandbox", "--output-schema", "-C", "--add-dir",
-    "-i", "--search", "--ephemeral", "resume", "review", "--uncommitted", "--base",
-    "--commit", "--title"
-  ]),
-  controlMethods: Object.freeze(["account/read", "model/list"]),
-  operations: Object.freeze([
-    "codex.auth_status", "codex.model_catalog", "codex.request", "codex.stream",
-    "codex.structured_request", "codex.exact_model", "codex.resume_session",
-    "codex.continue_session", "codex.capture_session", "codex.fork_session",
-    "codex.sandbox", "codex.workspace", "codex.web_search", "codex.image_input",
-    "codex.review"
-  ])
-});
-
 const APP_SERVER_NATIVE_SURFACE = Object.freeze({
   provider: "codex",
   version: CODEX_BASELINE_VERSION,
@@ -172,7 +150,6 @@ const APP_SERVER_NATIVE_SURFACE = Object.freeze({
   operation: "codex.app_server_driver"
 });
 
-export const CODEX_EXEC_REVIEW_NATIVE_SURFACE_HASH = fingerprint(EXEC_REVIEW_NATIVE_SURFACE);
 export const CODEX_APP_SERVER_NATIVE_SURFACE_HASH = fingerprint(APP_SERVER_NATIVE_SURFACE);
 
 export interface CodexSeatbeltAcceptedEvidence {
@@ -322,28 +299,6 @@ export function computeCodexAppServerSchemaHash(
     generatedV2SchemaHash
   });
 }
-
-function execAccess(persistence: boolean): DriverDescriptor["access"] {
-  const access = structuredClone(driverEnforcementMatrix["codex.exec_review"].descriptor);
-  return {
-    ...access,
-    supports: {
-      ...access.supports,
-      workspaceScope: ["workspace", "workspace_plus"],
-      ambientConfig: ["isolated", "minimal", "native"],
-      memory: ["disabled", "session_only", "native"],
-      sandboxStrength: ["none", "provider_policy", "os_enforced"],
-      providerLocalPersistence: persistence ? "supported" : "unavailable",
-      providerServiceNoRetention: false,
-      networkDenial: ["gatewayDiscoveryEgress"],
-      networkEnforcement: { gatewayDiscoveryEgress: "gateway_enforced" },
-      toolPolicy: "provider_policy",
-      knownTools: ["web_search"],
-      writableRoots: "os_sandbox"
-    }
-  };
-}
-
 function appServerAccess(): DriverDescriptor["access"] {
   const access = structuredClone(driverEnforcementMatrix["codex.app_server"].descriptor);
   return {
@@ -364,22 +319,6 @@ function appServerAccess(): DriverDescriptor["access"] {
     }
   };
 }
-
-const EXEC_EXPOSED_OPERATIONS = new Set([
-  "codex.auth_status", "codex.model_catalog", "codex.request",
-  "codex.fork_session", "codex.review"
-]);
-
-const EXEC_OPERATIONS: readonly DriverOperationDescriptor[] = Object.freeze(
-  EXEC_REVIEW_NATIVE_SURFACE.operations.map(operationId => Object.freeze({
-    operationId,
-    maturity: operationId === "codex.structured_request" ? "gated" as const : "stable" as const,
-    disposition: operationId === "codex.structured_request" || !EXEC_EXPOSED_OPERATIONS.has(operationId)
-      ? "catalog_only" as const
-      : "exposed" as const
-  }))
-);
-
 const APP_SERVER_OPERATIONS: readonly DriverOperationDescriptor[] = Object.freeze([
   Object.freeze({
     operationId: "codex.app_server_driver",
@@ -399,68 +338,6 @@ function finalize(descriptor: DriverDescriptor): DriverDescriptor {
     evidence: { ...descriptor.evidence, descriptorHash: computeCodexDescriptorHash(descriptor) }
   });
 }
-
-const EXEC_FIELDS = [
-  "version", "observedAt", "platform", "architecture", "binarySha256", "adapterRevision",
-  "adapterHash", "platformHash", "helpHash", "protocolHash", "schemaHash", "configHash",
-  "nativeSurfaceHash", "nativeFallbackControl", "seatbelt", "ephemeralPersistence"
-] as const;
-
-function validateSeatbeltEvidence(evidence: CodexSeatbeltAcceptedEvidence): void {
-  exactKeys(evidence, [
-    "codexVersion", "platform", "architecture", "sandboxExecutable", "profileSource",
-    "defaultAction", "sandboxModes", "writableRootBindings", "canonicalRootsRequired",
-    "networkBoundary"
-  ], "Seatbelt baseline");
-  if (fingerprint(evidence) !== fingerprint(CODEX_SEATBELT_BASELINE)) {
-    invalid("Seatbelt baseline does not match the accepted executable/profile/root semantics");
-  }
-}
-
-export function createCodexExecReviewDescriptor(evidence: CodexExecReviewAcceptedEvidence): DriverDescriptor {
-  validateCommon(evidence, EXEC_FIELDS, CODEX_EXEC_REVIEW_NATIVE_SURFACE_HASH);
-  if (evidence.nativeFallbackControl !== "verified_absent") {
-    invalid("Stable exact-model execution requires verified absence of native fallback");
-  }
-  validateSeatbeltEvidence(evidence.seatbelt);
-  if (typeof evidence.ephemeralPersistence !== "boolean") invalid("ephemeral persistence evidence must be boolean");
-  return finalize({
-    provider: "codex",
-    driverId: "codex.exec_review",
-    revision: CODEX_EXEC_REVIEW_DRIVER_REVISION,
-    driverMaturity: "stable",
-    operations: EXEC_OPERATIONS,
-    supportedBuilds: [{
-      platform: evidence.platform,
-      architecture: evidence.architecture,
-      binarySha256: evidence.binarySha256,
-      adapterRevision: evidence.adapterRevision,
-      helpHash: evidence.helpHash,
-      protocolHash: evidence.protocolHash,
-      schemaHash: evidence.schemaHash,
-      configHash: evidence.configHash
-    }],
-    model: { nativeFallbackControl: evidence.nativeFallbackControl, actualModelVerification: true },
-    persistenceSuppression: evidence.ephemeralPersistence ? "verified" : "unavailable",
-    access: execAccess(evidence.ephemeralPersistence),
-    sessions: { callerSuppliedId: true, gatewayCreated: true, nativeIdCapture: true, fork: true },
-    ephemeralCrashContainment: "unverified",
-    evidence: {
-      descriptorHash: "",
-      nativeSurfaceHash: evidence.nativeSurfaceHash,
-      protocolSchemaHash: fingerprint({
-        adapterHash: evidence.adapterHash,
-        platformHash: evidence.platformHash,
-        protocolHash: evidence.protocolHash,
-        schemaHash: evidence.schemaHash,
-        seatbelt: evidence.seatbelt,
-        ephemeralPersistence: evidence.ephemeralPersistence
-      }),
-      observedAt: evidence.observedAt
-    }
-  });
-}
-
 const APP_FIELDS = [
   "version", "observedAt", "platform", "architecture", "binarySha256", "adapterRevision",
   "adapterHash", "platformHash", "helpHash", "protocolHash", "schemaHash", "configHash",

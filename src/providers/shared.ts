@@ -159,7 +159,6 @@ export abstract class StaticProviderAdapter implements ProviderAdapter {
     };
   }
 
-  abstract prepareRequest(input: unknown): PreparedCommand;
 }
 
 export function parseLineModels(provider: ProviderModel["provider"], stdout: string): ProviderModel[] {

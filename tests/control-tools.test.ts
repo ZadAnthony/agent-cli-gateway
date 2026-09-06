@@ -300,7 +300,7 @@ describe("control tool handlers", () => {
       disposition: "exposed",
       registered: true
     });
-    expect(byId(defaults, "codex.review")).toMatchObject({
+    expect(byId(defaults, "codex.fork_session")).toMatchObject({
       availability: "unknown",
       registered: true,
       callable: false

@@ -104,6 +104,7 @@ const CurrentProviderOrderSchema = z.array(ProviderIdSchema)
 
 const LegacyV1GatewayConfigSchema = z.object({
   version: z.literal(1),
+  /** Retired setting: still accepted so older config files load, always normalized to compatibility. */
   executionMode: z.enum(["compatibility", "strict"]).optional(),
   artifactBaseDir: z.string().min(1).optional(),
   stateBaseDir: z.string().min(1).optional(),
@@ -152,6 +153,7 @@ const LegacyV1GatewayConfigSchema = z.object({
 
 const CurrentGatewayConfigSchema = z.object({
   version: z.literal(2),
+  /** Retired setting: still accepted so older config files load, always normalized to compatibility. */
   executionMode: z.enum(["compatibility", "strict"]).optional(),
   stateBaseDir: z.string().min(1).optional(),
   providers: z.record(ProviderIdSchema, ProviderConfigSchema).optional(),
@@ -183,7 +185,8 @@ export interface GatewayProviderConfig {
   effort?: string;
 }
 
-export type ExecutionMode = "compatibility" | "strict";
+/** Strict mode is retired; old config files still parse but always normalize here. */
+export type ExecutionMode = "compatibility";
 type CostClass = "economy" | "standard" | "premium";
 type LegacyHostPrivilegedRouting = "disabled" | "manual_only" | "trusted_workspace";
 
@@ -436,7 +439,7 @@ function normalizeCommon(
   parsed: Pick<ParsedLegacyV1GatewayConfig, "executionMode" | "artifactBaseDir" | "stateBaseDir" | "routing" | "access" | "network" | "sideEffects" | "persistence" | "timeouts" | "output">
 ): Omit<NormalizedGatewayConfigV1, "version" | "providers" | "tools" | "legacyV1ExecutionProjection"> {
   const artifactBaseDir = expandHomePath(parsed.artifactBaseDir ?? legacyV1DefaultArtifactBaseDir());
-  const executionMode = parsed.executionMode ?? "compatibility";
+  const executionMode = "compatibility" as const;
   return {
     executionMode,
     artifactBaseDir,
@@ -468,7 +471,7 @@ function normalizeCommon(
     sideEffects: {
       policy: parsed.sideEffects?.policy ?? "read_only",
       hostPrivilegedRouting: parsed.sideEffects?.hostPrivilegedRouting ??
-        (executionMode === "strict" ? "disabled" : "trusted_workspace")
+        "trusted_workspace"
     },
     persistence: { gatewayPersistenceMode: parsed.persistence?.gatewayPersistenceMode ?? "auto" },
     timeouts: {
@@ -496,7 +499,7 @@ export function normalizeGatewayConfig(input: unknown): NormalizedGatewayConfigV
     sideEffects: {
       policy: "read_only",
       hostPrivilegedRouting: parsed.sideEffects?.hostPrivilegedRouting ??
-        (common.executionMode === "strict" ? "disabled" : "trusted_workspace")
+        "trusted_workspace"
     },
     providers: normalizeProviderConfigs(parsed.providers),
     tools: {

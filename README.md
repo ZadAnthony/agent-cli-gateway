@@ -355,11 +355,9 @@ structured result, and unique HTTPS X status URLs at the Gateway boundary. The
 provider must exit zero before the configured timeout and output cap; nonzero
 exit, timeout, or output overflow fails the operation. Compatibility does not
 pin a provider `--model`, use private trace/fan-out/capacity evidence as a
-normal success gate, or retry from trace contents. Runtime version/SHA drift is
-a structured warning in compatibility mode. The Grok CLI `0.2.106`
-qualification baseline belongs to compatibility X search only: strict product X
-search is currently unavailable because it has no independent accepted strict
-evidence. This is high-availability boundary validation, not end-to-end native
+normal success gate, or retry from trace contents. Runtime version/SHA drift
+from the Grok CLI `0.2.106` qualification baseline is a structured warning.
+This is high-availability boundary validation, not end-to-end native
 provenance.
 
 ### Legacy provider-specific media wrappers

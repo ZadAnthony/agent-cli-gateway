@@ -187,7 +187,6 @@ export function registerTools(server: Server, options: ToolRegistrationOptions =
         resolveExecutionService: options.resolveExecutionService,
         sessionService: options.sessionService,
         resolveSessionService: options.resolveSessionService,
-        executionMode: config.executionMode,
         hostPrivilegedRouting: config.sideEffects.hostPrivilegedRouting
       });
     }

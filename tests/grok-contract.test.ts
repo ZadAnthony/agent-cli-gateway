@@ -29,23 +29,6 @@ function textPayload(result: { content: Array<{ type: string; text?: string }> }
 }
 
 describe("grok unique capability contracts", () => {
-  it("prepares verified X search as grok JSON output with a schema", () => {
-    const command = getProvider("grok").prepareXSearch?.({
-      query: "from:xai Grok",
-      limit: 5
-    });
-
-    expect(command).toBeDefined();
-    expect(command?.executable).toBe("grok");
-    expect(command?.expectedOutputFormat).toBe("json");
-    expect(command?.argv[0]).toBe("-p");
-    expect(command?.argv[1]).toContain("X/Twitter search");
-    expect(command?.argv[1]).toContain("from:xai Grok");
-    expect(command?.argv).toContain("--output-format");
-    expect(command?.argv).toContain("json");
-    expect(command?.argv).toContain("--json-schema");
-  });
-
   it("keeps Grok X search unavailable without the unified execution driver", async () => {
     const seen: PreparedCommand[] = [];
     const runner: CommandRunner = async command => {

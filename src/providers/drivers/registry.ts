@@ -8,8 +8,6 @@ import type {
 } from "./types.js";
 import { DriverRuntimeError } from "./types.js";
 
-export type ExecutionMatchMode = "compatibility" | "strict";
-
 export type CompatibilityWarningCode =
   | "binary_identity_unavailable"
   | "version_drift"
@@ -59,27 +57,6 @@ type BuildResolutionInput = Pick<
   "platform" | "architecture" | "binarySha256" | "adapterRevision" | "fingerprints"
 >;
 
-export function matchExactBuild(build: DriverSupportedBuild, input: BuildResolutionInput): boolean {
-  if (
-    build.platform !== input.platform ||
-    build.architecture !== input.architecture ||
-    build.binarySha256 !== input.binarySha256 ||
-    build.adapterRevision !== input.adapterRevision
-  ) {
-    return false;
-  }
-  const required: Array<[keyof DriverSupportedBuild, keyof DiscoveryFingerprints]> = [
-    ["helpHash", "help"],
-    ["protocolHash", "protocol"],
-    ["schemaHash", "schema"],
-    ["configHash", "config"]
-  ];
-  return required.every(([buildKey, fingerprintKey]) => {
-    const expected = build[buildKey];
-    return expected === undefined || expected === input.fingerprints[fingerprintKey];
-  });
-}
-
 export function matchCompatibilityBuild(
   build: DriverSupportedBuild,
   input: BuildResolutionInput
@@ -123,25 +100,13 @@ export function matchCompatibilityBuild(
 }
 
 export function matchBuild(
-  mode: ExecutionMatchMode,
   build: DriverSupportedBuild,
   input: BuildResolutionInput
 ): CompatibilityMatchResult {
-  if (mode === "strict") {
-    return matchExactBuild(build, input)
-      ? { matched: true, degraded: false, warnings: [] }
-      : {
-        matched: false,
-        degraded: false,
-        warnings: [],
-        reason: "exact build fingerprint mismatch"
-      };
-  }
   return matchCompatibilityBuild(build, input);
 }
 
 export function matchDiscoveryEvidence(
-  mode: ExecutionMatchMode,
   live: LiveDiscoverySlice,
   evidence: CompatibilityEvidenceSlice,
   options?: { requireModelProbe?: boolean }
@@ -169,36 +134,6 @@ export function matchDiscoveryEvidence(
       warnings: [],
       reason: "model catalog probe is unavailable"
     };
-  }
-
-  if (mode === "strict") {
-    if (!live.sha256) {
-      return {
-        matched: false,
-        degraded: false,
-        warnings: [],
-        reason: "binary identity is unavailable"
-      };
-    }
-    const exact =
-      live.version === evidence.version &&
-      live.sha256 === evidence.binarySha256 &&
-      (evidence.helpHash === undefined || live.fingerprints.help === evidence.helpHash) &&
-      (evidence.protocolHash === undefined || live.fingerprints.protocol === evidence.protocolHash) &&
-      (evidence.schemaHash === undefined || live.fingerprints.schema === evidence.schemaHash) &&
-      (evidence.configHash === undefined || live.fingerprints.config === evidence.configHash) &&
-      (evidence.platformHash === undefined || live.fingerprints.platform === evidence.platformHash) &&
-      (evidence.adapterHash === undefined || live.fingerprints.adapter === evidence.adapterHash) &&
-      (evidence.modelCatalogProbeHash === undefined ||
-        live.modelProbeFingerprint === evidence.modelCatalogProbeHash);
-    return exact
-      ? { matched: true, degraded: false, warnings: [] }
-      : {
-        matched: false,
-        degraded: false,
-        warnings: [],
-        reason: "capability_drift"
-      };
   }
 
   const warnings: CompatibilityWarningCode[] = [];
@@ -508,11 +443,10 @@ export class DriverRegistry {
     if (driver.descriptor.driverMaturity === "gated") {
       throw new DriverRuntimeError("capability_unavailable", "the bound driver is gated");
     }
-    const mode = input.matchMode ?? "strict";
-    const matched = driver.descriptor.supportedBuilds.some(build => matchBuild(mode, build, input).matched);
+    const matched = driver.descriptor.supportedBuilds.some(build => matchBuild(build, input).matched);
     if (!matched) {
       throw new DriverRuntimeError("capability_drift", "the bound driver evidence is stale or unsupported", {
-        provider: input.provider, driverId: input.driverId, operationId: input.operationId, matchMode: mode
+        provider: input.provider, driverId: input.driverId, operationId: input.operationId
       });
     }
     return driver;

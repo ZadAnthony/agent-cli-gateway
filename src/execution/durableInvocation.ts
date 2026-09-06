@@ -460,7 +460,7 @@ export class DurableInvocationAdapter {
       ...(effort ? { effort } : {}),
       ...(sessionBinding ? { sessionBinding } : {}),
       ...(executionTimeoutMs === undefined ? {} : { timeoutMs: executionTimeoutMs })
-    }, spec.executionCwd, context.operation.arguments, verified.binding, this.options.config.executionMode);
+    }, spec.executionCwd, context.operation.arguments, verified.binding);
     if (expectedManifest !== spec.contextManifestId) incompatible("binding_manifest_mismatch");
 
     const bound: BoundInvocationV1 = freezeInvocationData({

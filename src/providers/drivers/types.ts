@@ -94,8 +94,6 @@ export interface DiscoveryContext {
   snapshot: DiscoverySnapshot;
   platform: NodeJS.Platform;
   architecture: NodeJS.Architecture;
-  /** Product path passes config.executionMode; omitted defaults to strict in drivers. */
-  matchMode?: "compatibility" | "strict";
 }
 
 export interface DriverExecutionContext {
@@ -207,9 +205,4 @@ export interface DriverResolutionEvidence {
   adapterRevision: string;
   fingerprints: DiscoveryFingerprints;
   experimentalOperationOptIns: readonly string[];
-  /**
-   * Product path passes config.executionMode.
-   * Omitted defaults to strict so unit tests remain fail-closed.
-   */
-  matchMode?: "compatibility" | "strict";
 }

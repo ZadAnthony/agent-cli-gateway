@@ -96,11 +96,13 @@ describe("DriverRegistry", () => {
     expect(selected.descriptor).toEqual(descriptor());
   });
 
-  it("fails closed on stale evidence instead of selecting another registered driver", () => {
+  it("tolerates fingerprint drift but never substitutes another registered driver", () => {
     const alternate = driver(descriptor({ driverId: "codex.alternate", access: { ...descriptor().access, driverId: "codex.alternate" } }));
     const registry = new DriverRegistry([driver(), alternate]);
-    expect(() => registry.resolve({ ...exactEvidence, fingerprints: { ...exactEvidence.fingerprints, help: "stale" } }))
-      .toThrow("capability_drift");
+    // A CLI upgrade changes help/protocol fingerprints. Execution stays runnable;
+    // the native process remains the authority for a genuinely broken binary.
+    const drifted = registry.resolve({ ...exactEvidence, fingerprints: { ...exactEvidence.fingerprints, help: "stale" } });
+    expect(drifted.descriptor.driverId).toBe("codex.fixture");
     expect(() => registry.resolve({ ...exactEvidence, driverId: "codex.missing" }))
       .toThrow("capability_unavailable");
   });
@@ -192,8 +194,7 @@ describe("DriverRegistry", () => {
       }]
     });
     expect(registry.resolve(exactEvidence)).toBe(selected);
-    expect(() => registry.resolve({ ...exactEvidence, binarySha256: "replacement-binary" }))
-      .toThrow("capability_drift");
+    expect(registry.resolve({ ...exactEvidence, binarySha256: "replacement-binary" })).toBe(selected);
     expect(registry.list()).toEqual([selected]);
   });
 });

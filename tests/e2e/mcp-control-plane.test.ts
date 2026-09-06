@@ -66,8 +66,7 @@ function routeArguments(): Record<string, unknown> {
     requestedPlanStorage: "process_local",
     policy: normalizeExecutionPolicy({
       sideEffect: "workspace_write",
-      sideEffectPolicy: "allow_workspace",
-      writableRoots: ["/tmp/workspace"]
+      sideEffectPolicy: "allow_workspace"
     }),
     requiredInputModalities: ["text"],
     modelPolicy: "provider_default",
@@ -127,18 +126,16 @@ describe("MCP control plane", () => {
         expect(ajv.validate(definition?.outputSchema ?? false, result.structuredContent)).toBe(true);
         const valid = result.structuredContent as Record<string, unknown>;
         if (name === "gateway_status") {
-          // Fixture discovery can report eligible CLIs, but strict mode has no
-          // exact verified driver identity. Status must expose that distinction.
+          // Fixture discovery reports all four CLIs present, so the
+          // compatibility drivers verify and status must report ready.
           expect(valid).toMatchObject({
             ok: true,
             value: {
               version: GATEWAY_PACKAGE_VERSION,
               diagnostics: {
-                ready: false,
-                verifiedExecutionDriverCount: 0,
-                verifiedExecutionProviders: [],
-                availability: "unavailable",
-                unavailabilityReason: "no_verified_execution_driver"
+                ready: true,
+                verifiedExecutionProviders: ["agy", "claude", "codex", "grok"],
+                availability: "available"
               }
             }
           });
@@ -152,12 +149,9 @@ describe("MCP control plane", () => {
           value: { ...(valid.value as Record<string, unknown>), unexpectedValue: true }
         })).toBe(false);
         if (name === "route_plan") {
-          expect(result).toMatchObject({ isError: true });
-          expect(result.structuredContent).toMatchObject({
-            ok: false,
-            code: "capability_unavailable"
-          });
-          expect(result.structuredContent).not.toHaveProperty("value");
+          expect(result.structuredContent).toMatchObject({ ok: true });
+          expect((result.structuredContent as { value: { candidates: unknown[] } }).value.candidates.length)
+            .toBeGreaterThan(0);
           expect(definition?.inputSchema.properties?.requestedPlanStorage).toEqual({
             type: "string",
             const: "process_local"
@@ -175,9 +169,13 @@ describe("MCP control plane", () => {
         name: "route_plan",
         arguments: { ...routeArguments(), modelPolicy: "exact", requestedModel: "gpt-exact" }
       });
-      expect(exact).toMatchObject({ isError: true });
-      expect(exact.structuredContent).toMatchObject({ ok: false, code: "capability_unavailable" });
-      expect(exact.structuredContent).not.toHaveProperty("value");
+      // An exact model the fixture CLIs cannot prove leaves the plan empty and
+      // records why, instead of silently binding a different model.
+      const exactPlan = (exact.structuredContent as {
+        value: { candidates: unknown[]; rejected: Array<{ reason: string }> };
+      }).value;
+      expect(exactPlan.candidates).toEqual([]);
+      expect(exactPlan.rejected.every(entry => entry.reason === "model_unavailable")).toBe(true);
 
       const durable = await client.callTool({
         name: "route_plan",

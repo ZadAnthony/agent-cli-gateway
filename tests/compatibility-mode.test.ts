@@ -20,7 +20,6 @@ import {
   matchBuild,
   matchCompatibilityBuild,
   matchDiscoveryEvidence,
-  matchExactBuild
 } from "../src/providers/drivers/registry.js";
 import { createBuiltInExecutionDrivers } from "../src/providers/drivers/builtins.js";
 import {
@@ -28,7 +27,6 @@ import {
   extractCompatMediaPath,
   extractCompatText
 } from "../src/providers/drivers/builtins.js";
-import { GROK_BASELINE_VERSION } from "../src/providers/drivers/grok/descriptor.js";
 import { DriverRegistry } from "../src/providers/drivers/registry.js";
 import type {
   DriverDescriptor,
@@ -131,13 +129,9 @@ const exactEvidence = {
 
 const build = descriptor().supportedBuilds[0]!;
 
+const GROK_BASELINE_VERSION = "grok 0.2.106";
+
 describe("compatibility matcher", () => {
-  it("keeps exact build matching fail-closed on sha drift", () => {
-    expect(matchExactBuild(build, {
-      ...exactEvidence,
-      binarySha256: "other-sha"
-    })).toBe(false);
-  });
 
   it("allows soft fingerprint drift in compatibility build match", () => {
     const result = matchCompatibilityBuild(build, {
@@ -163,14 +157,10 @@ describe("compatibility matcher", () => {
       degraded: true,
       warnings: expect.arrayContaining(["binary_identity_unavailable"])
     });
-    expect(matchBuild("strict", build, {
-      ...exactEvidence,
-      binarySha256: undefined
-    }).matched).toBe(false);
   });
 
   it("fails compatibility build match on platform mismatch", () => {
-    const result = matchBuild("compatibility", build, {
+    const result = matchBuild(build, {
       ...exactEvidence,
       platform: "linux"
     });
@@ -179,7 +169,6 @@ describe("compatibility matcher", () => {
 
   it("allows version drift in compatibility discovery match", () => {
     const result = matchDiscoveryEvidence(
-      "compatibility",
       {
         platform: "darwin",
         architecture: "arm64",
@@ -213,39 +202,6 @@ describe("compatibility matcher", () => {
     expect(result.warnings).toContain("version_drift");
   });
 
-  it("fails strict discovery match on the same version drift", () => {
-    const result = matchDiscoveryEvidence(
-      "strict",
-      {
-        platform: "darwin",
-        architecture: "arm64",
-        binaryPresent: true,
-        version: "grok 0.2.101 (deadbeef)",
-        sha256: "baseline-sha",
-        fingerprints: {
-          help: "baseline-help",
-          protocol: "baseline-protocol",
-          schema: "baseline-schema",
-          config: "baseline-config",
-          platform: "baseline-platform",
-          adapter: "baseline-adapter"
-        }
-      },
-      {
-        platform: "darwin",
-        architecture: "arm64",
-        version: GROK_BASELINE_VERSION,
-        binarySha256: "baseline-sha",
-        helpHash: "baseline-help",
-        protocolHash: "baseline-protocol",
-        schemaHash: "baseline-schema",
-        configHash: "baseline-config",
-        platformHash: "baseline-platform",
-        adapterHash: "baseline-adapter"
-      }
-    );
-    expect(result.matched).toBe(false);
-  });
 });
 
 describe("compat text extraction", () => {
@@ -415,8 +371,8 @@ describe("config executionMode", () => {
     expect(normalizeGatewayConfig({}).executionMode).toBe("compatibility");
   });
 
-  it("accepts strict", () => {
-    expect(normalizeGatewayConfig({ version: 1, executionMode: "strict" }).executionMode).toBe("strict");
+  it("normalizes a retired strict setting from an older config file", () => {
+    expect(normalizeGatewayConfig({ version: 1, executionMode: "strict" }).executionMode).toBe("compatibility");
   });
 
   it("rejects unknown modes", () => {
@@ -424,29 +380,20 @@ describe("config executionMode", () => {
   });
 });
 
-describe("DriverRegistry compatibility matchMode", () => {
-  it("allows fingerprint drift when matchMode is compatibility", () => {
+describe("DriverRegistry build matching", () => {
+  it("allows fingerprint drift so a CLI upgrade stays runnable", () => {
     const selected = new DriverRegistry([driver()]).resolve({
       ...exactEvidence,
-      matchMode: "compatibility",
       binarySha256: "other-sha",
       fingerprints: { help: "other-help", protocol: "protocol-hash-1" }
     });
     expect(selected.descriptor.driverId).toBe("codex.fixture");
   });
 
-  it("still fails closed on platform mismatch in compatibility mode", () => {
+  it("still fails closed on platform mismatch", () => {
     expect(() => new DriverRegistry([driver()]).resolve({
       ...exactEvidence,
-      matchMode: "compatibility",
       platform: "linux"
-    })).toThrow(/capability_drift/);
-  });
-
-  it("defaults omitted matchMode to strict fail-closed", () => {
-    expect(() => new DriverRegistry([driver()]).resolve({
-      ...exactEvidence,
-      binarySha256: "other-sha"
     })).toThrow(/capability_drift/);
   });
 });
@@ -542,9 +489,9 @@ describe("Grok headless discover compatibility", () => {
       sha256: exact.providers.grok.binaryIdentity!.sha256,
       fingerprints: exact.providers.grok.fingerprints
     };
-    expect(matchDiscoveryEvidence("compatibility", liveDrift, evidence).matched).toBe(true);
-    expect(matchDiscoveryEvidence("strict", liveDrift, evidence).matched).toBe(false);
-    expect(matchDiscoveryEvidence("strict", liveExact, evidence).matched).toBe(true);
+    expect(matchDiscoveryEvidence(liveDrift, evidence).matched).toBe(true);
+    expect(matchDiscoveryEvidence(liveDrift, evidence).degraded).toBe(true);
+    expect(matchDiscoveryEvidence(liveExact, evidence)).toMatchObject({ matched: true, degraded: false });
   });
 });
 
@@ -656,114 +603,6 @@ describe.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
     }
   }, 60_000);
 });
-
-describe.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
-  "Gateway runtime compatibility vs strict",
-  () => {
-    it("activates drifted built-in drivers only under compatibility", async () => {
-      const temporary = await mkdtemp(join(tmpdir(), "gateway-compat-"));
-      try {
-        const compatibilityConfig = normalizeGatewayConfig({
-          version: 1,
-          executionMode: "compatibility",
-          stateBaseDir: join(temporary, "state-compat"),
-          tools: { surface: "full" }
-        });
-        const strictConfig = normalizeGatewayConfig({
-          version: 1,
-          executionMode: "strict",
-          stateBaseDir: join(temporary, "state-strict"),
-          tools: { surface: "full" }
-        });
-
-        let snapshot: DiscoverySnapshot | undefined;
-        const drivers = createBuiltInExecutionDrivers({
-          config: compatibilityConfig,
-          currentDiscovery: () => snapshot
-        });
-        snapshot = {
-          revision: "drifted-snapshot",
-          observedAt: "2026-07-15T00:00:00.000Z",
-          providers: Object.fromEntries(drivers.map(driver => {
-            const build = driver.descriptor.supportedBuilds[0]!;
-            const provider = driver.descriptor.provider;
-            return [provider, {
-              provider,
-              binary: "present",
-              authentication: provider === "agy" ? "unknown" : "ready",
-              catalog: "unavailable",
-              requestedModel: "unknown",
-              policy: "eligible",
-              requestEligibility: provider === "agy" ? "unknown" : "eligible",
-              binaryIdentity: {
-                realpath: `/fixture/${provider}`,
-                version: `${provider}-drifted-version`,
-                size: 1,
-                mtimeMs: 1,
-                sha256: `drifted-sha-${provider}`
-              },
-              fingerprints: {
-                help: `drifted-help-${provider}`,
-                protocol: build.protocolHash,
-                schema: build.schemaHash,
-                config: build.configHash,
-                platform: build.helpHash, // intentionally wrong soft field usage; platform hash drift
-                adapter: `drifted-adapter-${provider}`
-              },
-              models: [],
-              evidence: provider === "agy" ? [{
-                provider: "agy",
-                probeId: "models",
-                outcome: "success",
-                networkDomain: "local",
-                observedAt: "2026-07-15T00:00:00.000Z",
-                fingerprint: "drifted-model-probe"
-              }] : [],
-              warnings: []
-            }];
-          })) as DiscoverySnapshot["providers"]
-        };
-
-        const discovery = {
-          startup: async () => snapshot!,
-          refresh: async () => snapshot!,
-          current: () => snapshot,
-          invalidate: () => undefined
-        } as unknown as DiscoveryManager;
-
-        async function listedProviderFacades(config: typeof compatibilityConfig): Promise<string[]> {
-          const gateway = createGatewayServer({ config, discovery });
-          const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-          const client = new Client({ name: "compat-runtime-test", version: "1" });
-          try {
-            await gateway.startup();
-            await Promise.all([gateway.server.connect(serverTransport), client.connect(clientTransport)]);
-            const listed = await client.listTools();
-            return listed.tools.map(tool => tool.name).filter(name =>
-              name === "claude_request" || name === "codex_exec" || name === "grok_request" || name === "agy_request"
-            ).sort();
-          } finally {
-            await clientTransport.close().catch(() => undefined);
-            await gateway.close().catch(() => undefined);
-          }
-        }
-
-        const compatibilityTools = await listedProviderFacades(compatibilityConfig);
-        const strictTools = await listedProviderFacades(strictConfig);
-
-        expect(compatibilityTools).toEqual([
-          "agy_request",
-          "claude_request",
-          "codex_exec",
-          "grok_request"
-        ]);
-        expect(strictTools).toEqual([]);
-      } finally {
-        await rm(temporary, { recursive: true, force: true });
-      }
-    }, 60_000);
-  }
-);
 
 describe("Gateway compatibility execution without a binary SHA", () => {
   it("executes full-surface Grok X search synchronously and through job_start under read-only policy", { timeout: 30_000 }, async () => {

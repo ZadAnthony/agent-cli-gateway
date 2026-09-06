@@ -17,11 +17,6 @@ describe("v2 gateway configuration and v1 migration", () => {
     });
   });
 
-  it("keeps per-call host-privilege acknowledgement when executionMode is strict", () => {
-    const config = normalizeGatewayConfig({ version: 2, executionMode: "strict" });
-    expect(config.sideEffects.hostPrivilegedRouting).toBe("disabled");
-  });
-
   it("accepts a v1 file only when every field maps directly to v2", () => {
     const config = normalizeGatewayConfig({
       version: 1,
@@ -34,7 +29,7 @@ describe("v2 gateway configuration and v1 migration", () => {
 
     expect(config).toMatchObject({
       version: 2,
-      executionMode: "strict",
+      executionMode: "compatibility",
       providers: { codex: { enabled: false, binary: "/opt/codex" } },
       tools: { experimental: [], allowlist: [], disabled: ["job_cancel"], surface: "full" },
       routing: { providerOrder: ["codex", "claude", "grok", "agy"] },

@@ -343,12 +343,9 @@ normalized Experimental opt-in id `grok.x_search` in
 `tools.experimental` is required in addition to `tools.surface: "full"`. The
 facade name `grok_x_search` is not a valid opt-in id. With the exact opt-in,
 the facade is listed and routed through the unified driver.
-Compatibility mode surfaces runtime version/SHA drift from the Grok CLI
-`0.2.106` X-search qualification baseline as a structured warning. Strict
-product X search is currently unavailable because there is no independent
-accepted strict X-search evidence; that qualification baseline does not enable
-it. Each X-search request uses a fresh Gateway-issued session. Normal
-compatibility success validates the bound query and limit, a non-empty closed
+Runtime version/SHA drift from the Grok CLI `0.2.106` X-search qualification
+baseline is surfaced as a structured warning. Each X-search request uses a
+fresh Gateway-issued session. Normal success validates the bound query and limit, a non-empty closed
 structured result, and unique HTTPS X status URLs at the Gateway boundary. The
 provider must exit zero before the configured timeout and output cap; nonzero
 exit, timeout, or output overflow fails the operation. It does not pin a

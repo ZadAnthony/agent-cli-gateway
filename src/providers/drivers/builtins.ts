@@ -16,52 +16,17 @@ import {
   type DriverRuntimeErrorCode,
   throwDriverFailureWithConfirmedProcessClose
 } from "./types.js";
-import {
-  AGY_ADAPTER_REVISION,
-  AGY_BASELINE_VERSION,
-  AGY_MODEL_PARSER_HASH,
-  AGY_NATIVE_SURFACE_HASH,
-  AGY_OUTPUT_PARSER_HASH,
-  AGY_SESSION_ID_VALIDATOR_HASH,
-  type AgyHeadlessAcceptedEvidence
-} from "./agy/descriptor.js";
-import {
-  createAgyHeadlessDriver,
-  type AgyHeadlessInput,
-  type AgyProcessResult,
-  type AgySessionInput
-} from "./agy/headless.js";
-import {
-  computeAgyModelCatalogHash,
-  computeAgyModelCatalogProbeHash
-} from "./agy/normalize.js";
-import {
-  CLAUDE_BASELINE_VERSION,
-  CLAUDE_HEADLESS_NATIVE_SURFACE_HASH,
-  computeClaudeNativeToolListHash,
-  type ClaudeAcceptedBuildEvidence
-} from "./claude/descriptor.js";
-import {
-  createClaudeHeadlessDriver,
-  type ClaudeHeadlessInput,
-  type ClaudeProcessResult
-} from "./claude/headless.js";
 import { normalizeClaudeOutput } from "./claude/normalize.js";
 import {
   CODEX_APP_SERVER_METHODS,
   CODEX_APP_SERVER_NATIVE_SURFACE_HASH,
   CODEX_BASELINE_VERSION,
   COMPAT_CODEX_APP_SERVER_0146,
-  CODEX_EXEC_REVIEW_NATIVE_SURFACE_HASH,
   CODEX_PUBLIC_NOTIFICATIONS,
-  CODEX_SEATBELT_BASELINE,
-  STRICT_CODEX_APP_SERVER_01425,
   computeCodexAppServerSchemaHash,
-  type CodexAppServerAcceptedEvidence,
-  type CodexExecReviewAcceptedEvidence
+  type CodexAppServerAcceptedEvidence
 } from "./codex/descriptor.js";
 import {
-  createCodexAppServerControlExecutor,
   createCodexAppServerTurnExecutor,
   createCodexJsonRpcClientFactory,
   validateCodexAppServerPrompt,
@@ -69,27 +34,6 @@ import {
   type CodexAppServerTurnSandbox,
   type CodexAppServerTurnExecutor
 } from "./codex/appServer.js";
-import {
-  createCodexExecReviewDriver,
-  type CodexControlExecutor,
-  type CodexDriverInput,
-  type CodexProcessResult,
-  type CodexSessionInput
-} from "./codex/exec.js";
-import type { CodexReviewInput } from "./codex/review.js";
-import {
-  GROK_ADAPTER_REVISION,
-  GROK_BASELINE_VERSION,
-  GROK_HEADLESS_NATIVE_SURFACE_HASH,
-  computeGrokNativeToolListHash,
-  type GrokHeadlessAcceptedEvidence
-} from "./grok/descriptor.js";
-import {
-  createGrokHeadlessDriver,
-  type GrokHeadlessInput,
-  type GrokProcessResult,
-  type GrokSessionInput
-} from "./grok/headless.js";
 import {
   compileGrokStructuredSchema,
   type GrokValidatedSchema
@@ -122,56 +66,15 @@ import type {
   ProviderPublicResult
 } from "./types.js";
 
+
 const OBSERVED_AT = "2026-07-09T00:00:00.000Z";
 const PLATFORM_HASH = "f60cfbaa16901038012a64880e908d31281a0ab048bb5bca878219213eae03e3";
 const ADAPTER_HASH = "cb8b5bf9425dec37e8e462659418a99f3694d6af160613ba2b1f4379bc10b2c2";
+const CODEX_BINARY_SHA256 = "d3be844c45c4fd89392536e56e1010963f94785592596b50cd0c45bb8a341406";
+const CODEX_HELP_HASH = "9263619ed54604a3939ec69e3d1cda085241a514b27dd10364e2612d8138caf0";
 
-export const BUILT_IN_AGY_RELEASE_EVIDENCE = Object.freeze({
-  sourceUrl: "https://github.com/google-antigravity/antigravity-cli/releases/tag/1.1.0",
-  releaseArchiveSha256: "0697f826ec64072bda426522cf239bb5400d730e9205cd3a1a83912e965b8d9c",
-  extractedBinarySha256: "e52c54d9340bee3dc529acc9539be8909a606102f8616975615f74415c3629c0"
-});
-
-const BINARY_SHA256 = Object.freeze({
-  claude: "7414f707861e2fe5afef33a466f888a8d2170e5028f5e9d2858f1d3ef45ffca5",
-  codex: "d3be844c45c4fd89392536e56e1010963f94785592596b50cd0c45bb8a341406",
-  grok: "2a97ba675bd992aa9b981e2e83776460d94f469b510c0b8efe28b50d236d767c",
-  agy: BUILT_IN_AGY_RELEASE_EVIDENCE.extractedBinarySha256
-});
-
-const HELP_HASH = Object.freeze({
-  claude: "440c698888d1b60fafb7915a53906e78eebdaeaf830094152bee6c9212a3286c",
-  codex: "9263619ed54604a3939ec69e3d1cda085241a514b27dd10364e2612d8138caf0",
-  grok: "5dd2cb169960cd79c6773f08c8d55f08c2c2e550e3ae6258871b02662ad3da8d",
-  agy: "d6e6f043aece0ef8c1252ecd379f6a41524d126cd2cfb9c9d8b421467dafe173"
-});
-
-const PROTOCOL_HASH = Object.freeze({
-  claude: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-  codex: "c52f49d0788e0979017a611e6ff5bd1074804bb53211f1571281eb18370f48ff",
-  grok: "1e469bec31bbdfe3b1c6d83493295bbee07b914c28c3eaf127e088d094fc3684"
-});
-
-const SCHEMA_HASH = Object.freeze({
-  claude: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-  codex: "fe44a8cccd89edae70b54c5e58399979bd7d8b12643a8396ad62d089a781b692",
-  grok: "1d8fc6ceb1f94c6326d6d5483d258fcb2e179e9869325b245d105c2219bf69fd"
-});
-
-const CLAUDE_NATIVE_TOOLS = Object.freeze(["Bash", "Glob", "Read", "Write"]);
-const GROK_NATIVE_TOOLS = Object.freeze(["request", "stream", "structured_request", "web_search"]);
 const CODEX_SCHEMA_SHA256 = "d1845e128b48a3ad9c106144900c371a9c76e554ca00641801ab4557fe5c0fb9";
 const CODEX_V2_SCHEMA_SHA256 = "649c3e451a81a9adc326f42b71024592f605727afb8d608d9af39c1133d7c271";
-
-export const BUILT_IN_AGY_MODEL_CATALOG = `Gemini 3.5 Flash (Medium)
-Gemini 3.5 Flash (High)
-Gemini 3.5 Flash (Low)
-Gemini 3.1 Pro (Low)
-Gemini 3.1 Pro (High)
-Claude Sonnet 4.6 (Thinking)
-Claude Opus 4.6 (Thinking)
-GPT-OSS 120B (Medium)
-`;
 
 interface BoundSpec extends OperationSpec {
   executionBinding: {
@@ -194,20 +97,6 @@ export interface BuiltInExecutionDriverOptions {
   currentDiscovery: () => DiscoverySnapshot | undefined;
 }
 
-export interface BuiltInExecutionDriverTestRuntime {
-  /** Test-only process seam. Product assembly never accepts caller executors. */
-  processExecutor: (
-    command: PreparedCommand,
-    signal: AbortSignal,
-    processHost?: InvocationProcessHost
-  ) => Promise<ReturnType<typeof processResult>>;
-  /** Test-only pure-control seam for Codex account/model requests. */
-  codexControlExecutor?: CodexControlExecutor;
-  /** Test-only one-process Codex app-server turn seam. */
-  codexAppServerTurnExecutor?: CodexAppServerTurnExecutor;
-  /** Test-only exact-search cwd. Product execution uses a Gateway-owned isolated context. */
-  grokXSearchExecutionCwd?: string;
-}
 
 function bound(spec: OperationSpec): BoundSpec {
   const candidate = spec as BoundSpec;
@@ -215,13 +104,6 @@ function bound(spec: OperationSpec): BoundSpec {
     throw new Error("capability_drift: built-in execution binding is missing");
   }
   return candidate;
-}
-
-function requiredString(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.length === 0) {
-    throw new Error(`unsupported_field: ${field} is required`);
-  }
-  return value;
 }
 
 function optionalPaths(value: unknown, field: string, executionCwd: string): string[] {
@@ -236,23 +118,12 @@ function optionalPaths(value: unknown, field: string, executionCwd: string): str
   return paths;
 }
 
-function pathWithin(path: string, root: string): boolean {
-  const offset = relative(root, path);
-  return offset === "" || (!offset.startsWith("..") && !offset.startsWith("/"));
-}
-
-function writableExtraRoots(spec: OperationSpec, context: DriverExecutionContext): string[] {
-  if (context.policy?.sideEffect !== "workspace_write") return [];
-  return [...(context.policy.writableRoots ?? [])]
-    .map(root => resolve(spec.executionCwd, root))
-    .filter(root => !pathWithin(spec.executionCwd, root));
-}
-
 function parseJson(value: unknown, field: string): unknown {
   if (typeof value !== "string") return undefined;
   try { return JSON.parse(value) as unknown; }
   catch { throw new Error(`unsupported_field: ${field} must contain valid JSON`); }
 }
+
 
 function configHash(config: NormalizedGatewayConfig, provider: ProviderId): string {
   const selected = config.providers[provider];
@@ -263,75 +134,6 @@ function configHash(config: NormalizedGatewayConfig, provider: ProviderId): stri
   });
 }
 
-function processResult(completed: CompletedProcess, signal: AbortSignal) {
-  return {
-    exitCode: completed.exitCode,
-    signal: completed.signal,
-    stdout: completed.stdout,
-    stderr: completed.stderr,
-    timedOut: completed.timedOut,
-    cancelled: signal.aborted,
-    outputOverflow: completed.stdoutTruncated || completed.stderrTruncated,
-    terminationConfirmed: completed.termination?.closeConfirmed === true
-  };
-}
-
-async function execute(
-  command: PreparedCommand,
-  signal: AbortSignal,
-  processHost?: InvocationProcessHost
-): Promise<ReturnType<typeof processResult>> {
-  if (!processHost) {
-    throw new DriverRuntimeError(
-      "capability_unavailable",
-      "a production provider process requires an invocation process host"
-    );
-  }
-  return processResult(await runOwnedProcess(command, processHost.processOptions(signal)), signal);
-}
-
-function claudeEvidence(config: NormalizedGatewayConfig): ClaudeAcceptedBuildEvidence {
-  return {
-    version: CLAUDE_BASELINE_VERSION,
-    observedAt: OBSERVED_AT,
-    platform: "darwin",
-    architecture: "arm64",
-    binarySha256: BINARY_SHA256.claude,
-    adapterRevision: PROVIDER_ADAPTER_REVISION,
-    adapterHash: ADAPTER_HASH,
-    platformHash: PLATFORM_HASH,
-    helpHash: HELP_HASH.claude,
-    protocolHash: PROTOCOL_HASH.claude,
-    schemaHash: SCHEMA_HASH.claude,
-    configHash: configHash(config, "claude"),
-    nativeSurfaceHash: CLAUDE_HEADLESS_NATIVE_SURFACE_HASH,
-    nativeFallbackControl: "verified_absent",
-    noSessionPersistence: true,
-    nativeToolIds: CLAUDE_NATIVE_TOOLS,
-    nativeToolListHash: computeClaudeNativeToolListHash(CLAUDE_NATIVE_TOOLS)
-  };
-}
-
-function codexExecEvidence(config: NormalizedGatewayConfig): CodexExecReviewAcceptedEvidence {
-  return {
-    version: CODEX_BASELINE_VERSION,
-    observedAt: OBSERVED_AT,
-    platform: "darwin",
-    architecture: "arm64",
-    binarySha256: BINARY_SHA256.codex,
-    adapterRevision: PROVIDER_ADAPTER_REVISION,
-    adapterHash: ADAPTER_HASH,
-    platformHash: PLATFORM_HASH,
-    helpHash: HELP_HASH.codex,
-    protocolHash: PROTOCOL_HASH.codex,
-    schemaHash: SCHEMA_HASH.codex,
-    configHash: configHash(config, "codex"),
-    nativeSurfaceHash: CODEX_EXEC_REVIEW_NATIVE_SURFACE_HASH,
-    nativeFallbackControl: "verified_absent",
-    seatbelt: structuredClone(CODEX_SEATBELT_BASELINE),
-    ephemeralPersistence: true
-  };
-}
 
 function codexAppEvidence(config: NormalizedGatewayConfig): CodexAppServerAcceptedEvidence {
   return {
@@ -339,11 +141,11 @@ function codexAppEvidence(config: NormalizedGatewayConfig): CodexAppServerAccept
     observedAt: OBSERVED_AT,
     platform: "darwin",
     architecture: "arm64",
-    binarySha256: BINARY_SHA256.codex,
+    binarySha256: CODEX_BINARY_SHA256,
     adapterRevision: PROVIDER_ADAPTER_REVISION,
     adapterHash: ADAPTER_HASH,
     platformHash: PLATFORM_HASH,
-    helpHash: HELP_HASH.codex,
+    helpHash: CODEX_HELP_HASH,
     protocolHash: fingerprint({ methods: CODEX_APP_SERVER_METHODS, notifications: CODEX_PUBLIC_NOTIFICATIONS }),
     schemaHash: computeCodexAppServerSchemaHash(CODEX_SCHEMA_SHA256, CODEX_V2_SCHEMA_SHA256),
     configHash: configHash(config, "codex"),
@@ -355,306 +157,21 @@ function codexAppEvidence(config: NormalizedGatewayConfig): CodexAppServerAccept
   };
 }
 
-function grokEvidence(config: NormalizedGatewayConfig): GrokHeadlessAcceptedEvidence {
-  return {
-    version: GROK_BASELINE_VERSION,
-    observedAt: OBSERVED_AT,
-    platform: "darwin",
-    architecture: "arm64",
-    binarySha256: BINARY_SHA256.grok,
-    adapterRevision: GROK_ADAPTER_REVISION,
-    adapterHash: ADAPTER_HASH,
-    platformHash: PLATFORM_HASH,
-    helpHash: HELP_HASH.grok,
-    protocolHash: PROTOCOL_HASH.grok,
-    schemaHash: SCHEMA_HASH.grok,
-    configHash: configHash(config, "grok"),
-    nativeSurfaceHash: GROK_HEADLESS_NATIVE_SURFACE_HASH,
-    nativeFallbackControl: "verified_absent",
-    noMemory: true,
-    nativeToolIds: GROK_NATIVE_TOOLS,
-    nativeToolListHash: computeGrokNativeToolListHash(GROK_NATIVE_TOOLS)
-  };
-}
-
-function agyEvidence(config: NormalizedGatewayConfig): AgyHeadlessAcceptedEvidence {
-  return {
-    version: AGY_BASELINE_VERSION,
-    observedAt: OBSERVED_AT,
-    platform: "darwin",
-    architecture: "arm64",
-    binarySha256: BINARY_SHA256.agy,
-    adapterRevision: AGY_ADAPTER_REVISION,
-    adapterHash: ADAPTER_HASH,
-    platformHash: PLATFORM_HASH,
-    helpHash: HELP_HASH.agy,
-    configHash: configHash(config, "agy"),
-    nativeSurfaceHash: AGY_NATIVE_SURFACE_HASH,
-    modelCatalogHash: computeAgyModelCatalogHash(BUILT_IN_AGY_MODEL_CATALOG),
-    modelCatalogProbeHash: computeAgyModelCatalogProbeHash(BUILT_IN_AGY_MODEL_CATALOG),
-    modelParserHash: AGY_MODEL_PARSER_HASH,
-    outputParserHash: AGY_OUTPUT_PARSER_HASH,
-    sessionIdValidatorHash: AGY_SESSION_ID_VALIDATOR_HASH
-  };
-}
-
-function routeSession(spec: OperationSpec): BoundSpec["executionBinding"]["session"] {
-  return bound(spec).executionBinding.session;
-}
-
-function claudeSession(spec: OperationSpec, context: DriverExecutionContext): ClaudeHeadlessInput["session"] {
-  const session = routeSession(spec);
-  const actions = {
-    "claude.resume_session": "resume",
-    "claude.continue_session": "continue",
-    "claude.fork_session": "fork"
-  } as const;
-  const action = actions[spec.operationId as keyof typeof actions];
-  if (action !== undefined) {
-    if (!session?.nativeSessionId) throw new Error("session_continuation_unavailable");
-    return { action, verifiedNativeSessionId: session.nativeSessionId };
-  }
-  return {
-    action: "fresh",
-    requireCapture: spec.operationId === "claude.capture_session" || context.policy?.memory === "session_only"
-  };
-}
-
-function freshCodexSession(context: DriverExecutionContext): CodexSessionInput {
-  return { action: "fresh", requireCapture: context.policy?.memory === "session_only" };
-}
-
-function codexSession(spec: OperationSpec, context: DriverExecutionContext): CodexSessionInput {
-  const session = routeSession(spec);
-  const actions = {
-    "codex.resume_session": "resume",
-    "codex.continue_session": "continue",
-    "codex.fork_session": "fork"
-  } as const;
-  const action = actions[spec.operationId as keyof typeof actions];
-  if (action !== undefined) {
-    if (!session?.nativeConversationId) throw new Error("session_continuation_unavailable");
-    return { action, verifiedNativeThreadId: session.nativeConversationId };
-  }
-  return spec.operationId === "codex.capture_session"
-    ? { action: "fresh", requireCapture: true }
-    : freshCodexSession(context);
-}
-
-function reviewInput(args: Readonly<Record<string, unknown>>): CodexReviewInput {
-  const selected = [args.uncommitted === true, typeof args.base === "string", typeof args.commit === "string"]
-    .filter(Boolean).length;
-  if (selected > 1) throw new Error("unsupported_field: Codex review target is ambiguous");
-  if (typeof args.commit === "string") {
-    return {
-      operationId: "codex.review",
-      target: { kind: "commit", sha: args.commit },
-      ...(typeof args.title === "string" ? { title: args.title } : {})
-    };
-  }
-  if (typeof args.base === "string") {
-    return { operationId: "codex.review", target: { kind: "base", ref: args.base } };
-  }
-  return { operationId: "codex.review", target: { kind: "uncommitted" } };
-}
-
-function assembleBuiltInExecutionDrivers(
-  options: BuiltInExecutionDriverOptions,
-  runtime?: BuiltInExecutionDriverTestRuntime
-): readonly ProviderDriver[] {
-  const { config, currentDiscovery } = options;
-  const processExecutor = runtime?.processExecutor ?? execute;
-  const claude = createClaudeHeadlessDriver({
-    evidence: claudeEvidence(config),
-    executable: config.providers.claude.binary,
-    timeoutMs: config.timeouts.requestMs,
-    maxOutputBytes: config.output.maxBytes,
-    executor: { run: processExecutor as (command: PreparedCommand, signal: AbortSignal, host?: InvocationProcessHost) => Promise<ClaudeProcessResult> },
-    sessionBindingResolver: async (spec, context) => claudeSession(spec, context),
-    inputResolver: async (spec, context): Promise<ClaudeHeadlessInput> => {
-      const data = bound(spec).executionBinding;
-      const args = data.arguments;
-      const addDirs = writableExtraRoots(spec, context);
-      const structuredSchema = parseJson(args.jsonSchema, "jsonSchema");
-      return {
-        operationId: spec.operationId,
-        prompt: requiredString(args.prompt, "prompt"),
-        modelPolicy: data.modelPolicy,
-        ...(data.requestedModel === null ? {} : { requestedModel: data.requestedModel }),
-        ...(structuredSchema === undefined ? {} : { structuredSchema }),
-        session: claudeSession(spec, context),
-        addDirs,
-        ...(data.effort === null ? {} : { effort: data.effort as ClaudeHeadlessInput["effort"] })
-      };
-    },
-    accessBindingResolver: async (spec, context) => ({
-      readableExtraRoots: writableExtraRoots(spec, context),
-      approvedMcpConfigSnapshotPaths: []
-    })
-  });
-
-  const controlExecutor = runtime?.codexControlExecutor ?? createCodexAppServerControlExecutor({
-    evidence: codexAppEvidence(config),
-    clientFactory: createCodexJsonRpcClientFactory(),
-    profile: STRICT_CODEX_APP_SERVER_01425
-  });
-  const appServerTurnExecutor = runtime?.codexAppServerTurnExecutor ?? createCodexAppServerTurnExecutor({
-    evidence: codexAppEvidence(config),
-    clientFactory: createCodexJsonRpcClientFactory(),
-    profile: STRICT_CODEX_APP_SERVER_01425
-  });
-  const codex = createCodexExecReviewDriver({
-    evidence: codexExecEvidence(config),
-    executable: config.providers.codex.binary,
-    timeoutMs: config.timeouts.requestMs,
-    maxOutputBytes: config.output.maxBytes,
-    executor: { run: processExecutor as (command: PreparedCommand, signal: AbortSignal, host?: InvocationProcessHost) => Promise<CodexProcessResult> },
-    controlExecutor,
-    appServerTurnExecutor,
-    modelCatalogResolver: async () => currentDiscovery()?.providers.codex.models.map(model => model.id) ?? [],
-    sessionBindingResolver: async (spec, context) => codexSession(spec, context),
-    accessBindingResolver: async (spec, context) => {
-      const args = bound(spec).executionBinding.arguments;
-      const readableExtraRoots = writableExtraRoots(spec, context);
-      return {
-        readableExtraRoots,
-        imagePaths: optionalPaths(args.images, "images", spec.executionCwd),
-        outputSchemaPaths: []
-      };
-    },
-    inputResolver: async (spec, context): Promise<CodexDriverInput> => {
-      const data = bound(spec).executionBinding;
-      const args = data.arguments;
-      if (spec.operationId === "codex.review") return reviewInput(args);
-      if (spec.operationId === "codex.fork_session") {
-        const session = routeSession(spec);
-        if (!session?.nativeConversationId) throw new Error("session_continuation_unavailable");
-        return {
-          operationId: "codex.fork_session",
-          method: "thread/fork",
-          params: { threadId: session.nativeConversationId },
-          modelPolicy: data.modelPolicy,
-          ...(data.requestedModel === null ? {} : { requestedModel: data.requestedModel })
-        };
-      }
-      const addDirs = writableExtraRoots(spec, context);
-      const structuredSchema = parseJson(args.jsonSchema, "jsonSchema");
-      return {
-        operationId: spec.operationId,
-        prompt: requiredString(args.prompt, "prompt"),
-        modelPolicy: data.modelPolicy,
-        ...(data.requestedModel === null ? {} : { requestedModel: data.requestedModel }),
-        session: codexSession(spec, context),
-        sandboxMode: context.policy?.sideEffect === "workspace_write" ? "workspace-write" : "read-only",
-        addDirs,
-        images: optionalPaths(args.images, "images", spec.executionCwd),
-        ...(structuredSchema === undefined ? {} : { structuredSchema }),
-        ...(spec.operationId === "codex.web_search" ? { webSearch: true } : {})
-      };
-    }
-  });
-
-  const grokSession = (spec: OperationSpec): GrokSessionInput => {
-    const session = routeSession(spec);
-    if (spec.operationId === "grok.resume_session" || spec.operationId === "grok.continue_session") {
-      if (!session?.nativeSessionId) throw new Error("session_continuation_unavailable");
-      return {
-        action: spec.operationId === "grok.resume_session" ? "resume" : "continue",
-        verifiedNativeSessionId: session.nativeSessionId
-      };
-    }
-    if (spec.operationId === "grok.fork_session") {
-      if (!session?.nativeSessionId) throw new Error("session_continuation_unavailable");
-      return { action: "fork", verifiedNativeSessionId: session.nativeSessionId };
-    }
-    return { action: "fresh", requireCapture: spec.operationId === "grok.capture_session" };
-  };
-  const grok = createGrokHeadlessDriver({
-    evidence: grokEvidence(config),
-    executable: config.providers.grok.binary,
-    timeoutMs: config.timeouts.requestMs,
-    maxOutputBytes: config.output.maxBytes,
-    executor: { run: processExecutor as (command: PreparedCommand, signal: AbortSignal, host?: InvocationProcessHost) => Promise<GrokProcessResult> },
-    sessionBindingResolver: async spec => grokSession(spec),
-    modelBindingResolver: async spec => {
-      const data = bound(spec).executionBinding;
-      return data.modelPolicy === "exact"
-        ? { modelPolicy: "exact", requestedModel: data.requestedModel! }
-        : { modelPolicy: "provider_default" };
-    },
-    inputResolver: async spec => {
-      const data = bound(spec).executionBinding;
-      const args = data.arguments;
-      const structuredSchema = parseJson(args.jsonSchema, "jsonSchema");
-      return {
-        operationId: spec.operationId,
-        prompt: requiredString(args.prompt, "prompt"),
-        modelPolicy: data.modelPolicy,
-        ...(data.requestedModel === null ? {} : { requestedModel: data.requestedModel }),
-        ...(structuredSchema === undefined ? {} : { structuredSchema }),
-        session: grokSession(spec),
-        disableWebSearch: args.disableWebSearch === true
-      };
-    }
-  });
-
-  let agy!: ProviderDriver;
-  const agySession = (spec: OperationSpec): AgySessionInput => {
-    if (spec.operationId !== "agy.resume_session") return { action: "fresh" };
-    const session = routeSession(spec);
-    if (!session?.nativeConversationId) throw new Error("session_continuation_unavailable");
-    return {
-      action: "resume",
-      origin: "known_native",
-      verifiedNativeConversationId: session.nativeConversationId,
-      providerFingerprint: agy.descriptor.evidence.descriptorHash
-    };
-  };
-  agy = createAgyHeadlessDriver({
-    evidence: agyEvidence(config),
-    modelCatalogText: BUILT_IN_AGY_MODEL_CATALOG,
-    executable: config.providers.agy.binary,
-    timeoutMs: config.timeouts.requestMs,
-    maxOutputBytes: config.output.maxBytes,
-    executor: { run: processExecutor as (command: PreparedCommand, signal: AbortSignal, host?: InvocationProcessHost) => Promise<AgyProcessResult> },
-    sessionBindingResolver: async spec => agySession(spec),
-    modelSelectionResolver: async spec => {
-      const data = bound(spec).executionBinding;
-      return spec.operationId === "agy.exact_model" ? { modelLabel: data.requestedModel! } : {};
-    },
-    workspaceBindingResolver: async spec => ({
-      executionCwd: spec.executionCwd,
-      addDirs: optionalPaths(bound(spec).executionBinding.arguments.addDir, "addDir", spec.executionCwd)
-    }),
-    inputResolver: async spec => {
-      const data = bound(spec).executionBinding;
-      const args = data.arguments;
-      return {
-        operationId: spec.operationId,
-        prompt: requiredString(args.prompt, "prompt"),
-        ...(spec.operationId === "agy.exact_model" ? { modelLabel: data.requestedModel! } : {}),
-        ...(data.effort === null ? {} : { effort: data.effort }),
-        ...(typeof args.mode === "string" ? { mode: args.mode as AgyHeadlessInput["mode"] } : {}),
-        session: agySession(spec),
-        addDirs: optionalPaths(args.addDir, "addDir", spec.executionCwd)
-      };
-    }
-  });
-
-  return Object.freeze([claude, codex, grok, agy]);
+export interface BuiltInExecutionDriverTestRuntime {
+  /** Test-only process seam. Product assembly never accepts caller executors. */
+  processExecutor: NonNullable<CompatibilityDriverOptions["processExecutor"]>;
+  /** Test-only one-process Codex app-server turn seam. */
+  codexAppServerTurnExecutor?: CodexAppServerTurnExecutor;
+  /** Test-only exact-search cwd. Product execution uses a Gateway-owned isolated context. */
+  grokXSearchExecutionCwd?: string;
 }
 
 /** Product-owned assembly: callers configure providers, not driver plumbing. */
 export function createBuiltInExecutionDrivers(options: BuiltInExecutionDriverOptions): readonly ProviderDriver[] {
-  // Compatibility is the product default: use the minimal request path instead of
-  // the exact-fingerprint museum drivers. Strict keeps Task 12-18 exact stacks.
-  if (options.config.executionMode === "compatibility") {
-    return createCompatibilityRequestDrivers({
-      config: options.config,
-      currentDiscovery: options.currentDiscovery
-    });
-  }
-  return assembleBuiltInExecutionDrivers(options);
+  return createCompatibilityRequestDrivers({
+    config: options.config,
+    currentDiscovery: options.currentDiscovery
+  });
 }
 
 /** Internal test factory; intentionally absent from the public package API. */
@@ -662,16 +179,13 @@ export function createBuiltInExecutionDriversForTest(
   options: BuiltInExecutionDriverOptions,
   runtime: BuiltInExecutionDriverTestRuntime
 ): readonly ProviderDriver[] {
-  if (options.config.executionMode === "compatibility") {
-    return createCompatibilityRequestDrivers({
-      config: options.config,
-      currentDiscovery: options.currentDiscovery,
-      processExecutor: runtime.processExecutor,
-      codexAppServerTurnExecutor: runtime.codexAppServerTurnExecutor,
-      grokXSearchExecutionCwd: runtime.grokXSearchExecutionCwd ?? process.cwd()
-    });
-  }
-  return assembleBuiltInExecutionDrivers(options, runtime);
+  return createCompatibilityRequestDrivers({
+    config: options.config,
+    currentDiscovery: options.currentDiscovery,
+    processExecutor: runtime.processExecutor,
+    codexAppServerTurnExecutor: runtime.codexAppServerTurnExecutor,
+    grokXSearchExecutionCwd: runtime.grokXSearchExecutionCwd ?? process.cwd()
+  });
 }
 
 // --- Compatibility request drivers (product default path) ---
@@ -1088,29 +602,19 @@ function discoverCompat(
     version: "compat",
     binarySha256: "compat-any-binary"
   };
-  const mode = context.matchMode ?? "compatibility";
-  const match = matchDiscoveryEvidence(mode, live, evidence);
-  // Ordinary compatibility execution is intentionally runnable from a
-  // degraded or stale discovery snapshot. The native process remains the
-  // authority for binary/auth/model failures; discovery is only diagnostic on
-  // this path. Strict callers retain the exact match below.
-  if (mode === "compatibility") {
-    return {
-      provider,
-      driverId,
-      revision,
-      supported: true,
-      ...(match.matched && !match.degraded ? {} : { degraded: true }),
-      ...(match.warnings.length > 0 ? { warnings: Object.freeze([...match.warnings]) } : {}),
-      evidenceHashes: compatibilityEvidenceHashes(descriptorHash, live)
-    };
-  }
-  return discoveryEvidenceFromMatch(
-    { provider, driverId, revision },
-    match,
-    [descriptorHash],
-    compatibilityEvidenceHashes(descriptorHash, live)
-  );
+  const match = matchDiscoveryEvidence(live, evidence);
+  // Ordinary execution is intentionally runnable from a degraded or stale
+  // discovery snapshot. The native process remains the authority for
+  // binary/auth/model failures; discovery is only diagnostic here.
+  return {
+    provider,
+    driverId,
+    revision,
+    supported: true,
+    ...(match.matched && !match.degraded ? {} : { degraded: true }),
+    ...(match.warnings.length > 0 ? { warnings: Object.freeze([...match.warnings]) } : {}),
+    evidenceHashes: compatibilityEvidenceHashes(descriptorHash, live)
+  };
 }
 
 export interface CompatArgvOptions {

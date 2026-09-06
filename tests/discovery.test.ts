@@ -146,12 +146,11 @@ describe("deterministic discovery", () => {
     expect(argvByProvider("agy")).toEqual([
       ["--version"], ["models"], ["--help"]
     ]);
-    expect(nativeControlProbe.seen).toHaveLength(4);
+    expect(nativeControlProbe.seen).toHaveLength(3);
     expect(nativeControlProbe.seen).toEqual(expect.arrayContaining([
       { provider: "codex", operation: "app-server.initialize" },
       { provider: "codex", operation: "account/read" },
-      { provider: "codex", operation: "model/list" },
-      { provider: "grok", operation: "acp.initialize" }
+      { provider: "codex", operation: "model/list" }
     ]));
   });
 
@@ -508,9 +507,8 @@ describe("deterministic discovery", () => {
         expect.objectContaining({ probeId: "model/list", outcome: "unknown" })
       ])
     );
-    expect(snapshot.providers.grok.evidence).toEqual(
-      expect.arrayContaining([expect.objectContaining({ probeId: "acp.initialize", outcome: "unknown" })])
-    );
+    // Grok declares no native-control probe: the ACP driver retired with strict mode.
+    expect(snapshot.providers.grok.evidence.map(item => item.probeId)).not.toContain("acp.initialize");
   });
 
   it("refreshes once at startup and only again when explicitly requested", async () => {

@@ -17,22 +17,11 @@ import { isExecutableOperation } from "../src/execution/service.js";
 import { PROVIDER_ADAPTER_REVISION } from "../src/jobs/runtimeRevisions.js";
 import type { OperationSpec } from "../src/jobs/types.js";
 import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
-import { AGY_BASELINE_VERSION } from "../src/providers/drivers/agy/descriptor.js";
 import {
-  computeAgyModelCatalogProbeHash,
-  parseAgyModelCatalog
-} from "../src/providers/drivers/agy/normalize.js";
-import {
-  BUILT_IN_AGY_RELEASE_EVIDENCE,
-  BUILT_IN_AGY_MODEL_CATALOG,
   createBuiltInExecutionDrivers,
   createBuiltInExecutionDriversForTest
 } from "../src/providers/drivers/builtins.js";
-import { CLAUDE_BASELINE_VERSION } from "../src/providers/drivers/claude/descriptor.js";
-import { CODEX_BASELINE_VERSION } from "../src/providers/drivers/codex/descriptor.js";
 import type { CodexAppServerTurnExecutor } from "../src/providers/drivers/codex/appServer.js";
-import type { CodexControlExecutor } from "../src/providers/drivers/codex/exec.js";
-import { GROK_BASELINE_VERSION } from "../src/providers/drivers/grok/descriptor.js";
 import {
   GROK_COMPAT_X_SEARCH_BINARY_SHA256,
   GROK_COMPAT_X_SEARCH_VERSION
@@ -58,15 +47,18 @@ import {
 import { agentTools } from "../src/tools/agentTools.js";
 import type { ProviderId } from "../src/types.js";
 
+// Fixture-only CLI versions. Compatibility execution does not pin any of them.
 const versions: Record<ProviderId, string> = {
-  claude: CLAUDE_BASELINE_VERSION,
-  codex: CODEX_BASELINE_VERSION,
-  grok: GROK_BASELINE_VERSION,
-  agy: AGY_BASELINE_VERSION
+  claude: "1.0.0 (Claude Code)",
+  codex: "codex-cli 0.142.5",
+  grok: "grok 0.2.106",
+  agy: "1.1.0"
 };
 
+const AGY_FIXTURE_MODELS = Object.freeze(["Gemini 3.5 Flash (Medium)", "Gemini 3.1 Pro (High)"]);
+
 function discoveredProvider(provider: ProviderId, build: DriverSupportedBuild): ProviderDiscovery {
-  const models = provider === "agy" ? parseAgyModelCatalog(BUILT_IN_AGY_MODEL_CATALOG) : [];
+  const models = provider === "agy" ? AGY_FIXTURE_MODELS.map(id => ({ id, label: id })) : [];
   return {
     provider,
     binary: "present",
@@ -97,7 +89,7 @@ function discoveredProvider(provider: ProviderId, build: DriverSupportedBuild): 
       outcome: "success",
       networkDomain: "local",
       observedAt: "2026-07-09T00:00:00.000Z",
-      fingerprint: computeAgyModelCatalogProbeHash(BUILT_IN_AGY_MODEL_CATALOG)
+      fingerprint: fingerprint({ models: AGY_FIXTURE_MODELS })
     }] : [],
     warnings: []
   };
@@ -288,22 +280,6 @@ describe("built-in execution driver assembly", () => {
     });
   });
 
-  it("keeps the Antigravity release archive and extracted executable evidence distinct", () => {
-    const agy = createBuiltInExecutionDrivers({
-      config: normalizeGatewayConfig({ version: 1, executionMode: "strict" }),
-      currentDiscovery: () => undefined
-    }).find(driver => driver.descriptor.provider === "agy")!;
-
-    expect(BUILT_IN_AGY_RELEASE_EVIDENCE).toEqual({
-      sourceUrl: "https://github.com/google-antigravity/antigravity-cli/releases/tag/1.1.0",
-      releaseArchiveSha256: "0697f826ec64072bda426522cf239bb5400d730e9205cd3a1a83912e965b8d9c",
-      extractedBinarySha256: "e52c54d9340bee3dc529acc9539be8909a606102f8616975615f74415c3629c0"
-    });
-    expect(agy.descriptor.supportedBuilds[0]!.binarySha256)
-      .toBe(BUILT_IN_AGY_RELEASE_EVIDENCE.extractedBinarySha256);
-    expect(agy.descriptor.supportedBuilds[0]!.binarySha256)
-      .not.toBe(BUILT_IN_AGY_RELEASE_EVIDENCE.releaseArchiveSha256);
-  });
 
   it("verifies compatibility Codex exact models from the same native thread and fails closed on mismatch", async () => {
     const executionCwd = "/tmp/gateway-compat-exact-model";
@@ -1828,9 +1804,13 @@ describe("built-in execution driver assembly", () => {
     expect(nativeToolRequirementsForOperation("grok.x_search")).toEqual(["x_search"]);
 
     const codex = createBuiltInExecutionDrivers({
-      config: normalizeGatewayConfig({ version: 1, executionMode: "strict" }),
+      config: normalizeGatewayConfig({ version: 1 }),
       currentDiscovery: () => undefined
     }).find(driver => driver.descriptor.provider === "codex")!;
+    const searchAccess = {
+      ...codex.descriptor.access,
+      supports: { ...codex.descriptor.access.supports, knownTools: ["request", "web_search"] }
+    };
     const candidate: RouterCandidateInput = {
       provider: "codex",
       operationId: "codex.web_search",
@@ -1849,7 +1829,7 @@ describe("built-in execution driver assembly", () => {
         networkDomains: ["agentToolEgress"],
         tools: nativeToolRequirementsForOperation("codex.web_search")
       },
-      policyDescriptor: codex.descriptor.access,
+      policyDescriptor: searchAccess,
       nativeFallbackControl: codex.descriptor.model.nativeFallbackControl,
       actualModelVerification: codex.descriptor.model.actualModelVerification,
       uniqueCapabilityFit: 1,
@@ -1893,7 +1873,6 @@ describe("built-in execution driver assembly", () => {
     const temporary = await mkdtemp(join(tmpdir(), "gateway-builtins-"));
     const config = normalizeGatewayConfig({
       version: 1,
-      executionMode: "strict",
       tools: { surface: "full" },
       stateBaseDir: join(temporary, "state")
     });
@@ -1928,8 +1907,9 @@ describe("built-in execution driver assembly", () => {
         "agy_request",
         "agy_resume_conversation"
       ]));
-      expect(listed.tools.map(tool => tool.name)).toContain("claude_structured_request");
-      expect(listed.tools.map(tool => tool.name)).toContain("codex_review");
+      // Strict-only facades (claude_structured_request, codex_review) retired with
+      // the exact-fingerprint drivers; the compatibility surface never carried them.
+      expect(listed.tools.map(tool => tool.name)).not.toContain("codex_review");
     } finally {
       await client.close().catch(() => undefined);
       await gateway.close();
@@ -2130,8 +2110,6 @@ describe("built-in execution driver assembly", () => {
     );
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "built-in-product-callthrough", version: "1" });
-    let compatibilityRuntime: typeof runtime | undefined;
-    let compatibilityClient: Client | undefined;
     try {
       await runtime.startup();
       await Promise.all([runtime.server.connect(serverTransport), client.connect(clientTransport)]);
@@ -2141,47 +2119,6 @@ describe("built-in execution driver assembly", () => {
       const listed = await client.listTools();
       const listedNames = new Set(listed.tools.map(tool => tool.name));
 
-      // Strict owns structured/review/native-fork; the product-default
-      // compatibility driver owns the public media path. Keep both real
-      // product assemblies so every stable executable operation is exercised.
-      const compatibilityConfig = normalizeGatewayConfig({
-        version: 1,
-        executionMode: "compatibility",
-        tools: { surface: "full" },
-        stateBaseDir: join(temporary, "compatibility-state")
-      });
-      let compatibilitySnapshot: DiscoverySnapshot | undefined;
-      const compatibilityFixtureDrivers = createBuiltInExecutionDriversForTest({
-        config: compatibilityConfig,
-        currentDiscovery: () => compatibilitySnapshot
-      }, { processExecutor, codexControlExecutor, codexAppServerTurnExecutor });
-      compatibilitySnapshot = {
-        revision: "built-in-product-callthrough-compatibility-snapshot",
-        observedAt: "2026-07-14T00:00:00.000Z",
-        providers: Object.fromEntries(compatibilityFixtureDrivers.map(driver => [
-          driver.descriptor.provider,
-          discoveredProvider(driver.descriptor.provider, driver.descriptor.supportedBuilds[0]!)
-        ])) as DiscoverySnapshot["providers"]
-      };
-      const compatibilityDiscovery = {
-        startup: async () => compatibilitySnapshot!,
-        refresh: async () => compatibilitySnapshot!,
-        current: () => compatibilitySnapshot,
-        invalidate: () => undefined
-      } as unknown as DiscoveryManager;
-      compatibilityRuntime = createGatewayServerForTest(
-        { config: compatibilityConfig, discovery: compatibilityDiscovery },
-        { processExecutor, codexControlExecutor, codexAppServerTurnExecutor }
-      );
-      const [compatibilityClientTransport, compatibilityServerTransport] = InMemoryTransport.createLinkedPair();
-      compatibilityClient = new Client({ name: "built-in-product-callthrough-compatibility", version: "1" });
-      await compatibilityRuntime.startup();
-      await Promise.all([
-        compatibilityRuntime.server.connect(compatibilityServerTransport),
-        compatibilityClient.connect(compatibilityClientTransport)
-      ]);
-      const compatibilityRegistry = CapabilityRegistry.catalog(compatibilitySnapshot, compatibilityConfig);
-      const compatibilityListed = await compatibilityClient.listTools();
 
       const codexTool = listed.tools.find(tool => tool.name === "codex_exec")!;
       expect(codexTool.inputSchema.properties).toHaveProperty("workingDir");
@@ -2241,15 +2178,9 @@ describe("built-in execution driver assembly", () => {
       expect(listedNames.has("grok_x_search")).toBe(false);
       expect(runtime.jobRepository?.list()).toEqual([]);
 
-      const strictByProvider = Object.fromEntries(fixtureDrivers.map(driver => [
+      const driversByProvider = Object.fromEntries(fixtureDrivers.map(driver => [
         driver.descriptor.provider, driver
       ])) as Record<ProviderId, ProviderDriver>;
-      const compatibilityByProvider = Object.fromEntries(compatibilityFixtureDrivers.map(driver => [
-        driver.descriptor.provider, driver
-      ])) as Record<ProviderId, ProviderDriver>;
-      const compatRuntime = compatibilityRuntime;
-      const compatClient = compatibilityClient;
-      if (!compatRuntime || !compatClient) throw new Error("Compatibility callthrough fixture did not start");
 
       type FixtureSessionAccess = {
         workspaceScope: "workspace";
@@ -2305,45 +2236,37 @@ describe("built-in execution driver assembly", () => {
       } as const;
       seedContinuableSession(
         runtime,
-        strictByProvider,
+        driversByProvider,
         "codex",
         "gateway-codex-product-session",
         "codex-thread-1",
         workspaceSessionAccess
       );
       seedContinuableSession(
-        compatRuntime,
-        compatibilityByProvider,
+        runtime,
+        driversByProvider,
         "claude",
         "gateway-claude-product-session",
         "claude-session-1",
         workspaceSessionAccess
       );
       seedContinuableSession(
-        compatRuntime,
-        compatibilityByProvider,
-        "codex",
-        "gateway-codex-product-session",
-        "codex-thread-1",
-        workspaceSessionAccess
-      );
-      seedContinuableSession(
-        compatRuntime,
-        compatibilityByProvider,
+        runtime,
+        driversByProvider,
         "grok",
         "gateway-grok-product-session",
         "grok-session-1",
         grokSessionAccess
       );
       seedContinuableSession(
-        compatRuntime,
-        compatibilityByProvider,
+        runtime,
+        driversByProvider,
         "agy",
         "gateway-agy-product-session",
         "native-agy-product-conversation",
         agySessionAccess
       );
-      expect(compatRuntime.jobRepository?.list()).toEqual([]);
+      expect(runtime.jobRepository?.list()).toEqual([]);
 
       const structuredSchema = JSON.stringify({
         type: "object",
@@ -2355,7 +2278,7 @@ describe("built-in execution driver assembly", () => {
       // coverage from tool definitions, registry entries, or fixture drivers.
       const stableOperationMatrix = [
         {
-          operationId: "claude.request", provider: "claude", lane: "compatibility",
+          operationId: "claude.request", provider: "claude",
           facade: "claude_request", definition: "request",
           input: { prompt: "fixture Claude request" },
           catalogSideEffect: "workspace_write", routeSideEffect: "workspace_write",
@@ -2363,20 +2286,7 @@ describe("built-in execution driver assembly", () => {
           execution: { kind: "process", executable: "claude", argvContains: ["-p", "--output-format"] }
         },
         {
-          operationId: "claude.structured_request", provider: "claude", lane: "strict",
-          facade: "claude_structured_request", definition: "request",
-          input: {
-            prompt: "fixture Claude structured request", jsonSchema: structuredSchema,
-            policy: { writableRoots: [process.cwd()] }
-          },
-          catalogSideEffect: "workspace_write", routeSideEffect: "workspace_write",
-          schemaRequired: ["prompt", "jsonSchema"],
-          schemaProperties: ["prompt", "jsonSchema", "responseMode", "idempotencyKey", "policy"],
-          execution: { kind: "process", executable: "claude", argvContains: ["--json-schema"] },
-          expectedStructured: { answer: "fixture" }
-        },
-        {
-          operationId: "claude.resume_session", provider: "claude", lane: "compatibility",
+          operationId: "claude.resume_session", provider: "claude",
           facade: "agent_continue", definition: "agent",
           input: {
             prompt: "fixture Claude continuation", sessionId: "gateway-claude-product-session",
@@ -2388,7 +2298,7 @@ describe("built-in execution driver assembly", () => {
           execution: { kind: "process", executable: "claude", argvContains: ["--resume", "claude-session-1"] }
         },
         {
-          operationId: "codex.request", provider: "codex", lane: "compatibility",
+          operationId: "codex.request", provider: "codex",
           facade: "codex_exec", definition: "request",
           input: { prompt: "fixture Codex request" },
           catalogSideEffect: "workspace_write", routeSideEffect: "workspace_write",
@@ -2396,7 +2306,7 @@ describe("built-in execution driver assembly", () => {
           execution: { kind: "app_server", sessionAction: "fresh" }
         },
         {
-          operationId: "codex.resume_session", provider: "codex", lane: "compatibility",
+          operationId: "codex.resume_session", provider: "codex",
           facade: "agent_continue", definition: "agent",
           input: {
             prompt: "fixture Codex continuation", sessionId: "gateway-codex-product-session",
@@ -2408,11 +2318,11 @@ describe("built-in execution driver assembly", () => {
           execution: { kind: "app_server", sessionAction: "resume" }
         },
         {
-          operationId: "codex.fork_session", provider: "codex", lane: "strict",
+          operationId: "codex.fork_session", provider: "codex",
           facade: "codex_fork_session", definition: "request",
           input: {
             prompt: "fixture Codex fork", sessionId: "gateway-codex-product-session",
-            policy: { writableRoots: [process.cwd()], continuationIntent: true }
+            policy: { continuationIntent: true }
           },
           catalogSideEffect: "workspace_write", routeSideEffect: "workspace_write",
           schemaRequired: ["prompt", "sessionId"],
@@ -2420,15 +2330,7 @@ describe("built-in execution driver assembly", () => {
           execution: { kind: "app_server", sessionAction: "fork" }
         },
         {
-          operationId: "codex.review", provider: "codex", lane: "strict",
-          facade: "codex_review", definition: "request",
-          input: { uncommitted: true, policy: { writableRoots: [process.cwd()] } },
-          catalogSideEffect: "workspace_write", routeSideEffect: "workspace_write",
-          schemaRequired: [], schemaProperties: ["uncommitted", "responseMode", "idempotencyKey", "policy"],
-          execution: { kind: "process", executable: "codex", argvContains: ["review", "--uncommitted"] }
-        },
-        {
-          operationId: "codex.generate_image", provider: "codex", lane: "compatibility",
+          operationId: "codex.generate_image", provider: "codex",
           facade: "codex_generate_image", definition: "request",
           input: {
             prompt: "fixture Codex image", aspectRatio: "1:1", workingDir: temporary
@@ -2440,7 +2342,7 @@ describe("built-in execution driver assembly", () => {
           expectedMedia: { path: codexImagePath, kind: "image" }
         },
         {
-          operationId: "grok.request", provider: "grok", lane: "compatibility",
+          operationId: "grok.request", provider: "grok",
           facade: "grok_request", definition: "request",
           input: { prompt: "fixture Grok request" },
           catalogSideEffect: "external_write", routeSideEffect: "external_write",
@@ -2448,7 +2350,7 @@ describe("built-in execution driver assembly", () => {
           execution: { kind: "process", executable: "grok", argvContains: ["-p", "--output-format"] }
         },
         {
-          operationId: "grok.resume_session", provider: "grok", lane: "compatibility",
+          operationId: "grok.resume_session", provider: "grok",
           facade: "agent_continue", definition: "agent",
           input: {
             prompt: "fixture Grok continuation", sessionId: "gateway-grok-product-session",
@@ -2460,7 +2362,7 @@ describe("built-in execution driver assembly", () => {
           execution: { kind: "process", executable: "grok", argvContains: ["--resume", "grok-session-1"] }
         },
         {
-          operationId: "grok.generate_image", provider: "grok", lane: "compatibility",
+          operationId: "grok.generate_image", provider: "grok",
           facade: "grok_generate_image", definition: "request",
           input: { prompt: "fixture Grok image", aspectRatio: "1:1" },
           catalogSideEffect: "external_write", routeSideEffect: "external_write",
@@ -2470,7 +2372,7 @@ describe("built-in execution driver assembly", () => {
           expectedMedia: grokMediaExpectation("grok.generate_image", "image")
         },
         {
-          operationId: "grok.edit_image", provider: "grok", lane: "compatibility",
+          operationId: "grok.edit_image", provider: "grok",
           facade: "grok_edit_image", definition: "request",
           input: { prompt: "fixture Grok edit", image: grokSourceImagePath },
           catalogSideEffect: "external_write", routeSideEffect: "external_write",
@@ -2480,7 +2382,7 @@ describe("built-in execution driver assembly", () => {
           expectedMedia: grokMediaExpectation("grok.edit_image", "image")
         },
         {
-          operationId: "grok.generate_video", provider: "grok", lane: "compatibility",
+          operationId: "grok.generate_video", provider: "grok",
           facade: "grok_generate_video", definition: "request",
           input: { prompt: "fixture Grok video", image: grokSourceImagePath, duration: 6 },
           catalogSideEffect: "external_write", routeSideEffect: "external_write",
@@ -2490,7 +2392,7 @@ describe("built-in execution driver assembly", () => {
           expectedMedia: grokMediaExpectation("grok.generate_video", "video")
         },
         {
-          operationId: "agy.request", provider: "agy", lane: "compatibility",
+          operationId: "agy.request", provider: "agy",
           facade: "agy_request", definition: "request",
           input: {
             prompt: "fixture Antigravity request",
@@ -2501,7 +2403,7 @@ describe("built-in execution driver assembly", () => {
           execution: { kind: "process", executable: "agy", argvContains: ["--print"] }
         },
         {
-          operationId: "agy.resume_session", provider: "agy", lane: "compatibility",
+          operationId: "agy.resume_session", provider: "agy",
           facade: "agy_resume_conversation", definition: "request",
           input: {
             prompt: "fixture Antigravity continuation", conversation: "gateway-agy-product-session",
@@ -2521,12 +2423,10 @@ describe("built-in execution driver assembly", () => {
       ] as const;
       const expectedStableOperationIds = [
         "claude.request",
-        "claude.structured_request",
         "claude.resume_session",
         "codex.request",
         "codex.resume_session",
         "codex.fork_session",
-        "codex.review",
         "codex.generate_image",
         "grok.request",
         "grok.resume_session",
@@ -2548,33 +2448,21 @@ describe("built-in execution driver assembly", () => {
       expect(stableOperationMatrix.map(testCase => testCase.operationId).sort())
         .toEqual(sortedExpectedStableOperationIds);
       expect(stableExecutableIds(registry)).toEqual(sortedExpectedStableOperationIds);
-      expect(stableExecutableIds(compatibilityRegistry)).toEqual(sortedExpectedStableOperationIds);
 
-      const lanes = {
-        strict: { registry, fixtureDrivers, runtime, client, listed },
-        compatibility: {
-          registry: compatibilityRegistry,
-          fixtureDrivers: compatibilityFixtureDrivers,
-          runtime: compatRuntime,
-          client: compatClient,
-          listed: compatibilityListed
-        }
-      };
       const executed: string[] = [];
       const processExecuted: string[] = [];
       const controlExecuted: string[] = [];
       const appServerExecuted: string[] = [];
       const ajv = new Ajv({ strict: false, allErrors: true });
       for (const testCase of stableOperationMatrix) {
-        const lane = lanes[testCase.lane];
-        const descriptor = lane.registry.get(testCase.operationId);
+        const descriptor = registry.get(testCase.operationId);
         expect(descriptor).toMatchObject({
           provider: testCase.provider,
           maturity: "stable",
           disposition: "exposed",
           sideEffect: testCase.catalogSideEffect
         });
-        const fixtureDriver = lane.fixtureDrivers.find(driver =>
+        const fixtureDriver = fixtureDrivers.find(driver =>
           driver.descriptor.provider === testCase.provider &&
           driver.descriptor.operations.some(operation =>
             operation.operationId === testCase.operationId &&
@@ -2610,7 +2498,7 @@ describe("built-in execution driver assembly", () => {
           expect(ajv.compile(definition!.inputSchema)(facadeInput)).toBe(true);
         }
 
-        const listedFacade = lane.listed.tools.find(tool => tool.name === testCase.facade);
+        const listedFacade = listed.tools.find(tool => tool.name === testCase.facade);
         expect(listedFacade).toBeDefined();
         const listedProperties = listedFacade!.inputSchema.properties ?? {};
         for (const property of testCase.schemaProperties) {
@@ -2624,7 +2512,7 @@ describe("built-in execution driver assembly", () => {
         const processCallsBefore = processExecutor.mock.calls.length;
         const controlCallsBefore = codexControlExecutor.call.mock.calls.length;
         const appServerCallsBefore = vi.mocked(codexAppServerTurnExecutor.execute).mock.calls.length;
-        const queued = await lane.client.callTool({
+        const queued = await client.callTool({
           name: testCase.facade,
           arguments: facadeInput
         });
@@ -2647,7 +2535,7 @@ describe("built-in execution driver assembly", () => {
         expect(ajv.compile(listedFacade!.outputSchema!)(queued.structuredContent)).toBe(true);
 
         const jobId = (queued.structuredContent?.job as { jobId: string }).jobId;
-        const queuedJob = lane.runtime.jobRepository!.get(jobId)!;
+        const queuedJob = runtime.jobRepository!.get(jobId)!;
         expect(queuedJob.state).toBe("queued");
         expect(queuedJob.operationSpec).toMatchObject({
           operationId: testCase.operationId,
@@ -2655,7 +2543,7 @@ describe("built-in execution driver assembly", () => {
           driverId: fixtureDriver!.descriptor.driverId
         });
         expect(descriptor!.driverIds).toContain(fixtureDriver!.descriptor.driverId);
-        const routeDecision = lane.runtime.jobRepository!.executionEnvelope(jobId).routeDecision as {
+        const routeDecision = runtime.jobRepository!.executionEnvelope(jobId).routeDecision as {
           executionAccessProfile: { sideEffect: string; gatewayPersistenceMode: string };
         };
         expect(routeDecision.executionAccessProfile, testCase.operationId).toMatchObject({
@@ -2664,22 +2552,22 @@ describe("built-in execution driver assembly", () => {
         });
 
         try {
-          await lane.runtime.jobDispatcher!.scanOnce();
+          await runtime.jobDispatcher!.scanOnce();
         } catch (error) {
           throw new Error(`product callthrough failed for ${testCase.operationId}`, { cause: error });
         }
-        const storedJob = lane.runtime.jobRepository!.get(jobId)!;
+        const storedJob = runtime.jobRepository!.get(jobId)!;
         if (storedJob.state !== "succeeded") {
           throw new Error(
             `product callthrough job failed for ${testCase.operationId}: ${JSON.stringify({
               result: storedJob.result,
               error: storedJob.error,
-              events: lane.runtime.eventRepository!.list({ jobId, limit: 100 }).events,
+              events: runtime.eventRepository!.list({ jobId, limit: 100 }).events,
               appServerCalls: vi.mocked(codexAppServerTurnExecutor.execute).mock.calls.slice(appServerCallsBefore)
             })}`
           );
         }
-        expect(lane.runtime.eventRepository!.list({ jobId, limit: 100 }).events
+        expect(runtime.eventRepository!.list({ jobId, limit: 100 }).events
           .filter(event => event.kind === "completed")).toHaveLength(1);
 
         if (testCase.execution.kind === "process") {
@@ -2707,7 +2595,7 @@ describe("built-in execution driver assembly", () => {
           appServerExecuted.push(testCase.operationId);
         }
 
-        const result = await lane.client.callTool({ name: "job_result", arguments: { jobId } });
+        const result = await client.callTool({ name: "job_result", arguments: { jobId } });
         expect(result.structuredContent).toMatchObject({
           ok: true,
           value: {
@@ -2759,8 +2647,6 @@ describe("built-in execution driver assembly", () => {
         "codex.resume_session"
       ]);
     } finally {
-      await compatibilityClient?.close().catch(() => undefined);
-      await compatibilityRuntime?.close();
       await client.close().catch(() => undefined);
       await runtime.close();
       await Promise.all([...grokMediaSessionDirectories].map(directory =>
@@ -2771,144 +2657,4 @@ describe("built-in execution driver assembly", () => {
     }
   );
 
-  it("calls through product-owned built-ins and binds continuation, search, paths, and extra directories", async () => {
-    const run = vi.fn(async (command: { executable: string; argv: readonly string[] }) => {
-      const resumed = command.argv[command.argv.indexOf("--resume") + 1];
-      if (command.executable === "claude") {
-        const sessionId = command.argv.includes("--resume") ? resumed : "claude-session-1";
-        return {
-          exitCode: 0, signal: null, stderr: "", timedOut: false, cancelled: false,
-          outputOverflow: false, terminationConfirmed: true,
-          stdout: [
-            JSON.stringify({ type: "system", subtype: "init", model: "claude-fixture", session_id: sessionId }),
-            JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "ok", session_id: sessionId })
-          ].join("\n")
-        };
-      }
-      if (command.executable === "codex") {
-        return {
-          exitCode: 0, signal: null, stderr: "", timedOut: false, cancelled: false,
-          outputOverflow: false, terminationConfirmed: true,
-          stdout: [
-            JSON.stringify({ type: "thread.started", thread_id: "codex-thread-1" }),
-            JSON.stringify({ type: "turn.started" }),
-            JSON.stringify({ type: "item.completed", item: { id: "item-1", type: "agent_message", text: "ok" } }),
-            JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 0 } })
-          ].join("\n")
-        };
-      }
-      if (command.executable === "grok") {
-        const sessionId = command.argv.includes("--resume") ? resumed : "grok-session-1";
-        return {
-          exitCode: 0, signal: null, stderr: "", timedOut: false, cancelled: false,
-          outputOverflow: false, terminationConfirmed: true,
-          stdout: JSON.stringify({ type: "result", text: "ok", sessionId, actualModel: "grok-fixture" })
-        };
-      }
-      return {
-        exitCode: 0, signal: null, stderr: "", timedOut: false, cancelled: false,
-        outputOverflow: false, terminationConfirmed: true, stdout: "Antigravity fixture response."
-      };
-    });
-    const drivers = createBuiltInExecutionDriversForTest({
-      config: normalizeGatewayConfig({ version: 1, executionMode: "strict" }),
-      currentDiscovery: () => undefined
-    }, { processExecutor: run, codexAppServerTurnExecutor: fixtureCodexTurnExecutor() });
-    const byProvider = Object.fromEntries(drivers.map(driver => [driver.descriptor.provider, driver])) as Record<ProviderId, ProviderDriver>;
-
-    for (const provider of ["claude", "codex", "grok", "agy"] as const) {
-      const driver = byProvider[provider];
-      const prepared = await driver.prepare(
-        boundOperation(driver, `${provider}.request`, { prompt: "fixture prompt" }),
-        context(provider)
-      );
-      const raw = await driver.execute(prepared, { emit() {} }, new AbortController().signal);
-      await expect(driver.normalize(raw, `${provider}.request`)).resolves.toMatchObject({ provider, text: expect.any(String) });
-    }
-    expect(run).toHaveBeenCalledTimes(3);
-
-    const claudeSession = {
-      provider: "claude" as const,
-      providerFingerprint: "f".repeat(64),
-      nativeSessionId: "claude-native-1"
-    };
-    for (const operationId of ["claude.resume_session", "claude.continue_session", "claude.fork_session"] as const) {
-      const prepared = await byProvider.claude.prepare(
-        boundOperation(byProvider.claude, operationId, { prompt: "continue" }, { session: claudeSession }),
-        context("claude", true)
-      );
-      expect(prepared.command.argv).toContain("--resume");
-      expect(prepared.command.argv).toContain("claude-native-1");
-      expect(prepared.command.argv.includes("--fork-session")).toBe(operationId === "claude.fork_session");
-    }
-
-    const codexSearch = await byProvider.codex.prepare(
-      boundOperation(byProvider.codex, "codex.web_search", { prompt: "search" }),
-      context("codex", false, { network: { agentToolEgress: "allow" } })
-    );
-    expect(codexSearch.command.argv).toEqual(["app-server"]);
-    const codexReview = await byProvider.codex.prepare(
-      boundOperation(byProvider.codex, "codex.review", { prompt: "review" }),
-      context("codex")
-    );
-    expect(codexReview.command.argv.slice(0, 3)).toEqual(["exec", "--json", "review"]);
-    await expect(byProvider.codex.prepare(
-      boundOperation(byProvider.codex, "codex.structured_request", {
-        prompt: "structured",
-        jsonSchema: JSON.stringify({ type: "object", additionalProperties: false, properties: { answer: { type: "string" } }, required: ["answer"] })
-      }),
-      context("codex")
-    )).resolves.toMatchObject({ command: { argv: ["app-server"] } });
-
-    const executionCwd = "/tmp/gateway-image-execution-cwd";
-    expect(process.cwd()).not.toBe(executionCwd);
-    const codexImages = await byProvider.codex.prepare(
-      boundOperation(byProvider.codex, "codex.image_input", { prompt: "inspect", images: ["images/a.png", "./images/b.png"] }, { executionCwd }),
-      context("codex")
-    );
-    expect(codexImages.command.argv).toEqual(["app-server"]);
-    for (const images of [[""], ["images/a.png", "./images/a.png"]]) {
-      await expect(byProvider.codex.prepare(
-        boundOperation(byProvider.codex, "codex.image_input", { prompt: "inspect", images }, { executionCwd }),
-        context("codex")
-      )).rejects.toThrow("capability_unavailable");
-    }
-
-    const grokSession = {
-      provider: "grok" as const,
-      providerFingerprint: "e".repeat(64),
-      nativeSessionId: "grok-native-1"
-    };
-    for (const operationId of ["grok.resume_session", "grok.continue_session"] as const) {
-      const prepared = await byProvider.grok.prepare(
-        boundOperation(byProvider.grok, operationId, { prompt: "continue" }, { session: grokSession }),
-        context("grok", true)
-      );
-      expect(prepared.command.argv).toEqual(expect.arrayContaining(["--resume", "grok-native-1"]));
-    }
-    const grokStructured = await byProvider.grok.prepare(
-      boundOperation(byProvider.grok, "grok.structured_request", {
-        prompt: "structured",
-        jsonSchema: JSON.stringify({ type: "object", additionalProperties: false, properties: { answer: { type: "string" } }, required: ["answer"] })
-      }),
-      context("grok")
-    );
-    expect(grokStructured.command.argv).toContain("--json-schema");
-
-    const agySession = {
-      provider: "agy" as const,
-      providerFingerprint: byProvider.agy.descriptor.evidence.descriptorHash,
-      nativeConversationId: "agy-conversation-1"
-    };
-    const agyResume = await byProvider.agy.prepare(
-      boundOperation(byProvider.agy, "agy.resume_session", { prompt: "continue" }, { session: agySession }),
-      context("agy", true)
-    );
-    expect(agyResume.command.argv).toEqual(expect.arrayContaining(["--conversation", "agy-conversation-1"]));
-    const agyWorkspace = await byProvider.agy.prepare(
-      boundOperation(byProvider.agy, "agy.workspace", { prompt: "workspace", addDir: ["../shared"] }, { executionCwd }),
-      context("agy", false, { workspaceScope: "workspace_plus" })
-    );
-    expect(agyWorkspace.command.argv).toEqual(expect.arrayContaining(["--add-dir", "/tmp/shared"]));
-  });
 });

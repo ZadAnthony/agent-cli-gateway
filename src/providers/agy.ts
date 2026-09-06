@@ -1,5 +1,3 @@
-import { z } from "zod";
-
 import {
   COMMON_OUT_OF_SCOPE_OPERATIONS,
   FOLLOW_ON_CATALOG_OPERATIONS,
@@ -7,10 +5,6 @@ import {
 } from "../capabilities/descriptors.js";
 import type { PreparedCommand, ProviderCapabilities, ProviderModel } from "../types.js";
 import type { ProviderAdapterOptions } from "./base.js";
-import {
-  createAgyHeadlessDriver,
-  type CreateAgyHeadlessDriverOptions
-} from "./drivers/agy/headless.js";
 import type { ProviderDriver } from "./drivers/types.js";
 import { StaticProviderAdapter } from "./shared.js";
 
@@ -115,20 +109,10 @@ export function parseAgyModels(stdout: string): ProviderModel[] {
   return models;
 }
 
-export interface AgyV1DriverOptions {
-  headless?: CreateAgyHeadlessDriverOptions;
-}
-
-export interface AgyProviderOptions extends ProviderAdapterOptions {
-  /** Task 17 owns common-runtime activation; Task 16 drivers require explicit evidence injection. */
-  v1?: AgyV1DriverOptions;
-}
+export type AgyProviderOptions = ProviderAdapterOptions;
 
 export class AgyProvider extends StaticProviderAdapter {
-  readonly v1Drivers?: readonly ProviderDriver[];
-
   constructor(options: AgyProviderOptions = {}) {
-    const { v1, ...adapterOptions } = options;
     super(
       {
         id: "agy",
@@ -138,69 +122,8 @@ export class AgyProvider extends StaticProviderAdapter {
         capabilities,
         parseModels: parseAgyModels
       },
-      adapterOptions
+      options
     );
-
-    if (v1?.headless) {
-      this.v1Drivers = Object.freeze([createAgyHeadlessDriver(v1.headless)]);
-    }
   }
 
-  prepareRequest(input: unknown): PreparedCommand {
-    const request = AgyRequestSchema.parse(input);
-    const argv = ["--print", request.prompt];
-
-    if (request.model) {
-      argv.push("--model", request.model);
-    }
-
-    if (request.effort) {
-      argv.push("--effort", request.effort);
-    }
-
-    if (request.mode) {
-      argv.push("--mode", request.mode);
-    }
-
-    if (request.conversation) {
-      argv.push("--conversation", request.conversation);
-    } else if (request.continue) {
-      argv.push("--continue");
-    }
-
-    for (const dir of request.addDir ?? []) {
-      argv.push("--add-dir", dir);
-    }
-
-    return this.makeRequestCommand(argv, "text");
-  }
-
-  prepareResumeConversation(input: unknown): PreparedCommand {
-    const request = AgyResumeConversationSchema.parse(input);
-    return this.prepareRequest(request);
-  }
 }
-
-export const AgyRequestSchema = z
-  .object({
-    prompt: z.string().min(1),
-    model: z.string().min(1).optional(),
-    effort: z.string().min(1).optional(),
-    mode: z.enum(["accept-edits", "plan"]).optional(),
-    conversation: z.string().min(1).optional(),
-    continue: z.boolean().optional(),
-      addDir: z.array(z.string().min(1)).optional()
-  })
-  .strict()
-  .refine(input => !(input.conversation && input.continue), {
-    message: "conversation and continue are mutually exclusive",
-    path: ["continue"]
-  });
-
-export const AgyResumeConversationSchema = AgyRequestSchema.refine(
-  input => Boolean(input.conversation) || input.continue === true,
-  {
-    message: "conversation or continue is required",
-    path: ["conversation"]
-  }
-);

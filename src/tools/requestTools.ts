@@ -732,23 +732,6 @@ export async function callRequestTool(
     };
     return toCompactExecutionResult(invalid);
   }
-  if (unifiedExecutionConfigured && options.config?.executionMode === "strict" &&
-      provider === "agy" && isRecord(args) && args.model !== undefined) {
-    const unavailable: ExecutionCanonicalResult = {
-      contractVersion: "1.0",
-      requestId: randomUUID(),
-      operation: name,
-      provider,
-      ok: false,
-      code: "capability_unavailable",
-      phase: "routing",
-      message: "Antigravity exact-model execution is not available on this compatibility operation.",
-      retryable: false,
-      warnings: [],
-      artifact: null
-    };
-    return toCompactExecutionResult(unavailable);
-  }
   const executionService = options.resolveExecutionService?.() ?? options.executionService;
   if (unifiedExecutionConfigured && !executionService) {
     const unavailable: ExecutionCanonicalResult = {
@@ -802,7 +785,7 @@ export async function callRequestTool(
         route: { mode: "manual", provider, operationId: definition.operationId },
         arguments: boundContinuation.arguments,
         policy: translatedPolicy,
-        modelPolicy: requestedModel && options.config?.executionMode === "strict" ? "exact" : "provider_default",
+        modelPolicy: "provider_default",
         ...(boundContinuation.sessionBinding ? { sessionBinding: boundContinuation.sessionBinding } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         ...(effort ? { effort } : {}),

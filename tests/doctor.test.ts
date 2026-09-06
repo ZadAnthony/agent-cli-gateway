@@ -337,8 +337,10 @@ describe("doctor", () => {
   });
 
   it("does not report discovery eligibility as ready without a verified execution driver", async () => {
-    const config = normalizeGatewayConfig({ version: 1, executionMode: "strict" });
+    const config = normalizeGatewayConfig({ version: 1 });
     const snapshot = cachedSnapshot(config);
+    // No CLI is installed: nothing can execute, so doctor must not claim ready.
+    for (const provider of Object.values(snapshot.providers)) provider.binary = "missing";
     const result = await runDoctor({
       config,
       configPath: "/tmp/config.json",
@@ -351,7 +353,6 @@ describe("doctor", () => {
     });
 
     expect(result.report.catalogs).toMatchObject({
-      eligibleProviders: expect.arrayContaining(["claude", "codex", "grok"]),
       verifiedExecutionDriverCount: 0,
       verifiedExecutionProviders: [],
       ready: false,

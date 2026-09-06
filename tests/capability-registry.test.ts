@@ -142,11 +142,11 @@ describe("capability registry", () => {
       "codex:login.status",
       "codex:model/list"
     ]);
-    expect(registry.get("codex.review")).toMatchObject({
+    expect(registry.get("codex.fork_session")).toMatchObject({
       availability: "unknown",
       unavailabilityReason: expect.stringContaining("operation-specific")
     });
-    expect(registry.get("codex.review")?.evidence).toEqual([]);
+    expect(registry.get("codex.fork_session")?.evidence).toEqual([]);
     expect(registry.get("codex.app_server_driver")).toMatchObject({ availability: "available" });
     expect(registry.get("codex.app_server_driver")?.evidence.map(item => item.evidenceId)).toEqual([
       "codex:model/list",

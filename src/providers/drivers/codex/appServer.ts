@@ -33,7 +33,6 @@ import {
   type ProviderDriver,
   type ProviderPublicResult
 } from "../types.js";
-import type { CodexControlExecutor } from "./exec.js";
 import {
   CODEX_APP_SERVER_DRIVER_REVISION,
   CODEX_APP_SERVER_METHODS,
@@ -124,27 +123,6 @@ export type CodexAppServerClientFactory = (
   context: CodexAppServerClientContext
 ) => CodexAppServerClient | Promise<CodexAppServerClient>;
 
-export interface CodexAppServerInput {
-  method: string;
-  params: Readonly<Record<string, unknown>>;
-}
-
-export type CodexAppServerInputResolver = (
-  spec: OperationSpec,
-  context: DriverExecutionContext
-) => Promise<CodexAppServerInput>;
-
-export interface CreateCodexAppServerDriverOptions {
-  evidence: CodexAppServerAcceptedEvidence;
-  inputResolver: CodexAppServerInputResolver;
-  clientFactory: CodexAppServerClientFactory;
-  executable?: string;
-  requestTimeoutMs?: number;
-  cleanupTimeoutMs?: number;
-  now?: () => Date;
-  knownSecrets?: readonly string[];
-}
-
 export interface CodexJsonRpcFactoryOptions {
   initializeTimeoutMs?: number;
   maxFrameBytes?: number;
@@ -152,14 +130,6 @@ export interface CodexJsonRpcFactoryOptions {
   maxStderrBytes?: number;
   terminationGraceMs?: number;
   groupCloseTimeoutMs?: number;
-}
-
-export interface CreateCodexAppServerControlExecutorOptions {
-  evidence: CodexAppServerAcceptedEvidence;
-  clientFactory: CodexAppServerClientFactory;
-  /** Controls inherit strict evidence unless an explicit compatibility profile is selected. */
-  profile?: CodexAppServerProtocolProfile;
-  cleanupTimeoutMs?: number;
 }
 
 /** Native 0.146 user-input variants used by the Gateway request surface. */
@@ -245,24 +215,10 @@ export interface CreateCodexNativeControlProbeOptions {
   maxModels?: number;
 }
 
-interface PreparedState {
-  readonly input: CodexAppServerInput;
-  readonly operationId: string;
-  readonly warnings: readonly ProviderWarning[];
-  readonly threadBinding?: {
-    readonly method: "thread/start" | "thread/resume" | "thread/fork";
-    readonly cwd: string;
-    readonly ephemeral: boolean;
-  };
-  readonly command: {
-    executable: string;
-    argv: string[];
-    cwd: string;
-    timeoutMs: number;
-    maxOutputBytes: number;
-    stdin: "pipe";
-    expectedOutputFormat: "jsonl";
-  };
+interface ThreadBinding {
+  readonly method: "thread/start" | "thread/resume" | "thread/fork";
+  readonly cwd: string;
+  readonly ephemeral: boolean;
 }
 
 function fail(code: ConstructorParameters<typeof CodexDriverError>[0], message: string): never {
@@ -413,7 +369,7 @@ function bindExperimentalParams(
 ): {
   readonly params: Readonly<Record<string, unknown>>;
   readonly warnings: readonly ProviderWarning[];
-  readonly threadBinding?: PreparedState["threadBinding"];
+  readonly threadBinding?: ThreadBinding;
 } {
   const warnings: ProviderWarning[] = policy.providerLocalPersistencePolicy === "suppress_if_supported"
     ? [{
@@ -562,7 +518,7 @@ function discoverExact(context: DiscoveryContext, evidence: CodexAppServerAccept
     evidence.binarySha256, evidence.helpHash, evidence.protocolHash, evidence.schemaHash,
     evidence.configHash, evidence.platformHash, evidence.adapterHash
   ]);
-  const match = matchDiscoveryEvidence(context.matchMode ?? "strict", live, evidence);
+  const match = matchDiscoveryEvidence(live, evidence);
   const result = discoveryEvidenceFromMatch(
     { provider: "codex", driverId: "codex.app_server", revision: CODEX_APP_SERVER_DRIVER_REVISION },
     match,
@@ -845,96 +801,6 @@ export function createCodexNativeControlProbe(
   });
 }
 
-export function createCodexAppServerControlExecutor(
-  options: CreateCodexAppServerControlExecutorOptions
-): CodexControlExecutor {
-  const profile = options.profile ?? STRICT_CODEX_APP_SERVER_01425;
-  if (profile.version.acceptedEvidenceRequired) {
-    // Strict controls are only meaningful against the accepted inventory.
-    createCodexAppServerDescriptor(options.evidence);
-  }
-  const clientFactory = options.clientFactory;
-  const cleanupTimeoutMs = options.cleanupTimeoutMs ?? DEFAULT_CODEX_APP_SERVER_CLEANUP_TIMEOUT_MS;
-  const execute = async (
-    method: "account/read" | "model/list",
-    params: Readonly<Record<string, unknown>>,
-    context: {
-      readonly executable: string;
-      readonly cwd: string;
-      readonly timeoutMs: number;
-      readonly signal: AbortSignal;
-      readonly processHost?: InvocationProcessHost;
-    }
-  ): Promise<Readonly<{ value: unknown; warnings: readonly ProviderWarning[] }>> => {
-    if (!["account/read", "model/list"].includes(method)) {
-      return fail("protocol_method_gated", "Stable Codex control method is not allowlisted");
-    }
-    const validatedParams = validateParams(method, params);
-    let client: CodexAppServerClient;
-    try {
-      client = await clientFactory({
-        executable: context.executable,
-        cwd: context.cwd,
-        requestTimeoutMs: context.timeoutMs,
-        signal: context.signal,
-        ...(context.processHost ? { processHost: context.processHost } : {})
-      });
-    } catch {
-      return fail("provider_failure", "Codex control client could not be created");
-    }
-    let notificationFailure: CodexDriverError | undefined;
-    let additiveNotificationObserved = false;
-    let primaryError: CodexDriverError | undefined;
-    const unsubscribe = client.onNotification(notification => {
-      if (notificationFailure) return;
-      if (profile.additiveNotifications === "ignore_method_only_warn_once") {
-        // Payload intentionally untouched: it does not participate in this
-        // control response's proof and must not enter compatibility state.
-        additiveNotificationObserved = true;
-        return;
-      }
-      notificationFailure = new CodexDriverError(
-        "protocol_incompatible",
-        "Codex control operation emitted an unexpected notification"
-      );
-    });
-    try {
-      await handshake(client, profile);
-      const value = await client.request(method, validatedParams, {
-        signal: context.signal,
-        timeoutMs: context.timeoutMs
-      });
-      if (notificationFailure) throw notificationFailure;
-      return Object.freeze({
-        value,
-        warnings: additiveNotificationObserved
-          ? [{
-              code: "codex_app_server_additive_notification_ignored",
-              message: "Compatibility mode ignored one or more non-proof Codex app-server notifications."
-            }]
-          : []
-      });
-    } catch (error) {
-      primaryError = sanitizedProtocolFailure(error, "Codex control protocol request failed");
-      throw primaryError;
-    } finally {
-      try { await cleanupThenUnsubscribe(client, cleanupTimeoutMs, unsubscribe); }
-      catch (error) {
-        if (primaryError) throw preservePrimaryCleanupFailure(primaryError, error);
-        throw error;
-      }
-      const cleanupNotificationFailure = notificationFailure;
-      if (cleanupNotificationFailure && !primaryError) {
-        throwDriverFailureWithConfirmedProcessClose(cleanupNotificationFailure);
-      }
-      if (primaryError) throwDriverFailureWithConfirmedProcessClose(primaryError);
-    }
-  };
-  const executor: CodexControlExecutor = {
-    async call(method, params, context) { return (await execute(method, params, context)).value; }
-  };
-  return Object.freeze(executor);
-}
 
 interface BoundTurnSandbox {
   readonly threadSandbox: "readOnly" | "read-only" | "workspace-write";
@@ -1500,152 +1366,3 @@ export function createCodexAppServerTurnExecutor(
   });
 }
 
-export function createCodexAppServerDriver(options: CreateCodexAppServerDriverOptions): ProviderDriver {
-  const descriptor = createCodexAppServerDescriptor(options.evidence);
-  const evidence = immutableClone(options.evidence, "Codex app-server evidence");
-  const inputResolver = options.inputResolver;
-  const clientFactory = options.clientFactory;
-  const executable = options.executable ?? "codex";
-  const requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
-  const cleanupTimeoutMs = options.cleanupTimeoutMs ?? DEFAULT_CODEX_APP_SERVER_CLEANUP_TIMEOUT_MS;
-  const now = options.now ?? (() => new Date());
-  const secrets = Object.freeze([...(options.knownSecrets ?? [])]);
-  const preparedStates = new WeakMap<object, PreparedState>();
-  const executed = new WeakSet<object>();
-  const publicResults = new WeakMap<object, ProviderPublicResult>();
-
-  const driver: ProviderDriver = {
-    descriptor,
-    async discover(context) { return discoverExact(context, evidence); },
-    async prepare(spec, context) {
-      const policy = context.policy;
-      if (!policy || policy.sensitivity === "sensitive" || policy.sensitivity === "restricted") {
-        return fail("capability_gated", "a verified public or internal Codex app-server policy is required");
-      }
-      const evaluation = evaluateDriverPolicy(driver.descriptor.access, policy);
-      if (!evaluation.eligible) return fail(evaluation.code ?? "policy_denied", "Codex app-server policy is ineligible");
-      enforceSpec(spec, context);
-      let input: CodexAppServerInput;
-      try { input = immutableClone(await inputResolver(spec, context), "resolved Codex app-server input"); }
-      catch (error) {
-        if (error instanceof CodexDriverError) throw error;
-        return fail("capability_unavailable", "Codex app-server input could not be resolved");
-      }
-      if (!(CODEX_APP_SERVER_METHODS as readonly string[]).includes(input.method)) {
-        return fail("protocol_method_gated", "Codex app-server method is outside the exact allowlist");
-      }
-      const validatedParams = validateParams(input.method, input.params);
-      const bound = bindExperimentalParams(input.method, validatedParams, spec, policy);
-      const command = deepFreeze({
-        executable,
-        argv: ["app-server"],
-        cwd: spec.executionCwd,
-        timeoutMs: requestTimeoutMs,
-        maxOutputBytes: 4 * 1024 * 1024,
-        stdin: "pipe" as const,
-        expectedOutputFormat: "jsonl" as const
-      });
-      const invocation = deepFreeze({ kind: "process" as const, command });
-      preparedStates.set(invocation, deepFreeze({
-        input: { method: input.method, params: bound.params },
-        operationId: spec.operationId,
-        warnings: bound.warnings,
-        ...(bound.threadBinding === undefined ? {} : { threadBinding: bound.threadBinding }),
-        command
-      }));
-      return invocation;
-    },
-    async execute(
-      invocation,
-      sink: DriverEventSink,
-      signal: AbortSignal,
-      processHost?: InvocationProcessHost
-    ): Promise<DriverRawResult> {
-      const state = preparedStates.get(invocation as object);
-      if (!state || invocation.command !== state.command) return fail("capability_drift", "Codex app-server invocation is not owned");
-      if (executed.has(invocation as object)) return fail("capability_drift", "Codex app-server invocation is single-use");
-      executed.add(invocation as object);
-      if (signal.aborted) return fail("cancelled", "Codex app-server call was cancelled before start");
-      let client: CodexAppServerClient;
-      try {
-        client = await clientFactory({
-          executable,
-          cwd: state.command.cwd,
-          requestTimeoutMs,
-          signal,
-          ...(processHost ? { processHost } : {})
-        });
-      } catch {
-        return fail("provider_failure", "Codex app-server client could not be created");
-      }
-      const events: DriverEvent[] = [];
-      let notificationFailure: CodexDriverError | undefined;
-      let primaryError: CodexDriverError | undefined;
-      const unsubscribe = client.onNotification(notification => {
-        if (notificationFailure) return;
-        try {
-          events.push(normalizeCodexAppServerNotification(
-            notification.method,
-            notification.params ?? {},
-            now().toISOString(),
-            secrets
-          ));
-        } catch (error) {
-          notificationFailure = error instanceof CodexDriverError
-            ? error
-            : new CodexDriverError("protocol_incompatible", "Codex app-server notification drifted");
-        }
-      });
-      try {
-        await handshake(client, STRICT_CODEX_APP_SERVER_01425);
-        const rawResult = await client.request(state.input.method, state.input.params, { signal, timeoutMs: requestTimeoutMs });
-        if (signal.aborted) return fail("cancelled", "Codex app-server request was cancelled");
-        if (notificationFailure) throw notificationFailure;
-        if (state.threadBinding) {
-          verifyCodexThreadBinding(state.threadBinding.method, rawResult, {
-            cwd: state.threadBinding.cwd,
-            ephemeral: state.threadBinding.ephemeral
-          });
-        }
-        const structured = normalizeCodexAppServerResult(state.input.method, rawResult);
-        for (const event of events) await sink.emit(event);
-        const nativeSessionId = typeof structured.nativeSessionId === "string" ? structured.nativeSessionId : undefined;
-        const publicResult: ProviderPublicResult = deepFreeze({
-          provider: "codex",
-          driverId: "codex.app_server",
-          operationId: state.operationId,
-          structured,
-          ...(nativeSessionId === undefined ? {} : { nativeSessionId }),
-          warnings: [...state.warnings]
-        });
-        const raw: DriverRawResult = deepFreeze({
-          value: publicResult,
-          events: [...events],
-          ...(nativeSessionId === undefined ? {} : { nativeSessionId })
-        });
-        publicResults.set(raw, publicResult);
-        return raw;
-      } catch (error) {
-        primaryError = sanitizedProtocolFailure(error, "Codex app-server protocol request failed");
-        throw primaryError;
-      } finally {
-        try { await cleanupThenUnsubscribe(client, cleanupTimeoutMs, unsubscribe); }
-        catch (error) {
-          if (primaryError) throw preservePrimaryCleanupFailure(primaryError, error);
-          throw error;
-        }
-        const cleanupNotificationFailure = notificationFailure;
-        if (cleanupNotificationFailure && !primaryError) {
-          throwDriverFailureWithConfirmedProcessClose(cleanupNotificationFailure);
-        }
-        if (primaryError) throwDriverFailureWithConfirmedProcessClose(primaryError);
-      }
-    },
-    async normalize(raw, operationId) {
-      const result = publicResults.get(raw as object);
-      if (!result || result.operationId !== operationId) return fail("capability_drift", "Codex app-server result is not owned");
-      return result;
-    }
-  };
-  return Object.freeze(driver);
-}

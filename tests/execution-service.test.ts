@@ -359,10 +359,9 @@ describe("ExecutionService", () => {
       discoveryRevision: "recovered-model-catalog",
       evidenceHashes: ["successful-version-probe", "refreshed-models"]
     };
-    const hash = (binding: typeof before, mode: "strict" | "compatibility") =>
-      executionContextManifestId(base, process.cwd(), base.arguments, binding, mode);
-    expect(hash(after, "compatibility")).toBe(hash(before, "compatibility"));
-    expect(hash(after, "strict")).not.toBe(hash(before, "strict"));
+    const hash = (binding: typeof before) =>
+      executionContextManifestId(base, process.cwd(), base.arguments, binding);
+    expect(hash(after)).toBe(hash(before));
 
     for (const changed of [
       { ...after, descriptorHash: "different-driver" },
@@ -370,11 +369,11 @@ describe("ExecutionService", () => {
       { ...after, binaryIdentity: { ...after.binaryIdentity, sha256: "different-binary" } },
       { ...after, binaryIdentity: { ...after.binaryIdentity, realpath: "/other/codex" } }
     ]) {
-      expect(hash(changed, "compatibility")).not.toBe(hash(before, "compatibility"));
+      expect(hash(changed)).not.toBe(hash(before));
     }
     expect(executionContextManifestId(
-      { ...base, effort: "high" }, process.cwd(), base.arguments, after, "compatibility"
-    )).not.toBe(hash(before, "compatibility"));
+      { ...base, effort: "high" }, process.cwd(), base.arguments, after
+    )).not.toBe(hash(before));
   });
 
   it("uses delegation defaults only for new sessions, with explicit model and effort taking precedence", () => {

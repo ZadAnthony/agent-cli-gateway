@@ -38,22 +38,22 @@ split before moving to v2.
 
 ## Execution Mode
 
-- `executionMode` defaults to `compatibility`. Soft CLI version and fingerprint drift is allowed when the platform/architecture and Gateway adapter revision still match a built-in supported build; doctor and discovery evidence may report degraded warnings.
-- `executionMode: "strict"` restores exact accepted-fingerprint gating.
+- CLI version and fingerprint drift is allowed when the platform/architecture and Gateway adapter revision still match a built-in supported build; doctor and discovery evidence may report degraded warnings.
+- `executionMode` is retired. Older files that still set it (including `"strict"`) keep loading, but the value no longer changes behavior.
   Missing or drifted evidence fails closed with typed unavailability.
 - Compatibility never silently switches provider, model, or driver after a bound route starts.
 - Binary presence alone never proves authentication. Authentication and hard adapter/platform mismatches still block execution.
 
 ## Defaults And Enums
 
-- `executionMode`: `compatibility` (default) or `strict`.
+- `executionMode`: retired; accepted for backward compatibility and ignored.
 - `providers.<id>` for `claude`, `codex`, `grok`, and `agy`: `enabled` defaults to `true`; `binary` defaults to the provider command on `PATH`. Optional `model` and `effort` set defaults only for a new compact selected-provider session.
 - `tools.surface`: `default` (the normal public MCP tool set) or `full` (legacy and specialist provider interfaces plus advanced catalogs, routing diagnostics, event streams, and native invocation controls).
 - `tools.experimental`: exact normalized capability operation ids. It only opts experimental operations into registration; it never becomes an allowlist for normal MCP facades. Gated capabilities remain non-executable.
 - `tools.allowlist`: exact MCP facade names. It defaults to empty (unrestricted). A non-empty array is an explicit global public-tool allowlist.
 - `tools.disabled`: exact MCP facade names only. It defaults to empty and denial wins over `allowlist`; it does not accept operation ids.
 - `routing.providerOrder` defaults to all providers. If supplied, it must be a unique complete ordering of `claude`, `codex`, `grok`, and `agy`; it controls ranking only, not provider availability. `routing.costClasses` values are `economy`, `standard` (default), or `premium` and feed route scoring.
-- `sideEffects.hostPrivilegedRouting`: `trusted_workspace` (default under `executionMode: "compatibility"`) or `disabled` (default under `strict`).
+- `sideEffects.hostPrivilegedRouting`: `trusted_workspace` (default) or `disabled`.
 - Execution access, network egress, side effects, and `gatewayPersistenceMode` are invocation-scoped policy inputs. They are intentionally not Gateway-wide v2 settings because different request, job, agent, and semantic calls have distinct policy contracts.
 
 `access: "workspace_write"` requests native CLI edit permission, while `cwd`
@@ -367,7 +367,7 @@ de-identified response shape is:
 
 ## Invocation Acknowledgements
 
-Antigravity is host-privileged (no Gateway-enforced sandbox boundary). Its observed native memory and `external_write` behavior are accepted under the compatibility product default via `sideEffects.hostPrivilegedRouting: "trusted_workspace"`, which lets the workspace accept that risk without repeating `riskAcknowledgement` on every call. Set `hostPrivilegedRouting: "disabled"` (or run `executionMode: "strict"`) to require the invocation-scoped `riskAcknowledgement: "host_privileged_native_memory"` on each Antigravity call. Workspace trust is not a sandbox, tool-policy, network, or writable-root guarantee. Sensitive and restricted execution remains Gated for every invocation persistence mode. Provider-service retention acknowledgement remains invocation-scoped and is never stored in Gateway configuration.
+Antigravity is host-privileged (no Gateway-enforced sandbox boundary). Its observed native memory and `external_write` behavior are accepted by default via `sideEffects.hostPrivilegedRouting: "trusted_workspace"`, which lets the workspace accept that risk without repeating `riskAcknowledgement` on every call. Set `hostPrivilegedRouting: "disabled"` to require the invocation-scoped `riskAcknowledgement: "host_privileged_native_memory"` on each Antigravity call. Workspace trust is not a sandbox, tool-policy, network, or writable-root guarantee. Sensitive and restricted execution remains Gated for every invocation persistence mode. Provider-service retention acknowledgement remains invocation-scoped and is never stored in Gateway configuration.
 
 The installed Agy headless mode can soft-deny file reads and command
 confirmations despite its edit setting, then exit successfully with an
@@ -376,6 +376,6 @@ does not prove that a requested task completed.
 
 ## Policy Rules
 
-Zero configuration starts the MCP control plane and discovery under `executionMode: "compatibility"`. Candidate policy starts with disabled memory for fresh Claude, Codex, and Grok operations, session-only memory for their continuation operations, and native memory for Antigravity. A binary on `PATH` is necessary but not sufficient: authentication, platform/architecture support, and adapter compatibility still apply. Under `strict`, exact accepted fingerprints are also required. Stronger caller requirements for memory, sandboxing, persistence, tools, or network egress are never weakened. Compact workspace writes request native edit permission; explicitly stronger write scopes remain subject to driver support. Provider-specific policy enforcement is accepted only when the selected driver proves it; otherwise the route fails closed.
+Zero configuration starts the MCP control plane and discovery. Candidate policy starts with disabled memory for fresh Claude, Codex, and Grok operations, session-only memory for their continuation operations, and native memory for Antigravity. A binary on `PATH` is necessary but not sufficient: authentication, platform/architecture support, and adapter compatibility still apply. Stronger caller requirements for memory, sandboxing, persistence, tools, or network egress are never weakened. Compact workspace writes request native edit permission; explicitly stronger write scopes remain subject to driver support. Provider-specific policy enforcement is accepted only when the selected driver proves it; otherwise the route fails closed.
 
-Built-in drivers are assembled by the packaged product. There is no end-user setting for driver resolvers or process executors; those are internal implementation contracts. A failed compatibility or strict gate only makes that operation unavailable through the Gateway and does not affect direct use of the CLI.
+Built-in drivers are assembled by the packaged product. There is no end-user setting for driver resolvers or process executors; those are internal implementation contracts. A failed compatibility gate only makes that operation unavailable through the Gateway and does not affect direct use of the CLI.

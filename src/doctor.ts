@@ -30,7 +30,7 @@ export interface DoctorReport {
   status: DoctorStatus;
   node: { version: string; supported: boolean };
   config: { path: string; loaded: boolean; valid: boolean; error?: string };
-  executionMode: "compatibility" | "strict";
+  executionMode: "compatibility";
   providers: Array<ProviderDiscovery & { enabled: boolean; executable: string; summary: string; nextStep?: string }>;
   catalogs?: {
     discoveryRevision: string;
@@ -244,12 +244,6 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
   }
   if (!options.valid) {
     nextSteps.push("Fix the gateway config JSON (see docs/CONFIGURATION.md for advanced overrides only).");
-  }
-
-  if (options.config.executionMode === "strict") {
-    warnings.push(
-      "executionMode=strict: exact accepted evidence is required. Prefer omitting executionMode for normal use."
-    );
   }
 
   const baseReport: Omit<DoctorReport, "providers" | "nextSteps"> = {

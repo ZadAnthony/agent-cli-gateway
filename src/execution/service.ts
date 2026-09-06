@@ -168,12 +168,11 @@ export function executionContextManifestId(
   executionCwd: string,
   boundArguments: Record<string, unknown>,
   driverBinding: ExecutionDriverBinding,
-  executionMode: NormalizedGatewayConfig["executionMode"] = "strict"
 ): string {
   // Ordinary jobs commit to the executable, not the availability of diagnostic
   // probes. A recovered version or model-list probe must not invalidate work
-  // already queued for the same file. Strict execution retains the full proof.
-  const manifestBinding = executionMode === "compatibility" ? {
+  // already queued for the same file.
+  const manifestBinding = {
     descriptorHash: driverBinding.descriptorHash,
     binarySha256: driverBinding.binarySha256,
     ...(driverBinding.binaryIdentity ? {
@@ -182,7 +181,7 @@ export function executionContextManifestId(
         sha256: driverBinding.binaryIdentity.sha256
       }
     } : {})
-  } : driverBinding;
+  };
   return immutableRequestHash({
     mode: input.contextTransferMode ?? "task_only",
     executionAccessProfile: input.policy,
@@ -224,10 +223,8 @@ function resolvedExecutionTimeoutMs(input: ExecutionCreateRequest, config: Norma
 const OPERATION_TO_TOOL = Object.freeze({
   "claude.request": "claude_request",
   "claude.resume_session": "claude_request",
-  "claude.structured_request": "claude_structured_request",
   "codex.request": "codex_exec",
   "codex.resume_session": "codex_exec",
-  "codex.review": "codex_review",
   "codex.fork_session": "codex_fork_session",
   "codex.generate_image": "codex_generate_image",
   "grok.request": "grok_request",
@@ -571,13 +568,6 @@ export class ExecutionService {
             "model_binding_unverifiable", "validation", "Antigravity model input disagrees with the requested model.", selected.provider
           );
         }
-        // Strict mode keeps experimental opt-in; compatibility emits --model best-effort.
-        if (input.modelPolicy === "exact" && this.config.executionMode === "strict" &&
-            !routing.experimentalOperationOptIns.includes("agy.exact_model")) {
-          throw new ExecutionServiceError(
-            "capability_unavailable", "routing", "Antigravity exact model execution requires the exact Experimental opt-in.", selected.provider
-          );
-        }
       }
       if (!isExactOperationInput(selected.operationId, input.arguments)) {
         throw new ExecutionServiceError(
@@ -608,8 +598,7 @@ export class ExecutionService {
         { ...input, timeoutMs: executionTimeoutMs },
         executionCwd,
         boundArguments,
-        driverBinding,
-        this.config.executionMode
+        driverBinding
       );
       const argumentDigest = boundOperationDigest(selected.provider, boundArguments, executionCwd, cwdIdentity, input.sessionBinding);
       if (input.route.mode !== "agent") {

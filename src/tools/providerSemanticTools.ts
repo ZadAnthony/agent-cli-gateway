@@ -61,7 +61,6 @@ export interface ProviderSemanticToolOptions {
   sessionService?: Pick<SessionService, "requireContinuable">;
   resolveSessionService?: () => Pick<SessionService, "requireContinuable"> | undefined;
   /** When compatibility, prompt-only facades use read_only policy. */
-  executionMode?: "compatibility" | "strict";
   /** Workspace-level host-privilege trust (defaults to disabled when omitted). */
   hostPrivilegedRouting?: HostPrivilegedRouting;
 }
@@ -271,15 +270,6 @@ export async function callProviderSemanticTool(
         effectivePolicyInput.riskAcknowledgement
       )
     }, { provider: descriptor.provider });
-    // Agy exact model still needs experimental opt-in in strict path; in compatibility
-    // we pass requestedModel and let drivers emit --model best-effort.
-    if (descriptor.provider === "agy" && requestedModel && options.executionMode === "strict") {
-      return error(name, "unsupported_field", "Antigravity exact model in strict mode requires provider_native_invoke + experimental opt-in.");
-    }
-    if (!exactInput(operationId, boundContinuation.arguments) &&
-        !(descriptor.provider === "agy" && requestedModel && options.executionMode !== "strict")) {
-      // re-validate after model strip; agy model stays in args for compat argv
-    }
     const result = await service.execute({
       requestId: randomUUID(),
       publicOperation: name,
@@ -287,7 +277,7 @@ export async function callProviderSemanticTool(
       route: { mode: "manual", provider: descriptor.provider, operationId },
       arguments: boundContinuation.arguments,
       policy,
-      modelPolicy: requestedModel && options.executionMode === "strict" ? "exact" : "provider_default",
+      modelPolicy: "provider_default",
       ...(requestedModel ? { requestedModel } : {}),
       ...(effort ? { effort } : {}),
       ...(boundContinuation.sessionBinding ? { sessionBinding: boundContinuation.sessionBinding } : {}),

@@ -592,7 +592,7 @@ export async function callJobTool(name: string, args: unknown, options: JobToolO
           route: { mode: "manual", provider, operationId },
           arguments: boundContinuation.arguments,
           policy: executionPolicy(loose.toolName, options),
-          modelPolicy: options.config?.executionMode === "strict" && requestedModel ? "exact" : "provider_default",
+          modelPolicy: "provider_default",
           ...(boundContinuation.sessionBinding ? { sessionBinding: boundContinuation.sessionBinding } : {}),
           ...(requestedModel ? { requestedModel } : {}),
           ...(!media && argumentEffort
