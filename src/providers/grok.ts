@@ -3,7 +3,6 @@ import {
   FOLLOW_ON_CATALOG_OPERATIONS,
   defineProviderCapabilityFloor
 } from "../capabilities/descriptors.js";
-import { OperationDescriptorSchema } from "../contracts/index.js";
 import type { ProviderCapabilities } from "../types.js";
 import type { ProviderAdapterOptions } from "./base.js";
 import { parseLineModels, StaticProviderAdapter } from "./shared.js";
@@ -17,9 +16,9 @@ const capabilities: ProviderCapabilities = {
     modelListing: true,
     nativeAgentStdio: true,
     webSearch: true,
-    xSearch: true,
-    imageGeneration: true,
-    videoGeneration: true
+    xSearch: false,
+    imageGeneration: false,
+    videoGeneration: false
   },
   fields: [
     { name: "prompt", supported: true },
@@ -28,16 +27,11 @@ const capabilities: ProviderCapabilities = {
     { name: "sessionId", supported: true },
     { name: "tools", supported: true },
     { name: "disableWebSearch", supported: true },
-    { name: "xSearch", supported: true },
-    { name: "imageGeneration", supported: true },
-    { name: "videoGeneration", supported: true }
+    { name: "xSearch", supported: false, reason: "The dedicated X-search operation retired with the legacy provider facades." },
+    { name: "imageGeneration", supported: false, reason: "Media operations retired with the legacy provider facades." },
+    { name: "videoGeneration", supported: false, reason: "Media operations retired with the legacy provider facades." }
   ],
-  warnings: [
-    {
-      code: "grok_x_search_experimental",
-      message: "Grok X search is Experimental and requires exact opt-in plus bounded request and structured X-source validation."
-    }
-  ]
+  warnings: []
 };
 
 const baseGrokOperationDescriptors = defineProviderCapabilityFloor("grok", {
@@ -54,42 +48,30 @@ const baseGrokOperationDescriptors = defineProviderCapabilityFloor("grok", {
     "capture_session",
     "fork_session",
     "workspace",
-    "web_search",
-    // Product path: Grok Build Imagine tools via headless agent (image_gen / image_edit / image_to_video).
-    "generate_image",
-    "edit_image",
-    "generate_video"
+    "web_search"
   ],
-  experimental: ["x_search", "image_input", "sandbox", "review", "multi_agent"],
+  experimental: ["image_input", "sandbox", "review", "multi_agent"],
   gated: {
-    edit_video: "Video-edit has no stable headless product path yet.",
     ephemeral_request: "External-process crash containment is not verified."
   },
   catalogOnlyExperimental: FOLLOW_ON_CATALOG_OPERATIONS,
-  outOfScope: COMMON_OUT_OF_SCOPE_OPERATIONS,
+  outOfScope: [
+    ...COMMON_OUT_OF_SCOPE_OPERATIONS,
+    "generate_image",
+    "edit_image",
+    "generate_video",
+    "x_search"
+  ],
   sideEffects: {
     request: "external_write",
     stream: "workspace_write",
     structured_request: "workspace_write",
     continue_session: "workspace_write",
-    fork_session: "workspace_write",
-    x_search: "read_only",
-    generate_image: "external_write",
-    edit_image: "external_write",
-    generate_video: "external_write",
-    edit_video: "external_write"
+    fork_session: "workspace_write"
   }
 });
 
-export const grokOperationDescriptors = baseGrokOperationDescriptors.map(descriptor => {
-  if (descriptor.operationId === "grok.x_search") {
-    return OperationDescriptorSchema.parse({
-      ...descriptor,
-      disposition: "exposed"
-    });
-  }
-  return descriptor;
-});
+export const grokOperationDescriptors = baseGrokOperationDescriptors;
 
 export type GrokProviderOptions = ProviderAdapterOptions;
 

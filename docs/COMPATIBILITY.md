@@ -39,10 +39,10 @@ still run, with degraded warnings.
 
 | Provider | Binary | Login Precondition | Supported Tools | Known Limitations |
 | --- | --- | --- | --- | --- |
-| Claude Code | `claude` | Must already be authenticated through Claude's native CLI flow | unified default core plus full-surface legacy Claude compatibility facades | MCP inventory is Experimental; exact driver availability is reported separately |
-| Codex CLI | `codex` | Must already be authenticated through Codex's native CLI flow | unified default core plus full-surface legacy Codex compatibility facades, including image generation through `$imagegen` | The default surface exposes the unified core, including `agent_continue`, and hides fork and image generation. The full surface retains legacy request, resume, fork, and image-generation facades. Request/resume uses one app-server lifecycle with thread-response model proof and a required terminal; fork uses the same lifecycle owner for its profile handshake, `thread/fork` proof, and cleanup. Non-proof additive notification payloads are ignored and yield at most one warning. |
-| Grok CLI | `grok` | Must already be authenticated through Grok's native CLI flow | unified default core plus full-surface legacy Grok compatibility facades | X search is Experimental and callable only with exact opt-in in compatibility mode. Version/SHA drift from the `0.2.106` qualification baseline is surfaced as a warning. A fresh isolated run validates its bound query and limit plus non-empty structured X status URLs at the Gateway boundary, with timeout/output-cap and zero-exit enforcement. It does not pin a provider model or require private trace, fan-out, or capacity proof; this is not end-to-end native provenance. Media facades use the local Imagine tools and return best-effort local artifact paths. |
-| Antigravity CLI | `agy` | Must already be authenticated through Antigravity's native CLI flow | unified default core; full surface retains the legacy resume facade | Host-privileged native memory; no sandbox or writable-root enforcement claim. Only the compatibility Agy adapter maps explicit `full_access` to native automatic approval. The legacy `agy_resume_conversation` facade can swap a Gateway/native id but does not inherit the session's original cwd, so its caller must supply that directory. New clients should use `agent_continue` for session cwd/settings inheritance. |
+| Claude Code | `claude` | Must already be authenticated through Claude's native CLI flow | the fixed delegation surface (`agent_run` / `agent_continue` plus job and session tools) | MCP inventory is Experimental; exact driver availability is reported separately |
+| Codex CLI | `codex` | Must already be authenticated through Codex's native CLI flow | the fixed delegation surface | Request/resume uses one app-server lifecycle with thread-response model proof and a required terminal. Thread forking and image generation are outside the product scope and are not exposed. Non-proof additive notification payloads are ignored and yield at most one warning. |
+| Grok CLI | `grok` | Must already be authenticated through Grok's native CLI flow | the fixed delegation surface | Dedicated X-search and media operations were removed: they pinned the `0.2.106` CLI baseline and its native flags, so a CLI upgrade broke them. Ask for that work in the prompt; the CLI's own native tools handle it and any artifact paths or links come back in the normal result envelope. |
+| Antigravity CLI | `agy` | Must already be authenticated through Antigravity's native CLI flow | the fixed delegation surface | Host-privileged native memory; no sandbox or writable-root enforcement claim. Only the Agy adapter maps explicit `full_access` to native automatic approval. `agent_continue` is the only continuation entry point and inherits the session's working directory and settings. |
 
 ## Notes
 
@@ -76,21 +76,9 @@ still run, with degraded warnings.
   OS/provider compatibility error. Finish the upgrade and retry; the next new
   request observes the installed CLI. Prefer atomic/versioned CLI upgrades
   when available.
-- `codex_generate_image` is a compatibility facade over Codex `$imagegen`.
-  `grok_generate_image`, `grok_edit_image`, and `grok_generate_video` are
-  compatibility facades over Grok's local Imagine tools. They are registered
-  only when the corresponding compatibility driver and provider are ready and
-  return normalized local artifact paths. Grok keeps its native UUID and path
-  fallback state per invocation so concurrent media work cannot mix artifacts.
-- Full-surface `grok_request` forwards its optional serialized `jsonSchema` and
-  `disableWebSearch` fields to Grok. A structured result must validate against
-  that schema before the existing closed public result envelope contains it;
-  calls without a schema keep the ordinary text/JSON behavior.
-- Every execution names its own task directory. Full-surface request and
-  provider-semantic tools require `cwd`, except the Codex tools that already
-  declare `workingDir`, which accept either field and require one of them. The
-  Gateway process directory is not a fallback for a missing directory in any
-  surface.
+- Every execution names its own task directory. `agent_run` requires an
+  absolute `cwd`; `agent_continue` inherits the session's directory unless the
+  caller names the same one. The Gateway process directory is never a fallback.
 - A session can expose optional `nativeResume: { id, cwd, executable, argv }`
   only when it is active, has a verified native identity, and has a recoverable
   matching execution directory. The Gateway session id remains the normal
@@ -100,40 +88,6 @@ still run, with degraded warnings.
   inputs, workspace-write roots/network policy, and `webSearch` as thread
   config `web_search: "live"` when a caller maps them. That is not a default
   product-operation registration or a live publication claim.
-- Grok X search is unregistered by default. Exact `grok.x_search` opt-in
-  registers it. Every invocation uses a fresh Gateway-issued session and a
-  private Gateway-owned context directory rather than the canonical caller
-  workspace. The caller cwd remains part of request identity but is not the
-  provider process cwd, and the operation fails closed if the isolated directory
-  is equal to or nested within that workspace. This cwd separation is not an OS
-  sandbox: global or provider-defined ancestor context may remain. In
-  Runtime version/SHA drift from the `0.2.106` qualification baseline is a
-  structured warning. Normal success validates the bound query and limit, non-empty
-  structured X status URLs, zero exit, and the configured timeout/output cap at
-  the Gateway boundary. It does not use a fixed provider `--model`, private
-  trace, native fan-out, or trace-derived capacity as a success gate, and trace
-  contents cannot trigger a retry. The retained trace parser is maintainer-only.
-  This is high-availability boundary validation, not end-to-end native
-  provenance.
-  On Grok 1.0.13, the X wrapper supplies its closed result schema in the prompt
-  and validates the returned JSON locally. It keeps the native search wrappers
-  available and avoids native `--json-schema` decoding for this tool-bearing
-  operation: current-host probes showed that constraint can skip the X action.
-  Ordinary `grok_request` schema forwarding remains a separate interface.
-  X search always uses the provider default model; configured/per-call model or
-  effort preferences are not execution gates. Direct structured output that
-  carries no provider session id can succeed, but the Gateway creates a
-  continuable identity only when output echoes the same bound session id.
-- `grok.x_search` is classified as `read_only`. Public/internal pre-job denials
-  are retained only as bounded daily aggregates and surfaced by `doctor`;
-  prompt, query, cwd, request id, response, and credentials are never stored.
-  Sensitive/restricted requests preserve the zero-persistence gate. Here
-  `read_only` describes the business operation, not provider-local zero
-  persistence: Grok CLI may create and manage a local session trace. Its
-  location, contents, and lifecycle remain controlled by the installed CLI. A
-  maintainer-only parser can inspect it, but normal compatibility success does
-  not depend on it; uninstalling the Gateway does not remove provider-owned
-  local data.
 - Job, session, and event state is restart-safe SQLite state. Provider/cwd/
   conversation leases and idempotency work across independent Gateway processes.
 - Binary presence does not by itself prove authentication or catalog readiness.

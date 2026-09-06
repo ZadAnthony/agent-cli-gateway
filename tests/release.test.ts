@@ -196,10 +196,17 @@ describe("release package metadata", () => {
       expect(publicInstallDoc.includes("npx -y agent-cli-gateway")).toBe(false);
       expect(publicInstallDoc.includes("npm install -g agent-cli-gateway")).toBe(false);
     }
-    expect(normalizedClientIntegration.includes("exact normalized Experimental opt-in id `grok.x_search`")).toBe(true);
-    expect(normalizedClientIntegration.includes("The facade name `grok_x_search` is not a valid opt-in id")).toBe(true);
-    expect(normalizedClientIntegration.includes("grok_generate_image")).toBe(true);
-    expect(normalizedClientIntegration.includes("Grok media operations are Gated and catalog-only")).toBe(false);
+    // The published docs must not advertise a surface the Gateway no longer has.
+    for (const removed of [
+      "grok_x_search", "grok_generate_image", "grok_edit_image", "grok_generate_video",
+      "codex_exec", "claude_request", "agy_request", "agy_resume_conversation",
+      "route_plan", "capability_catalog", "provider_native_invoke", "discovery_refresh",
+      "job_start", "job_events", "agent_fork"
+    ]) {
+      for (const doc of [readme, clientIntegration, troubleshooting, configuration, compatibility]) {
+        expect({ removed, present: doc.includes(removed) }).toEqual({ removed, present: false });
+      }
+    }
     expect(normalizedClientIntegration.includes("Gateway results/artifacts")).toBe(false);
     expect(normalizedClientIntegration.includes("the Gateway does not inspect or filter their contents")).toBe(true);
     expect(normalizedCompatibility).toContain("it is not an immutable snapshot of the provider package");
@@ -417,13 +424,15 @@ describe("release package metadata", () => {
         expect(toolNames).not.toContain("route_plan");
         expect(toolNames).not.toContain("provider_native_invoke");
 
+        // Every dispatch names its CLI, so a prompt with no provider is a
+        // schema refusal rather than an execution attempt.
         const promptOnly = await client.callTool({
           name: "agent_run",
           arguments: { prompt: "packaged prompt-only preflight", cwd: process.cwd() }
         });
         expect(promptOnly.structuredContent).toMatchObject({
           ok: false,
-          code: "capability_unavailable",
+          code: "unsupported_field",
           artifact: null
         });
         expect(promptOnly.structuredContent).not.toMatchObject({
@@ -434,12 +443,10 @@ describe("release package metadata", () => {
           name: "agent_run",
           arguments: {
             prompt: "packaged execution preflight",
-            routingMode: "manual",
             provider: "claude",
-            operationId: "claude.request",
             cwd: process.cwd(),
             responseMode: "sync",
-            policy: { sideEffect: "read_only", sideEffectPolicy: "read_only" }
+            access: "read_only"
           }
         });
         expect(unavailable.structuredContent).toMatchObject({

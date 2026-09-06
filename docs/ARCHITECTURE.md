@@ -28,7 +28,7 @@ and the remaining unstarted turns in that session fail explicitly.
 
 ### MCP Tool Layer
 
-The default public surface is the normal task path:
+The published surface is the delegation lifecycle, and it is fixed:
 
 - `gateway_status`
 - `provider_models`
@@ -95,21 +95,15 @@ explicit, fixed-form handoff exception.
 `provider_models` remains a discovery helper. It is not required before a
 normal request can start. For a fresh compact selected-provider session,
 per-call model and effort take precedence over optional provider defaults, then
-native CLI defaults. Full-surface legacy auto/agent routing uses explicit
-request settings or native CLI defaults; it does not apply the selected
-provider's configured Gateway defaults. Exact model proof applies only to an
-explicitly strict request; an unknown actual model does not make a normal
-request fail.
+native CLI defaults. `model` is a preference for the turn, not an exact
+binding, so an unknown actual model does not make a request fail.
 
-The optional full surface preserves legacy and specialist provider interfaces,
-as well as advanced catalogs, event streams, routing diagnostics, and native
-invocation controls. For Grok, normal `agent_run` and `agent_continue` prompts
-can request provider-native X search or media work when supported by the
-installed CLI and account.
-Ordinary Grok image, edit, and video results can report absolute output paths
-in result text; X results can also provide `links`.
-Legacy Grok X and media interfaces remain available on the full surface for
-compatibility; they are not needed for the default path.
+There is no second, larger tool surface. Provider-specific facades, catalogs,
+event streams, routing diagnostics, and native invocation controls were
+removed. For Grok, normal `agent_run` and `agent_continue` prompts can still
+reach provider-native X search or media work when the installed CLI and account
+support it, and those results can report absolute output paths in result text
+or `links`; that work is done by the CLI itself, not by a Gateway operation.
 
 ### Provider Adapter And Driver Layer
 
@@ -118,13 +112,6 @@ native session semantics of one provider CLI. It also normalizes the completed
 turn into text, structured output, optional files and links, plus native
 session identity when the provider supplies one. The public client never needs
 to choose provider argv or interpret provider-specific result envelopes.
-
-The full-surface `grok_request` facade forwards its optional serialized
-`jsonSchema` and `disableWebSearch` fields to Grok. A structured response must
-validate against the requested schema before it is placed in the existing
-closed public result envelope; ordinary requests without a schema retain their
-normal text/JSON projection. Grok media keeps native UUID and path fallback
-state scoped to one invocation so concurrent requests cannot mix artifacts.
 
 In the installed Agy headless mode, `read_file` and command confirmations can
 be soft-denied even when the native accept-edits setting is active. The CLI can
@@ -167,11 +154,8 @@ The fixed native CLI arguments are `['--resume', id]` for Claude and Grok,
 `['resume', id]` for Codex, and `['--conversation', id]` for Agy. This is an
 argument-array handoff, not a shell command.
 
-New clients should use `agent_continue` for continuation. Legacy provider
-continuation facades on the full surface are compatibility-only and do not
-provide the same session cwd/settings inheritance. In particular,
-`agy_resume_conversation` can swap a Gateway/native id but cannot recover the
-original cwd when the Gateway was launched elsewhere.
+`agent_continue` is the only continuation entry point. It inherits the
+session's provider binding, working directory, and explicit settings.
 
 ### Durable Job, Session, And Event Store
 

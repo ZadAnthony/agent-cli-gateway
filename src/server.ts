@@ -9,7 +9,7 @@ import { MemoryDiscoveryCache } from "./discovery/cache.js";
 import { fingerprint } from "./discovery/fingerprint.js";
 import { DiscoveryManager } from "./discovery/manager.js";
 import type { DiscoverySnapshot, NativeControlProbe } from "./discovery/types.js";
-import type { CommandRunner, ProviderAdapterOptions } from "./providers/base.js";
+import type { CommandRunner } from "./providers/base.js";
 import { driverEnforcementMatrix, type MatrixDriverId } from "./policy/enforcementMatrix.js";
 import { createGatewayRouterAuthority } from "./routing/planStore.js";
 import type { RouterCandidateInput, RouterPlanInput } from "./routing/types.js";
@@ -52,8 +52,6 @@ import type { Router } from "./routing/router.js";
 import { StateStore } from "./state/store.js";
 import { registerTools } from "./tools/registerTools.js";
 import type { ProviderId } from "./types.js";
-
-export type ProviderAdapterOptionsById = Partial<Record<ProviderId, ProviderAdapterOptions>>;
 
 export interface ExecutionBoundProviderSpec extends OperationSpec {
   executionBinding: Readonly<{
@@ -108,7 +106,6 @@ export interface GatewayServer {
 function executionOperationIds(input: ExecutionCreateRequest): string[] {
   if (input.route.mode === "manual") return [input.route.operationId];
   if (input.publicOperation === "agent_continue") return ["agy.resume_session"];
-  if (input.publicOperation === "agent_fork") return ["codex.fork_session"];
   return ["claude.request", "codex.request", "grok.request", "agy.request"];
 }
 
@@ -121,27 +118,10 @@ const ORDINARY_AGENT_OPERATION_IDS = new Set([
 ]);
 
 export function nativeToolRequirementsForOperation(operationId: string): string[] {
-  if (operationId === "grok.x_search") {
-    return ["x_search"];
-  }
   if (operationId === "codex.web_search" || operationId === "grok.web_search") {
     return ["web_search"];
   }
   return [];
-}
-
-export function providerOptionsById(config: NormalizedGatewayConfig, runner?: CommandRunner): ProviderAdapterOptionsById {
-  return Object.fromEntries(
-    Object.entries(config.providers).map(([provider, providerConfig]) => [
-      provider,
-      {
-        executable: providerConfig.binary,
-        probeTimeoutMs: config.timeouts.healthMs,
-        requestTimeoutMs: config.timeouts.requestMs,
-        runner
-      }
-    ])
-  ) as ProviderAdapterOptionsById;
 }
 
 function frozenData<T>(value: T, seen = new Set<object>()): T {
@@ -175,9 +155,7 @@ function storedSessionBinding(value: unknown): ExecutionSessionBinding | undefin
 }
 
 function promisedStructuredOutput(operationId: string, args: Record<string, unknown>): boolean {
-  return operationId === "claude.structured_request" || operationId === "codex.review" ||
-    operationId === "grok.x_search" || typeof args.jsonSchema === "string" ||
-    typeof args.outputSchema === "string";
+  return typeof args.jsonSchema === "string" || typeof args.outputSchema === "string";
 }
 
 function sessionWorkspaceIdentity(cwd: string): string {
@@ -491,26 +469,9 @@ function createGatewayServerInternal(
     resolveEventRepository: () => lifecycleState === "started" ? eventRepository : undefined,
     resolveExecutionService: () => lifecycleState === "started" ? executionService : undefined,
     resolveSessionService: () => lifecycleState === "started" ? sessionService : undefined,
-    executionOperationAvailable,
-    providerOptionsById: providerOptionsById(config, options.runner),
-    artifactRevisions: {
-      driver: PROVIDER_ADAPTER_REVISION,
-      catalog: catalogRevision,
-      router: router.routerRevision,
-      policy: policyRevision
-    },
     controlServices: () => {
       const snapshot = freshness.current() ?? unknownDiscoverySnapshot(config);
-      const capabilities = CapabilityRegistry.catalog(snapshot, config);
       return {
-        discovery: discoveryFacade,
-        freshness: {
-          acquire: async (providers: readonly ProviderId[]) => await acquireGeneration(providers),
-          refresh: async () => await refreshGeneration()
-        },
-        planRoute: (input, generation) => planExactControl(input, generation),
-        capabilities,
-        router: exactControlRouter,
         status: () => {
           const generation = freshness.currentGeneration();
           const current = generation?.snapshot ?? freshness.current() ?? snapshot;

@@ -31,7 +31,8 @@ const ProviderConfigSchema = z.object({
 const LegacyToolsConfigSchema = z.object({
   enabled: z.array(z.string().min(1)).optional(),
   disabled: z.array(z.string().min(1)).optional(),
-  /** default = slim product surface; full = catalogs, route_plan, native_invoke, etc. */
+  /** Retired setting: still accepted so older config files load. The published
+   * tool surface is fixed, so the value is ignored. */
   surface: z.enum(["default", "full"]).optional()
 }).strict();
 
@@ -44,7 +45,8 @@ const ToolsConfigSchema = z.object({
   disabled: z.array(z.string().min(1).refine(value => !value.includes("."), {
     message: "tools.disabled accepts exact MCP facade names, not operation ids"
   })).optional(),
-  /** default = slim product surface; full = catalogs, route_plan, native_invoke, etc. */
+  /** Retired setting: still accepted so older config files load. The published
+   * tool surface is fixed, so the value is ignored. */
   surface: z.enum(["default", "full"]).optional()
 }).strict();
 
@@ -188,14 +190,15 @@ export interface GatewayProviderConfig {
 /** Strict mode is retired; old config files still parse but always normalize here. */
 export type ExecutionMode = "compatibility";
 type CostClass = "economy" | "standard" | "premium";
-type LegacyHostPrivilegedRouting = "disabled" | "manual_only" | "trusted_workspace";
+/** manual_only is rejected during v1 migration, so it never reaches a normalized config. */
+type LegacyHostPrivilegedRouting = "disabled" | "trusted_workspace";
 
 export interface NormalizedGatewayConfigV2 {
   version: 2;
   executionMode: ExecutionMode;
   stateBaseDir: string;
   providers: Record<ProviderId, GatewayProviderConfig>;
-  tools: { experimental: string[]; allowlist: string[]; disabled: string[]; surface: "default" | "full" };
+  tools: { experimental: string[]; allowlist: string[]; disabled: string[] };
   routing: { providerOrder: ProviderId[]; costClasses: Record<ProviderId, CostClass> };
   access: {
     workspaceScope: "none" | "explicit_paths" | "workspace" | "workspace_plus";
@@ -403,7 +406,7 @@ function parseGatewayConfig(input: unknown): ParsedGatewayConfig {
       return CurrentGatewayConfigSchema.parse({
         version: 2,
         providers: legacy.providers,
-        ...(legacy.tools ? { tools: { disabled: legacy.tools.disabled, surface: legacy.tools.surface } } : {}),
+        ...(legacy.tools ? { tools: { disabled: legacy.tools.disabled } } : {}),
         timeouts: legacy.timeouts
       });
     }
@@ -470,8 +473,9 @@ function normalizeCommon(
     },
     sideEffects: {
       policy: parsed.sideEffects?.policy ?? "read_only",
-      hostPrivilegedRouting: parsed.sideEffects?.hostPrivilegedRouting ??
-        "trusted_workspace"
+      hostPrivilegedRouting: parsed.sideEffects?.hostPrivilegedRouting === "disabled"
+        ? "disabled"
+        : "trusted_workspace"
     },
     persistence: { gatewayPersistenceMode: parsed.persistence?.gatewayPersistenceMode ?? "auto" },
     timeouts: {
@@ -498,15 +502,15 @@ export function normalizeGatewayConfig(input: unknown): NormalizedGatewayConfigV
     stateBaseDir: expandHomePath(parsed.stateBaseDir ?? defaultStateDirectory()),
     sideEffects: {
       policy: "read_only",
-      hostPrivilegedRouting: parsed.sideEffects?.hostPrivilegedRouting ??
-        "trusted_workspace"
+      hostPrivilegedRouting: parsed.sideEffects?.hostPrivilegedRouting === "disabled"
+        ? "disabled"
+        : "trusted_workspace"
     },
     providers: normalizeProviderConfigs(parsed.providers),
     tools: {
       experimental: parsed.tools?.experimental ?? [],
       allowlist: parsed.tools?.allowlist ?? [],
-      disabled: parsed.tools?.disabled ?? [],
-      surface: parsed.tools?.surface ?? "default"
+      disabled: parsed.tools?.disabled ?? []
     }
   };
 }
@@ -532,6 +536,8 @@ export function normalizeQueuedV1GatewayConfig(input: unknown): NormalizedGatewa
   const legacyTools = {
     enabled: parsed.tools?.enabled ?? [],
     disabled: parsed.tools?.disabled ?? [],
+    // Frozen v1 wire field: the published surface no longer varies, but queued
+    // v1 worker bootstraps are fingerprinted over this exact projection.
     surface: parsed.tools?.surface ?? "default" as const
   };
   const legacyRouting: LegacyV1ExecutionConfigProjection["routing"] = {
@@ -573,8 +579,7 @@ export function normalizeQueuedV1GatewayConfig(input: unknown): NormalizedGatewa
     tools: {
       experimental: legacyTools.enabled,
       allowlist: legacyTools.enabled,
-      disabled: legacyTools.disabled,
-      surface: legacyTools.surface
+      disabled: legacyTools.disabled
     },
     legacyV1ExecutionProjection
   };

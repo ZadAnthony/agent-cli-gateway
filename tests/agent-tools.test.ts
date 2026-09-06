@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 
 import type { PersistentSession } from "../src/sessions/service.js";
-import { agentTools, agentToolsForSurface, callAgentTool, operationFor } from "../src/tools/agentTools.js";
+import { agentTools, callAgentTool, operationFor } from "../src/tools/agentTools.js";
 
 function workspaceIdentity(cwd: string): string {
   return `sha256:${createHash("sha256").update(cwd, "utf8").digest("hex")}`;
@@ -39,18 +39,14 @@ function continuableSession(
 }
 
 describe("Stable Agent tools", () => {
-  it("keeps the full compatibility schemas while advertising a compact default surface", () => {
+  it("publishes one compact schema per agent tool", () => {
     expect(agentTools.map(tool => tool.name)).toEqual([
-      "agent_run", "agent_continue", "agent_fork", "agent_sessions", "agent_read"
+      "agent_run", "agent_continue", "agent_sessions", "agent_read"
     ]);
     expect(agentTools.every(tool => tool.outputSchema && tool.inputSchema.additionalProperties === false)).toBe(true);
-    expect(agentTools.find(tool => tool.name === "agent_run")?.inputSchema.required).toEqual(["prompt", "cwd"]);
-    expect(agentTools.find(tool => tool.name === "agent_continue")?.inputSchema.required)
-      .toEqual(["prompt", "sessionId"]);
 
-    const defaultTools = agentToolsForSurface("default");
-    const run = defaultTools.find(tool => tool.name === "agent_run")!;
-    const continueTool = defaultTools.find(tool => tool.name === "agent_continue")!;
+    const run = agentTools.find(tool => tool.name === "agent_run")!;
+    const continueTool = agentTools.find(tool => tool.name === "agent_continue")!;
     expect(run.inputSchema.required).toEqual(["provider", "prompt", "cwd"]);
     expect(run.inputSchema.properties).not.toHaveProperty("routingMode");
     expect(run.inputSchema.properties).not.toHaveProperty("modelPolicy");
@@ -70,11 +66,10 @@ describe("Stable Agent tools", () => {
     expect(operationFor("agent_continue", "codex")).toBe("codex.resume_session");
     expect(operationFor("agent_continue", "agy")).toBe("agy.resume_session");
     expect(operationFor("agent_continue", "grok")).toBe("grok.resume_session");
-    expect(operationFor("agent_fork", "codex")).toBe("codex.fork_session");
     expect(operationFor("agent_run", "claude")).toBe("claude.request");
   });
 
-  it.each(["agent_run", "agent_continue", "agent_fork"])("dispatches %s through ExecutionService", async name => {
+  it.each(["agent_run", "agent_continue"])("dispatches %s through ExecutionService", async name => {
     const execute = vi.fn(async () => ({
       contractVersion: "1.0" as const,
       requestId: "request-agent",
@@ -89,14 +84,11 @@ describe("Stable Agent tools", () => {
       timeoutMs: 900_000,
       idempotencyKey: "key-agent",
       cwd: process.cwd(),
-      ...(name === "agent_run" ? {} : { sessionId: "gateway-session" })
+      ...(name === "agent_run" ? { provider: "claude" } : { sessionId: "gateway-session" })
     }, {
       executionService: { execute } as never,
       sessionService: name === "agent_run" ? undefined : {
-        requireContinuable: vi.fn(() => continuableSession(
-          name === "agent_fork" ? "codex" : "claude",
-          "native-session"
-        ))
+        requireContinuable: vi.fn(() => continuableSession("claude", "native-session"))
       } as never
     });
 
@@ -133,28 +125,7 @@ describe("Stable Agent tools", () => {
     expect(result.structuredContent).toMatchObject({ ok: false, phase: "validation" });
   });
 
-  it("defaults routingMode to auto when omitted", async () => {
-    const execute = vi.fn(async input => ({
-      contractVersion: "1.0" as const,
-      requestId: input.requestId,
-      operation: "agent_run",
-      ok: true as const,
-      warnings: [],
-      job: { jobId: "job-auto", state: "queued" }
-    }));
-    await callAgentTool("agent_run", {
-      cwd: process.cwd(),
-      prompt: "hello",
-      responseMode: "async",
-      idempotencyKey: "auto-key"
-    }, { executionService: { execute } as never });
-
-    expect(execute).toHaveBeenCalledWith(expect.objectContaining({
-      route: { mode: "auto" }
-    }));
-  });
-
-  it("treats provider without routingMode as manual while keeping ordinary model selection provider-default", async () => {
+  it("binds a fresh run to the named provider and keeps model selection provider-default", async () => {
     const execute = vi.fn(async input => ({
       contractVersion: "1.0" as const,
       requestId: input.requestId,
@@ -177,30 +148,6 @@ describe("Stable Agent tools", () => {
       route: { mode: "manual", provider: "codex", operationId: "codex.request" },
       modelPolicy: "provider_default",
       arguments: expect.objectContaining({ model: "o3" })
-    }));
-  });
-
-  it("keeps legacy exact model binding available only when requested explicitly", async () => {
-    const execute = vi.fn(async input => ({
-      contractVersion: "1.0" as const,
-      requestId: input.requestId,
-      operation: "agent_run",
-      provider: "codex" as const,
-      ok: true as const,
-      warnings: [],
-      job: { jobId: "job-exact", state: "queued" }
-    }));
-    await callAgentTool("agent_run", {
-      cwd: process.cwd(),
-      prompt: "hello",
-      provider: "codex",
-      model: "o3",
-      modelPolicy: "exact"
-    }, { executionService: { execute } as never });
-
-    expect(execute).toHaveBeenCalledWith(expect.objectContaining({
-      modelPolicy: "exact",
-      requestedModel: "o3"
     }));
   });
 
@@ -276,9 +223,9 @@ describe("Stable Agent tools", () => {
   });
 
   it.each([
-    ["auto routing", { prompt: "complete this task", routingMode: "auto" }],
-    ["manual Antigravity routing", { provider: "agy", prompt: "complete this task", routingMode: "manual" }]
-  ])("rejects public nativePermissions injection for %s", async (_route, input) => {
+    ["an Antigravity run", { provider: "agy", prompt: "complete this task" }],
+    ["a Codex run", { provider: "codex", prompt: "complete this task" }]
+  ])("rejects public nativePermissions injection for %s", async (_case, input) => {
     const execute = vi.fn();
     const result = await callAgentTool("agent_run", {
       cwd: process.cwd(),
@@ -335,6 +282,7 @@ describe("Stable Agent tools", () => {
     const execute = vi.fn();
     const invalidPolicy = await callAgentTool("agent_run", {
       cwd: process.cwd(),
+      provider: "codex",
       prompt: "fixture", policy: { gatewayPersistenceMode: "bogus" }
     }, { executionService: { execute } as never });
 
@@ -390,30 +338,6 @@ describe("Stable Agent tools", () => {
       message: expect.stringMatching(/Start a new session/u)
     });
     expect(execute).not.toHaveBeenCalled();
-  });
-
-  it("accepts the original cwd from legacy operation arguments when history is unavailable", async () => {
-    const execute = vi.fn(async input => ({
-      contractVersion: "1.0" as const,
-      requestId: input.requestId,
-      operation: input.publicOperation,
-      provider: "codex" as const,
-      ok: true as const,
-      warnings: [],
-      job: { jobId: "job-legacy-cwd", state: "queued" }
-    }));
-    await callAgentTool("agent_continue", {
-      prompt: "continue",
-      sessionId: "gateway-session",
-      arguments: { workingDir: process.cwd() }
-    }, {
-      executionService: { execute } as never,
-      sessionService: { requireContinuable: vi.fn(() => continuableSession("codex")) } as never
-    });
-
-    expect(execute).toHaveBeenCalledWith(expect.objectContaining({
-      arguments: expect.objectContaining({ cwd: process.cwd(), workingDir: process.cwd() })
-    }));
   });
 
   it("inherits omitted continuation settings without replacing a provider-default model preference", async () => {
@@ -596,7 +520,7 @@ describe("Stable Agent tools", () => {
     }));
   });
 
-  it("lets explicit continuation settings replace stored selection, effort, and access", async () => {
+  it("lets explicit continuation settings replace the stored selection, effort, and access", async () => {
     const execute = vi.fn(async input => ({
       contractVersion: "1.0" as const,
       requestId: input.requestId,
@@ -632,11 +556,9 @@ describe("Stable Agent tools", () => {
       access: "workspace_write"
     }, options);
     await callAgentTool("agent_continue", {
-      prompt: "continue with an exact model",
+      prompt: "continue with an explicit boundary",
       sessionId: session.gatewaySessionId,
       cwd: process.cwd(),
-      requestedModel: "new-exact-model",
-      modelPolicy: "exact",
       effort: "max",
       access: "read_only",
       policy: {
@@ -661,9 +583,11 @@ describe("Stable Agent tools", () => {
       arguments: { model: "new-preferred-model" }
     });
     expect(execute.mock.calls[0]?.[0]).not.toHaveProperty("requestedModel");
+    // No model on this turn, so the stored binding survives while the explicit
+    // effort, access and policy replace what the session recorded.
     expect(execute.mock.calls[1]?.[0]).toMatchObject({
       modelPolicy: "exact",
-      requestedModel: "new-exact-model",
+      requestedModel: "stored-exact-model",
       effort: "max",
       policy: {
         workspaceScope: "workspace",

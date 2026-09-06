@@ -160,29 +160,3 @@ describe("EventRepository", () => {
     }
   });
 });
-
-describe("job_events tool", () => {
-  it("is public and returns bounded cursor pages including normalized terminal state", async () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const jobs = new JobRepository(fixture.store);
-      const events = new EventRepository(fixture.store);
-      const job = publicJob(jobs, "tool");
-      jobs.requestCancellationById(job.jobId);
-
-      expect(jobTools.map(tool => tool.name)).toContain("job_events");
-      const result = await callJobTool("job_events", {
-        jobId: job.jobId,
-        afterSequence: 0,
-        limit: 10
-      }, { jobRepository: jobs, eventRepository: events });
-      expect(result.isError).toBeUndefined();
-      expect(textPayload(result)).toMatchObject({
-        events: [{ version: 1, jobId: job.jobId, kind: "completed", payload: { state: "cancelled" } }],
-        nextCursor: null
-      });
-    } finally {
-      fixture.close();
-    }
-  });
-});

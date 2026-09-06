@@ -16,35 +16,27 @@ const networkDomains: NetworkDomain[] = [
   "agentToolEgress"
 ];
 
-export type HostPrivilegedRouting = "disabled" | "manual_only" | "trusted_workspace";
-export type HostPrivilegeRouteMode = "manual" | "auto" | "agent";
+export type HostPrivilegedRouting = "disabled" | "trusted_workspace";
 
 /**
- * Workspace-level Antigravity trust (product-reset Phase 2).
+ * Workspace-level Antigravity trust.
  *
- * - trusted_workspace: any route may omit per-call riskAcknowledgement
- * - manual_only: only explicit manual provider selection may omit it
+ * - trusted_workspace: a call may omit per-call riskAcknowledgement
  * - disabled: every host-privileged invocation must pass riskAcknowledgement
  */
-export function shouldAutoAcknowledgeHostPrivilege(
-  routing: HostPrivilegedRouting,
-  routeMode: HostPrivilegeRouteMode
-): boolean {
-  if (routing === "trusted_workspace") return true;
-  if (routing === "manual_only" && routeMode === "manual") return true;
-  return false;
+export function shouldAutoAcknowledgeHostPrivilege(routing: HostPrivilegedRouting): boolean {
+  return routing === "trusted_workspace";
 }
 
 /** Inject the invocation-scoped acknowledgement only when missing. */
 export function hostPrivilegePolicyPatch(
   provider: ProviderId,
   routing: HostPrivilegedRouting,
-  routeMode: HostPrivilegeRouteMode,
   existingRiskAcknowledgement: unknown
 ): { riskAcknowledgement: "host_privileged_native_memory" } | Record<string, never> {
   if (provider !== "agy") return {};
   if (existingRiskAcknowledgement === "host_privileged_native_memory") return {};
-  if (!shouldAutoAcknowledgeHostPrivilege(routing, routeMode)) return {};
+  if (!shouldAutoAcknowledgeHostPrivilege(routing)) return {};
   return { riskAcknowledgement: "host_privileged_native_memory" };
 }
 

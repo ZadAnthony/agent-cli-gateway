@@ -39,7 +39,6 @@ import type { RouteCandidate } from "../contracts/index.js";
 import type { RouterCandidateInput, RouterPlanInput } from "../routing/types.js";
 import { CURRENT_SCHEMA_VERSION } from "../state/schema.js";
 import { knownSecrets } from "../security/redact.js";
-import { isExactOperationInput } from "../tools/requestTools.js";
 import { assertDurableExternalProcessExecution, EphemeralContainmentError } from "./ephemeral.js";
 import type { DiscoveryDriverGeneration } from "./freshnessGeneration.js";
 import { sanitizeOutputReferences, sanitizeStructuredOutput } from "./resultProjection.js";
@@ -220,19 +219,25 @@ function resolvedExecutionTimeoutMs(input: ExecutionCreateRequest, config: Norma
   return timeoutMs;
 }
 
+/**
+ * The agent tool layer is the only producer of execution arguments, so this is
+ * a shape assertion over what it emits, not a second public schema.
+ */
+const BOUND_ARGUMENT_KEYS = new Set(["prompt", "cwd", "workingDir", "model", "sessionId", "conversation"]);
+
+function isBoundOperationInput(input: Readonly<Record<string, unknown>>): boolean {
+  if (typeof input.prompt !== "string" || input.prompt.length === 0) return false;
+  return Object.keys(input).every(key => BOUND_ARGUMENT_KEYS.has(key));
+}
+
 const OPERATION_TO_TOOL = Object.freeze({
   "claude.request": "claude_request",
   "claude.resume_session": "claude_request",
   "codex.request": "codex_exec",
   "codex.resume_session": "codex_exec",
   "codex.fork_session": "codex_fork_session",
-  "codex.generate_image": "codex_generate_image",
   "grok.request": "grok_request",
   "grok.resume_session": "grok_request",
-  "grok.x_search": "grok_x_search",
-  "grok.generate_image": "grok_generate_image",
-  "grok.edit_image": "grok_edit_image",
-  "grok.generate_video": "grok_generate_video",
   "agy.request": "agy_request",
   "agy.resume_session": "agy_resume_conversation"
 } as const);
@@ -569,9 +574,9 @@ export class ExecutionService {
           );
         }
       }
-      if (!isExactOperationInput(selected.operationId, input.arguments)) {
+      if (!isBoundOperationInput(input.arguments)) {
         throw new ExecutionServiceError(
-          "unsupported_field", "validation", "Execution arguments do not match the exact operation schema.", selected.provider
+          "unsupported_field", "validation", "Execution arguments do not match the bound operation shape.", selected.provider
         );
       }
       // A missing or unusable task directory is a caller problem, not a
@@ -898,12 +903,6 @@ export class ExecutionService {
         `actual version=${typeof runtimeIdentity.actualVersion === "string" ? runtimeIdentity.actualVersion : "<unavailable>"} ` +
         `sha256=${typeof runtimeIdentity.actualSha256 === "string" ? runtimeIdentity.actualSha256 : "<unavailable>"}.`
       : undefined;
-    const providerPrerequisiteMessage = binding.provider === "grok" &&
-      binding.operationId === "grok.generate_video" &&
-      failureReason === "zdr_upload_url_required"
-      ? "Grok video generation requires output.upload_url for the current Zero Data Retention team, " +
-        "but the Grok CLI media tool does not expose that prerequisite."
-      : undefined;
     return {
       contractVersion: CONTRACT_VERSION,
       requestId: input.requestId,
@@ -912,7 +911,7 @@ export class ExecutionService {
       ok: false,
       code,
       phase: "execution",
-      message: identityMessage ?? providerPrerequisiteMessage ??
+      message: identityMessage ??
         `The bound ${binding.provider} execution ended in state ${terminal.state}.`,
       retryable: false,
       warnings: [],

@@ -23,47 +23,17 @@ const providers = ["claude", "codex", "grok", "agy"] as const;
 
 const AgentArgsSchema = z.object({
   prompt: z.string().min(1),
-  arguments: z.record(z.unknown()).optional(),
   responseMode: z.enum(["sync", "async"]).default("async"),
   timeoutMs: z.number().int().positive().max(2_147_483_647).optional(),
-  /** Defaults to auto when omitted; becomes manual when provider is set without an explicit mode. */
-  routingMode: z.enum(["manual", "agent", "auto"]).optional(),
   provider: z.enum(providers).optional(),
-  operationId: z.string().min(1).optional(),
-  routePlanId: z.string().min(1).optional(),
-  candidateId: z.string().min(1).optional(),
-  requestHash: z.string().min(1).optional(),
   idempotencyKey: z.string().min(1).optional(),
-  modelPolicy: z.enum(["exact", "provider_default"]).optional(),
-  /** Alias accepted for product simplicity; mapped to requestedModel. */
   model: z.string().min(1).optional(),
-  requestedModel: z.string().min(1).optional(),
   effort: z.string().min(1).optional(),
   cwd: z.string().min(1).optional(),
   access: z.enum(["read_only", "workspace_write", "full_access"]).optional(),
   sessionId: z.string().min(1).optional(),
   policy: z.record(z.unknown()).optional()
-}).strict().superRefine((input, context) => {
-  const routingMode = input.routingMode ?? (input.provider ? "manual" : "auto");
-  if (routingMode === "manual" && !input.provider) {
-    context.addIssue({ code: z.ZodIssueCode.custom, path: ["provider"], message: "manual routing requires provider" });
-  }
-  if (routingMode === "agent" && (!input.routePlanId || !input.candidateId || !input.requestHash)) {
-    context.addIssue({ code: z.ZodIssueCode.custom, path: ["routePlanId"], message: "agent routing requires exact plan identity" });
-  }
-  if (routingMode !== "manual" && input.operationId) {
-    context.addIssue({ code: z.ZodIssueCode.custom, path: ["operationId"], message: "operationId is a manual-routing field" });
-  }
-  if (routingMode === "auto" && input.provider) {
-    context.addIssue({ code: z.ZodIssueCode.custom, path: ["provider"], message: "provider requires manual routing (omit routingMode or set routingMode=manual)" });
-  }
-  if (routingMode !== "agent" && (input.routePlanId || input.candidateId || input.requestHash)) {
-    context.addIssue({ code: z.ZodIssueCode.custom, path: ["routePlanId"], message: "plan identity is an agent-routing field" });
-  }
-  if (input.modelPolicy === "exact" && !input.model && !input.requestedModel) {
-    context.addIssue({ code: z.ZodIssueCode.custom, path: ["model"], message: "exact model selection requires model" });
-  }
-});
+}).strict();
 
 const AgentSessionsArgsSchema = z.object({
   provider: z.enum(providers).optional(),
@@ -195,66 +165,7 @@ export const stableExecutionOutputSchema = {
   ]
 } as const;
 
-const fullInputSchema = {
-  type: "object" as const,
-  properties: {
-    prompt: { type: "string", minLength: 1 },
-    arguments: { type: "object" },
-    responseMode: { type: "string", enum: ["sync", "async"] },
-    timeoutMs: { type: "integer", minimum: 1, maximum: 2_147_483_647, description: "Execution budget in milliseconds. Defaults to the configured request timeout (10 minutes unless overridden)." },
-    routingMode: {
-      type: "string",
-      enum: ["manual", "agent", "auto"],
-      description: "Optional. Defaults to auto, or manual when provider is set."
-    },
-    provider: { type: "string", enum: providers },
-    operationId: { type: "string", minLength: 1 },
-    routePlanId: { type: "string", minLength: 1 },
-    candidateId: { type: "string", minLength: 1 },
-    requestHash: { type: "string", minLength: 1 },
-    idempotencyKey: { type: "string", minLength: 1 },
-    modelPolicy: { type: "string", enum: ["exact", "provider_default"] },
-    model: { type: "string", minLength: 1, description: "Preferred model id (alias of requestedModel)." },
-    requestedModel: { type: "string", minLength: 1 },
-    effort: {
-      type: "string",
-      minLength: 1,
-      description:
-        "Reasoning effort when supported. Claude: low|medium|high|max. Codex: model_reasoning_effort via -c (e.g. low|medium|high). Grok: --reasoning-effort value."
-    },
-    cwd: { type: "string", minLength: 1, description: "Working directory for this task." },
-    access: {
-      type: "string",
-      enum: ["read_only", "workspace_write", "full_access"],
-      description: "Filesystem access requested for the task. full_access auto-approves all native Antigravity tools and is available only for an explicitly selected Antigravity provider."
-    },
-    sessionId: { type: "string", minLength: 1 },
-    policy: { type: "object" }
-  },
-  required: ["prompt"],
-  additionalProperties: false
-};
-
-function fullInputSchemaFor(name: string): Tool["inputSchema"] {
-  return {
-    ...fullInputSchema,
-    properties: {
-      ...fullInputSchema.properties,
-      routingMode: {
-        type: "string",
-        enum: name === "agent_run" ? ["manual", "agent", "auto"] : ["manual", "auto"],
-        description: "Optional. Defaults to auto, or manual when provider is set."
-      }
-    },
-    ...(name === "agent_continue" || name === "agent_fork"
-      ? { required: ["prompt", "sessionId"] }
-      // A fresh run must name its own task directory; continuations inherit
-      // the directory their session was created in.
-      : { required: ["prompt", "cwd"] })
-  };
-}
-
-function defaultInputSchemaFor(name: "agent_run" | "agent_continue"): Tool["inputSchema"] {
+function agentInputSchema(name: "agent_run" | "agent_continue"): Tool["inputSchema"] {
   return {
     type: "object",
     properties: {
@@ -262,9 +173,9 @@ function defaultInputSchemaFor(name: "agent_run" | "agent_continue"): Tool["inpu
         ? { provider: { type: "string", enum: providers, description: "CLI provider to run." } }
         : {}),
       prompt: { type: "string", minLength: 1 },
-      timeoutMs: fullInputSchema.properties.timeoutMs,
+      timeoutMs: { type: "integer", minimum: 1, maximum: 2_147_483_647, description: "Execution budget in milliseconds. Defaults to the configured request timeout (10 minutes unless overridden)." },
       cwd: { type: "string", minLength: 1, description: "Working directory for this task." },
-      model: { type: "string", minLength: 1, description: "Preferred provider model. Exact binding remains an advanced compatibility option." },
+      model: { type: "string", minLength: 1, description: "Preferred provider model for this task." },
       effort: { type: "string", minLength: 1, description: "Reasoning effort when supported by the provider." },
       access: {
         type: "string",
@@ -367,15 +278,13 @@ function agentReadOutputSchema(name: "agent_sessions" | "agent_read"): Tool["out
   } as Tool["outputSchema"];
 }
 
-const executionAgentTools: Tool[] = ["agent_run", "agent_continue", "agent_fork"].map(name => ({
+const executionAgentTools: Tool[] = (["agent_run", "agent_continue"] as const).map(name => ({
   name,
   title: name.split("_").map(part => part[0]!.toUpperCase() + part.slice(1)).join(" "),
   description: name === "agent_run"
     ? "Start a task with a selected installed CLI. Defaults to an asynchronous delegated job."
-    : name === "agent_continue"
-      ? "Continue a prior Gateway session using its bound provider and native identity."
-      : "Fork a Codex gateway session into a new native thread.",
-  inputSchema: fullInputSchemaFor(name),
+    : "Continue a prior Gateway session using its bound provider and native identity.",
+  inputSchema: agentInputSchema(name),
   outputSchema: stableExecutionOutputSchema as Tool["outputSchema"],
   annotations: {
     readOnlyHint: false,
@@ -413,18 +322,6 @@ const agentReadTools: Tool[] = [
 ];
 
 export const agentTools: Tool[] = [...executionAgentTools, ...agentReadTools];
-
-/** The default product surface stays compact while full retains legacy routing fields. */
-export function agentToolsForSurface(surface: "default" | "full"): Tool[] {
-  if (surface === "full") return agentTools;
-  return agentTools.map(tool => {
-    if (tool.name !== "agent_run" && tool.name !== "agent_continue") return tool;
-    return {
-      ...tool,
-      inputSchema: defaultInputSchemaFor(tool.name as "agent_run" | "agent_continue")
-    };
-  });
-}
 
 export interface AgentToolOptions {
   executionService?: Pick<ExecutionService, "execute">;
@@ -648,12 +545,7 @@ async function callAgentRead(
 }
 
 /** Resolve the durable operation for continue/fork from the session provider. */
-export function operationFor(
-  name: string,
-  provider: ProviderId | undefined,
-  requested?: string
-): string | undefined {
-  if (requested) return requested;
+export function operationFor(name: string, provider: ProviderId | undefined): string | undefined {
   if (!provider) return undefined;
   if (name === "agent_continue") {
     if (provider === "agy") return "agy.resume_session";
@@ -662,7 +554,6 @@ export function operationFor(
     if (provider === "grok") return "grok.resume_session";
     return undefined;
   }
-  if (name === "agent_fork") return provider === "codex" ? "codex.fork_session" : undefined;
   return `${provider}.request`;
 }
 
@@ -685,14 +576,6 @@ function canonicalCwd(value: string): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-/** Top-level cwd is the compact API; retain legacy operation arguments as a fallback. */
-function callerCwd(input: { cwd?: string; arguments?: Record<string, unknown> }): string | undefined {
-  if (input.cwd) return input.cwd;
-  if (typeof input.arguments?.cwd === "string") return input.arguments.cwd;
-  if (typeof input.arguments?.workingDir === "string") return input.arguments.workingDir;
-  return undefined;
 }
 
 function sessionWorkspaceIdentity(cwd: string): string {
@@ -778,23 +661,16 @@ interface ResolvedModel {
 }
 
 /**
- * The simple model field is a provider-default preference.  Only legacy
- * requestedModel/modelPolicy=exact makes a Gateway exact binding.  Keep that
- * distinction when restoring a stored continuation preference.
+ * `model` is a preference for this turn, never a Gateway exact binding: it
+ * replaces whatever the session stored.  Only an omitted model restores the
+ * session's own recorded selection, including an exact binding written before
+ * the Gateway stopped issuing them.
  */
 function resolvedModel(
-  input: { modelPolicy?: "exact" | "provider_default"; model?: string; requestedModel?: string },
+  input: { model?: string },
   session?: Pick<PersistentSession, "modelPolicy" | "requestedModel">
 ): ResolvedModel {
-  const callerExact = input.modelPolicy === "exact" || input.requestedModel !== undefined;
-  if (callerExact) {
-    return { modelPolicy: "exact", requestedModel: input.requestedModel ?? input.model };
-  }
-  // A caller-supplied model (or explicit provider_default) replaces any
-  // stored selection. The model itself remains in operation arguments.
-  if (input.model !== undefined || input.modelPolicy !== undefined) {
-    return { modelPolicy: "provider_default" };
-  }
+  if (input.model !== undefined) return { modelPolicy: "provider_default" };
   if (!session) return { modelPolicy: "provider_default" };
   const requestedModel = session.requestedModel ?? undefined;
   if (session.modelPolicy === "exact" && requestedModel) {
@@ -832,20 +708,13 @@ export async function callAgentTool(
       'policy.nativePermissions is internal. Use access: "full_access" for an explicit Antigravity full-access run.'
     );
   }
-  if ((name === "agent_continue" || name === "agent_fork") && !parsed.data.sessionId) {
+  if (name === "agent_continue" && !parsed.data.sessionId) {
     return validationError(name, requestId, `${name} requires a verified Gateway session id.`);
   }
-  const routingMode = name === "agent_run"
-    ? parsed.data.routingMode ?? (parsed.data.provider ? "manual" : "auto")
-    : "manual";
-  if (name !== "agent_run" && routingMode === "agent") {
-    return validationError(name, requestId, `${name} does not support agent-selected routing.`);
+  if (name === "agent_run" && !parsed.data.provider) {
+    return validationError(name, requestId, "agent_run requires the CLI provider to run.");
   }
-  if (parsed.data.access === "full_access" && name === "agent_run" &&
-      (routingMode !== "manual" || parsed.data.provider !== "agy")) {
-    return validationError(name, requestId, "full_access requires explicit manual Antigravity routing.");
-  }
-  if (parsed.data.access === "full_access" && name === "agent_fork") {
+  if (parsed.data.access === "full_access" && name === "agent_run" && parsed.data.provider !== "agy") {
     return validationError(name, requestId, "full_access is available only for Antigravity runs and continuations.");
   }
   const service = options.resolveExecutionService?.() ?? options.executionService;
@@ -868,7 +737,7 @@ export async function callAgentTool(
   let sessionBinding: ExecutionSessionBinding | undefined;
   let sessionProvider: ProviderId | undefined;
   let continuationSession: PersistentSession | undefined;
-  const suppliedCwd = callerCwd(parsed.data);
+  const suppliedCwd = parsed.data.cwd;
   // A fresh run is the caller telling the Gateway where its task lives.  The
   // Gateway process directory is unrelated to that task, and a relative path
   // has no reference point the caller can see, so both are refused here rather
@@ -885,16 +754,13 @@ export async function callAgentTool(
   }
   let effectiveCwd = suppliedCwd ? canonicalCwd(suppliedCwd) ?? suppliedCwd : undefined;
 
-  if (name === "agent_continue" || name === "agent_fork") {
+  if (name === "agent_continue") {
     const sessions = options.resolveSessionService?.() ?? options.sessionService;
     if (!sessions) return sessionError(name, requestId, "The durable Gateway session service is unavailable.");
     try {
       const session = sessions.requireContinuable(parsed.data.sessionId!);
       sessionProvider = session.provider;
-      if (name === "agent_fork" && session.provider !== "codex") {
-        return sessionError(name, requestId, "agent_fork currently requires a Codex gateway session.");
-      }
-      if (routingMode === "manual" && provider && provider !== session.provider) {
+      if (provider && provider !== session.provider) {
         return sessionError(name, requestId, `Session belongs to ${session.provider}, not ${provider}.`);
       }
       provider = session.provider;
@@ -925,16 +791,9 @@ export async function callAgentTool(
     }
   }
 
-  const operationId = operationFor(name, provider ?? sessionProvider, parsed.data.operationId);
-  if (routingMode === "manual" && !operationId) {
+  const operationId = operationFor(name, provider ?? sessionProvider);
+  if (!operationId) {
     return validationError(name, requestId, `The selected provider has no ${name} operation.`);
-  }
-  if (name === "agent_continue" && routingMode === "manual" && operationId &&
-      !["agy.resume_session", "claude.resume_session", "codex.resume_session", "grok.resume_session"].includes(operationId)) {
-    return validationError(name, requestId, "agent_continue requires a resume_session operation for the session provider.");
-  }
-  if (name === "agent_fork" && routingMode === "manual" && operationId !== "codex.fork_session") {
-    return validationError(name, requestId, "agent_fork currently requires the Codex fork operation.");
   }
 
   const model = resolvedModel(parsed.data, continuationSession);
@@ -967,24 +826,13 @@ export async function callAgentTool(
       ...hostPrivilegePolicyPatch(
         policyProvider,
         options.hostPrivilegedRouting ?? "disabled",
-        routingMode,
         callerPolicy.riskAcknowledgement
       )
     }, { provider: policyProvider, continuation: name !== "agent_run" });
 
-    // Multi-turn always binds to the session provider (manual). One-shot uses caller routing.
-    const route = name !== "agent_run"
-      ? { mode: "manual" as const, provider: provider!, operationId: operationId! }
-      : routingMode === "manual"
-        ? { mode: "manual" as const, provider: provider!, operationId: operationId! }
-        : routingMode === "agent"
-          ? {
-              mode: "agent" as const,
-              routePlanId: parsed.data.routePlanId!,
-              candidateId: parsed.data.candidateId!,
-              requestHash: parsed.data.requestHash!
-            }
-          : { mode: "auto" as const };
+    // Every dispatch names its provider: one-shot from the caller, continuation
+    // from the session's own binding.
+    const route = { mode: "manual" as const, provider: provider!, operationId };
 
     const nativeId = sessionBinding
       ? (sessionBinding.nativeConversationId ?? sessionBinding.nativeSessionId)
@@ -993,9 +841,7 @@ export async function callAgentTool(
       ? (provider === "agy"
           ? { conversation: nativeId }
           : { sessionId: nativeId }) // claude / codex / grok
-      : name === "agent_fork" && nativeId
-        ? { sessionId: nativeId }
-        : {};
+      : {};
 
     const execution: ExecutionCreateRequest = {
       requestId,
@@ -1004,11 +850,10 @@ export async function callAgentTool(
       ...(parsed.data.timeoutMs !== undefined ? { timeoutMs: parsed.data.timeoutMs } : {}),
       route,
       arguments: {
-        ...parsed.data.arguments,
         prompt: parsed.data.prompt,
         ...(parsed.data.model ? { model: parsed.data.model } : {}),
         ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
-        ...(provider === "codex" && name !== "agent_fork" && effectiveCwd ? { workingDir: effectiveCwd } : {}),
+        ...(provider === "codex" && effectiveCwd ? { workingDir: effectiveCwd } : {}),
         ...sessionArguments
       },
       policy,

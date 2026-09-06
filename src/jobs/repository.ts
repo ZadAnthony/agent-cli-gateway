@@ -678,8 +678,7 @@ export class JobRepository {
       details?.reason === "runtime_identity_mismatch";
     const providerProcessReason =
       details?.reason === "spawn_failure" ||
-      details?.reason === "process_close_unconfirmed" ||
-      details?.reason === "zdr_upload_url_required";
+      details?.reason === "process_close_unconfirmed";
     const identityContextAllowed =
       (details?.stage === "runtime_binding" && runtimeIdentityReason) ||
       (details?.stage !== undefined && identity?.mode === "compatibility");

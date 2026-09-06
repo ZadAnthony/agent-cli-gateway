@@ -42,7 +42,6 @@ export const JOB_FAILURE_REASONS = Object.freeze([
   "runtime_identity_mismatch",
   "spawn_failure",
   "process_close_unconfirmed",
-  "zdr_upload_url_required",
   "malformed_frame",
   "missing_frame_type",
   "post_completion_data",

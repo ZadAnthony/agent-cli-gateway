@@ -65,38 +65,8 @@ function fixtureDiscovery(runner: CommandRunner): DiscoveryManager {
 }
 
 describe("provider tools", () => {
-  it("lists provider inspection tools", () => {
-    expect(providerTools.map(tool => tool.name)).toEqual([
-      "provider_health",
-      "provider_capabilities",
-      "provider_models"
-    ]);
-  });
-
-  it("calls provider_health with a validated provider id", async () => {
-    const runner: CommandRunner = async command => completed(command, "codex-cli 0.142.5\n");
-
-    const result = await callProviderTool(
-      "provider_health",
-      { provider: "codex" },
-      { providerOptions: { runner } }
-    );
-
-    expect(result.isError).toBeUndefined();
-    expect(textPayload(result)).toMatchObject({
-      provider: "codex",
-      status: "degraded",
-      version: "codex-cli 0.142.5"
-    });
-  });
-
-  it("calls provider_capabilities", async () => {
-    const result = await callProviderTool("provider_capabilities", { provider: "grok" });
-    const payload = textPayload(result) as { provider: string; supports: Record<string, boolean> };
-
-    expect(payload.provider).toBe("grok");
-    expect(payload.supports.request).toBe(true);
-    expect(payload.supports.imageGeneration).toBe(true);
+  it("publishes only the model catalog reader", () => {
+    expect(providerTools.map(tool => tool.name)).toEqual(["provider_models"]);
   });
 
   it("reads provider_models repeatedly from the immutable snapshot without new commands", async () => {
@@ -182,7 +152,7 @@ describe("provider tools", () => {
   });
 
   it("returns an MCP tool error for invalid provider ids", async () => {
-    const result = await callProviderTool("provider_health", { provider: "gemini" });
+    const result = await callProviderTool("provider_models", { provider: "gemini" });
     const payload = textPayload(result) as { ok: boolean; code: string };
 
     expect(result.isError).toBe(true);
@@ -190,31 +160,4 @@ describe("provider tools", () => {
     expect(payload.code).toBe("unsupported_field");
   });
 
-  it("uses provider-specific overrides when provided by id", async () => {
-    const seen: PreparedCommand[] = [];
-    const runner: CommandRunner = async command => {
-      seen.push(command);
-      return completed(command, "custom-codex 1.0.0\n");
-    };
-
-    const result = await callProviderTool(
-      "provider_health",
-      { provider: "codex" },
-      {
-        providerOptionsById: {
-          codex: {
-            executable: "/custom/codex",
-            probeTimeoutMs: 12_345,
-            runner
-          }
-        }
-      }
-    );
-
-    expect(result.isError).toBeUndefined();
-    expect(seen[0]).toMatchObject({
-      executable: "/custom/codex",
-      timeoutMs: 12_345
-    });
-  });
 });

@@ -31,7 +31,7 @@ describe("v2 gateway configuration and v1 migration", () => {
       version: 2,
       executionMode: "compatibility",
       providers: { codex: { enabled: false, binary: "/opt/codex" } },
-      tools: { experimental: [], allowlist: [], disabled: ["job_cancel"], surface: "full" },
+      tools: { experimental: [], allowlist: [], disabled: ["job_cancel"] },
       routing: { providerOrder: ["codex", "claude", "grok", "agy"] },
       timeouts: { requestMs: 4_000 }
     });
@@ -62,8 +62,7 @@ describe("v2 gateway configuration and v1 migration", () => {
     expect(config.tools).toEqual({
       experimental: ["grok.x_search"],
       allowlist: ["provider_health", "grok_x_search"],
-      disabled: ["grok_generate_image"],
-      surface: "default"
+      disabled: ["grok_generate_image"]
     });
     expect(config.routing).toEqual({ providerOrder: ["codex", "claude", "grok", "agy"], costClasses: { claude: "standard", codex: "premium", grok: "standard", agy: "standard" } });
     expect(config.sideEffects.hostPrivilegedRouting).toBe("trusted_workspace");
@@ -131,8 +130,7 @@ describe("v2 gateway configuration and v1 migration", () => {
     expect(queued.tools).toEqual({
       experimental: ["grok.x_search", "provider_health"],
       allowlist: ["grok.x_search", "provider_health"],
-      disabled: ["grok_generate_video"],
-      surface: "default"
+      disabled: ["grok_generate_video"]
     });
     expect(queued.providers.grok).toMatchObject({ model: "legacy-model", effort: "high" });
     expect(queued.legacyV1ExecutionProjection).toMatchObject({

@@ -176,60 +176,31 @@ operation; changing the request while reusing a key returns
 `idempotency_conflict`. If you omit it, the Gateway makes no cross-retry
 deduplication guarantee.
 
-## A legacy Codex or Grok media wrapper is missing
+## A media, X-search, or provider-specific tool is missing
 
-Normal Grok sessions do not need a specialist media wrapper. Start with
-`agent_run` or `agent_continue` and describe the X search, image generation or
-editing, or video task in the prompt. The provider can use native X search and
-media tools when they are available to the installed CLI and account. Ordinary
-Grok image, edit, and video results can report an absolute local output path in
-`value.result.text`; `files` is optional and not an automatic artifact
-inventory. X results can also provide `links`.
+The Gateway publishes exactly eleven tools: `gateway_status`,
+`provider_models`, `agent_run`, `agent_continue`, `agent_sessions`,
+`agent_read`, `job_list`, `job_wait`, `job_status`, `job_result`, and
+`job_cancel`. There is no configuration that adds more.
 
-The legacy Codex and Grok media wrappers are available only on the full tool
-surface when the corresponding provider CLI and compatibility driver are ready.
-Check `gateway_status` or `doctor`.
+Dedicated X-search, image, edit, and video operations were removed. They pinned
+a provider CLI version and its native flags, so a CLI upgrade broke them while
+the ordinary prompt path kept working. Ask for the same work through
+`agent_run` or `agent_continue` instead:
 
-An `idempotencyKey` is optional for an explicit retry that needs deduplication.
+```text
+agent_run({
+  "provider": "grok",
+  "prompt": "Search X for recent posts about bitcoin and summarize the top 5.",
+  "cwd": "/absolute/workspace"
+})
+```
 
-- Codex `$imagegen` must save a selected result inside the requested
-  `workingDir`.
-- Grok media must return a recoverable local artifact path.
-- Provider success text without a usable local file is treated as failure.
-
-If Grok video returns `details.reason: "zdr_upload_url_required"`, the provider
-account requires `output.upload_url` but the installed CLI does not expose that
-input. This is a provider/CLI prerequisite, not Gateway throttling; repeating
-the same request will not resolve it.
-
-Legacy one-shot media operation names are:
-
-- `codex.generate_image`
-- `grok.generate_image`
-- `grok.edit_image`
-- `grok.generate_video`
-
-## A legacy `grok_x_search` wrapper is not listed
-
-Normal Grok sessions can request native X search in an `agent_run` or
-`agent_continue` prompt, so the legacy wrapper is not required for a normal
-task.
-
-The compatibility wrapper is Experimental and off by default. Use the full tool
-surface and enable the exact normalized operation id `grok.x_search` in
-`tools.experimental`; the facade name `grok_x_search` is not a valid opt-in id.
-
-The Grok CLI `0.2.106` qualification baseline is what X search was validated
-against; newer CLI versions run with a drift warning. A
-compatibility call can still return `capability_unavailable` when
-isolated-context preparation fails. In compatibility mode, runtime version/SHA
-drift is a warning rather than a normal success gate. Each request uses a fresh
-Gateway-issued session and validates the bound query and limit, non-empty
-structured X status URLs, zero process exit, and the configured timeout/output
-cap at the Gateway boundary. It does not require a provider-private trace,
-native fan-out, or trace-derived result capacity; the retained trace parser is
-maintainer-only and cannot trigger a retry. This is high-availability boundary
-validation, not end-to-end native provenance.
+The provider CLI uses its own native tools when they are available to the
+installed CLI and account. Results can report an absolute local output path in
+`value.result.text` and `links`; `files` is optional and is not an automatic
+artifact inventory. What the provider can and cannot do is the provider's
+contract, not the Gateway's.
 
 ## A job is still queued or has an unknown outcome
 
@@ -270,7 +241,6 @@ cancel the task when its wait ends. Inspect `job_status`, `job_result`,
 `job_list`, `agent_sessions`, or `agent_read` for durable status and history.
 `job_list` returns the latest 100 jobs in descending order by default; pass a
 positive `limit` to request another count.
-`job_events` remains an optional advanced surface.
 
 ## `nativeResume` is missing from a session
 
@@ -307,15 +277,12 @@ primary agent to assess; it does not prove that the requested task completed.
 
 When the task should run with automatic tool approval, set
 `access: "full_access"` on `agent_run` or `agent_continue` for Antigravity.
-Only the compatibility Agy adapter then passes
-`--dangerously-skip-permissions` to that invocation. Ordinary
-`workspace_write`, the legacy `external_write` policy, and other providers do
-not enable this flag.
+Only the Agy adapter then passes `--dangerously-skip-permissions` to that
+invocation. Ordinary `workspace_write` and other providers do not enable this
+flag.
 
-For a continued task, use `agent_continue`. The full-surface legacy
-`agy_resume_conversation` facade can swap a Gateway/native id but does not
-inherit the session's original cwd, so its caller has to name that directory
-itself; it does not have `agent_continue` session cwd/settings inheritance.
+For a continued task, use `agent_continue`. It inherits the session's provider
+binding, working directory, and explicit settings.
 
 ## Still stuck?
 

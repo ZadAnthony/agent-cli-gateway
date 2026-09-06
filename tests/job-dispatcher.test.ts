@@ -572,9 +572,7 @@ if (argv[0] === "--version") {
       const submitted = await callAgentTool("agent_run", {
         prompt: "delayed detached discovery",
         responseMode: "async",
-        routingMode: "manual",
         provider: "agy",
-        operationId: "agy.request",
         cwd: process.cwd(),
         idempotencyKey: "delayed-detached-discovery",
         policy: { riskAcknowledgement: "host_privileged_native_memory" }
@@ -710,9 +708,7 @@ if (argv[0] === "--version") {
       const seed = await callAgentTool("agent_run", {
         prompt: "chain-seed",
         responseMode: "async",
-        routingMode: "manual",
         provider: "grok",
-        operationId: "grok.request",
         cwd: directory,
         idempotencyKey: "detached-close-seed",
         policy: { riskAcknowledgement: "host_privileged_native_memory" }
@@ -811,9 +807,7 @@ if (argv[0] === "--version") {
       const result = await callAgentTool("agent_run", {
         prompt: "surface detached spawn failure",
         responseMode: "async",
-        routingMode: "manual",
         provider: "grok",
-        operationId: "grok.request",
         cwd: directory,
         idempotencyKey: "detached-spawn-failure",
         policy: { riskAcknowledgement: "host_privileged_native_memory" }

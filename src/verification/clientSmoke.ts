@@ -181,9 +181,7 @@ function smokeDriver(
   const driverId = isAgy ? "agy.headless" : isCodex ? "codex.exec_review" : "claude.headless";
   const revision = `${driverId}-v1`;
   const descriptorHash = `${driverId}-task18-smoke-descriptor`;
-  const operationIds = isAgy
-    ? ["agy.resume_session"]
-    : isCodex ? ["codex.request", "codex.fork_session"] : ["claude.request"];
+  const operationIds = isAgy ? ["agy.resume_session"] : [`${provider}.request`];
   const access = structuredClone(driverEnforcementMatrix[driverId].descriptor);
   if (isCodex) {
     access.supports = {
@@ -213,7 +211,7 @@ function smokeDriver(
         callerSuppliedId: true,
         gatewayCreated: !isAgy,
         nativeIdCapture: isCodex,
-        fork: isCodex
+        fork: false
       },
       ephemeralCrashContainment: "unverified",
       evidence: { descriptorHash, observedAt: "2026-07-14T00:00:00.000Z" }
@@ -260,9 +258,6 @@ function smokeDriver(
       driverId,
       operationId: normalizedOperationId,
       text: (raw.value as { text: string }).text,
-      ...(isCodex && normalizedOperationId === "codex.fork_session"
-        ? { nativeSessionId: "task18-smoke-codex-forked-conversation" }
-        : {}),
       warnings: []
     })
   };
@@ -309,9 +304,6 @@ async function smokeRuntimeFixture(): Promise<SmokeRuntimeFixture> {
   const config = normalizeGatewayConfig({
     version: 2,
     stateBaseDir,
-    // This shared-process fixture exercises advanced facades including
-    // agent_fork; make that test-only surface choice explicit.
-    tools: { surface: "full" },
     providers: {
       claude: { binary: process.execPath },
       codex: { binary: process.execPath },

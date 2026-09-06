@@ -28,7 +28,7 @@ describe("gateway config", () => {
     expect(config.version).toBe(2);
     expect(Object.keys(config.providers)).toEqual(["claude", "codex", "grok", "agy"]);
     expect(config.providers.codex).toEqual({ enabled: true, binary: "codex" });
-    expect(config.tools).toEqual({ experimental: [], allowlist: [], disabled: [], surface: "default" });
+    expect(config.tools).toEqual({ experimental: [], allowlist: [], disabled: [] });
     expect(config.timeouts).toEqual({ healthMs: 30_000, requestMs: 600_000, idleMs: 30_000 });
   });
 

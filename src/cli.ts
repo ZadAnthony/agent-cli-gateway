@@ -28,7 +28,6 @@ import { createGatewayServer, type GatewayServer } from "./server.js";
 import { StateStore } from "./state/store.js";
 import { CONTRACT_VERSION, type ProviderId } from "./contracts/index.js";
 import { callAgentTool } from "./tools/agentTools.js";
-import { callRequestTool, type RequestToolName } from "./tools/requestTools.js";
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -37,22 +36,10 @@ export interface CliIo {
   stdin?: () => Promise<string>;
 }
 
-export type CliOperation =
-  | "codex.generate_image"
-  | "grok.x_search"
-  | "grok.generate_image"
-  | "grok.edit_image"
-  | "grok.generate_video";
-
 export interface CliRunRequest {
   config: NormalizedGatewayConfig;
   prompt: string;
   provider: ProviderId;
-  operation?: CliOperation;
-  limit?: number;
-  aspectRatio?: string;
-  image?: string;
-  duration?: 6 | 10;
   model?: string;
   effort?: string;
   timeoutMs?: number;
@@ -140,7 +127,6 @@ export function providerScopedConfig(
   provider: ProviderId,
   model?: string,
   effort?: string,
-  operation?: CliOperation,
   timeoutMs?: number
 ): NormalizedGatewayConfig {
   const providers = { ...config.providers };
@@ -152,71 +138,13 @@ export function providerScopedConfig(
       ...(providerId === provider && effort ? { effort } : {})
     };
   }
-  if (operation === "grok.x_search") {
-    const { model: _model, effort: _effort, ...providerDefaultGrok } = providers.grok;
-    providers.grok = providerDefaultGrok;
-  }
   return {
     ...config,
     providers,
     ...(timeoutMs === undefined ? {} : {
       timeouts: { ...config.timeouts, requestMs: timeoutMs }
-    }),
-    ...(operation === "grok.x_search" ? {
-      tools: {
-        ...config.tools,
-        experimental: [...new Set([...config.tools.experimental, operation])]
-      }
-    } : {})
+    })
   };
-}
-
-const CLI_REQUEST_TOOLS: Record<CliOperation, RequestToolName> = {
-  "codex.generate_image": "codex_generate_image",
-  "grok.x_search": "grok_x_search",
-  "grok.generate_image": "grok_generate_image",
-  "grok.edit_image": "grok_edit_image",
-  "grok.generate_video": "grok_generate_video"
-};
-
-export function oneShotRequestInvocation(
-  request: CliRunRequest,
-  idempotencyKey: string
-): { toolName: RequestToolName; arguments: Record<string, unknown> } {
-  const operation = request.operation;
-  if (!operation) throw new Error("A one-shot request operation is required.");
-
-  let args: Record<string, unknown>;
-  if (operation === "grok.x_search") {
-    args = {
-      query: request.prompt,
-      ...(request.limit === undefined ? {} : { limit: request.limit }),
-      idempotencyKey
-    };
-  } else if (operation === "codex.generate_image") {
-    args = {
-      prompt: request.prompt,
-      ...(request.aspectRatio === undefined ? {} : { aspectRatio: request.aspectRatio }),
-      workingDir: request.cwd,
-      idempotencyKey
-    };
-  } else if (operation === "grok.generate_image") {
-    args = {
-      prompt: request.prompt,
-      ...(request.aspectRatio === undefined ? {} : { aspectRatio: request.aspectRatio }),
-      idempotencyKey
-    };
-  } else if (operation === "grok.edit_image") {
-    args = { prompt: request.prompt, image: request.image, idempotencyKey };
-  } else {
-    args = {
-      prompt: request.prompt,
-      ...(request.image === undefined ? {} : { image: request.image }),
-      ...(request.duration === undefined ? {} : { duration: request.duration }),
-      idempotencyKey
-    };
-  }
-  return { toolName: CLI_REQUEST_TOOLS[operation], arguments: args };
 }
 
 async function runOneShot(request: CliRunRequest): Promise<Record<string, unknown>> {
@@ -229,7 +157,6 @@ async function runOneShot(request: CliRunRequest): Promise<Record<string, unknow
     request.provider,
     request.model,
     request.effort,
-    request.operation,
     request.timeoutMs
   );
   const cancellation = new AbortController();
@@ -260,31 +187,19 @@ async function runOneShot(request: CliRunRequest): Promise<Record<string, unknow
         warnings: [], artifact: null
       };
     }
-    const invocation = request.operation
-      ? oneShotRequestInvocation(request, `cli:${request.operation}:${randomUUID()}`)
-      : undefined;
-    const result = invocation
-      ? await callRequestTool(invocation.toolName, invocation.arguments, {
-          config: scopedConfig,
-          resolveExecutionService: () => runtime.executionService
-        })
-      : await callAgentTool("agent_run", {
-          prompt: request.prompt,
-          responseMode: "sync",
-          routingMode: "manual",
-          provider: request.provider,
-          ...(request.model ? { model: request.model } : {}),
-          ...(request.effort ? { effort: request.effort } : {}),
-          ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
-          // Keep the public one-shot input aligned with MCP: all providers
-          // receive the canonical cwd, while Codex retains its native alias.
-          cwd: request.cwd,
-          ...(request.provider === "codex" ? { arguments: { workingDir: request.cwd } } : {})
-        }, {
-          resolveExecutionService: () => runtime.executionService,
-          resolveSessionService: () => runtime.sessionService,
-          resolveJobRepository: () => runtime.jobRepository
-        });
+    const result = await callAgentTool("agent_run", {
+      prompt: request.prompt,
+      responseMode: "sync",
+      provider: request.provider,
+      ...(request.model ? { model: request.model } : {}),
+      ...(request.effort ? { effort: request.effort } : {}),
+      ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+      cwd: request.cwd
+    }, {
+      resolveExecutionService: () => runtime.executionService,
+      resolveSessionService: () => runtime.sessionService,
+      resolveJobRepository: () => runtime.jobRepository
+    });
     const payload = canonicalPayloadFromToolResult(result);
     return payload;
   } finally {
@@ -401,54 +316,30 @@ function usage(): string {
     "  init [--config PATH] [--force]    Write a minimal optional config file",
     "  run --provider ID [options]        Run one prompt from stdin and print canonical JSON",
     "    --cwd PATH --config PATH",
-    "    --model ID --effort LEVEL          Ordinary agent run only (not media operations)",
+    "    --model ID --effort LEVEL          Preferred provider model and reasoning effort",
     "    --timeout-ms N                    Per-job execution budget in milliseconds",
-    "    --operation grok.x_search --limit 1..25",
-    "    --operation codex.generate_image|grok.generate_image [--aspect-ratio W:H]",
-    "    --operation grok.edit_image --image PATH",
-    "    --operation grok.generate_video [--image PATH] [--duration 6|10]",
     "  help                              Show this help",
     ""
   ].join("\n");
 }
 
 const RUN_PROVIDERS = new Set<ProviderId>(["claude", "codex", "grok", "agy"]);
-const CLI_OPERATIONS = new Set<CliOperation>(Object.keys(CLI_REQUEST_TOOLS) as CliOperation[]);
-const MEDIA_OPERATIONS = new Set<CliOperation>([
-  "codex.generate_image",
-  "grok.generate_image",
-  "grok.edit_image",
-  "grok.generate_video"
-]);
-const OPERATION_PROVIDERS: Record<CliOperation, ProviderId> = {
-  "codex.generate_image": "codex",
-  "grok.x_search": "grok",
-  "grok.generate_image": "grok",
-  "grok.edit_image": "grok",
-  "grok.generate_video": "grok"
-};
-
 function runProviderFromArgs(argv: string[]): ProviderId | undefined {
   const index = argv.indexOf("--provider");
   const value = index >= 0 ? argv[index + 1] : undefined;
   return RUN_PROVIDERS.has(value as ProviderId) ? value as ProviderId : undefined;
 }
 
-function publicOperationName(operation?: CliOperation): string {
-  return operation ? CLI_REQUEST_TOOLS[operation] : "agent_run";
-}
-
 function runFailure(
   message: string,
   code = "unsupported_field",
   provider?: ProviderId,
-  operation?: CliOperation,
   retryable = false
 ): Record<string, unknown> {
   return {
     contractVersion: CONTRACT_VERSION,
     requestId: randomUUID(),
-    operation: publicOperationName(operation),
+    operation: "agent_run",
     ...(provider ? { provider } : {}),
     ok: false,
     code,
@@ -478,11 +369,6 @@ async function readRunPrompt(io: CliIo): Promise<string | undefined> {
 function assertRunOptions(argv: string[]): void {
   const allowed = new Set([
     "--provider",
-    "--operation",
-    "--limit",
-    "--aspect-ratio",
-    "--image",
-    "--duration",
     "--model",
     "--effort",
     "--timeout-ms",
@@ -604,59 +490,10 @@ export async function main(
           throw optionError("run requires --provider claude|codex|grok|agy");
         }
         const provider = providerValue as ProviderId;
-        const operationValue = optionValue(argv, "--operation");
-        if (operationValue !== undefined && !CLI_OPERATIONS.has(operationValue as CliOperation)) {
-          throw optionError(`unsupported run operation: ${operationValue}`);
-        }
-        const operation = operationValue as CliOperation | undefined;
-        if (operation !== undefined && OPERATION_PROVIDERS[operation] !== provider) {
-          throw optionError(`--operation ${operation} requires --provider ${OPERATION_PROVIDERS[operation]}`);
-        }
-        const limitValue = optionValue(argv, "--limit");
-        const limit = limitValue === undefined ? undefined : Number(limitValue);
-        if (limitValue !== undefined && (!Number.isSafeInteger(limit) || (limit as number) < 1 || (limit as number) > 25)) {
-          throw optionError("--limit must be an integer from 1 to 25");
-        }
-        if (limit !== undefined && operation !== "grok.x_search") {
-          throw optionError("--limit requires --operation grok.x_search");
-        }
-        const aspectRatio = optionValue(argv, "--aspect-ratio");
-        if (aspectRatio !== undefined &&
-            operation !== "codex.generate_image" && operation !== "grok.generate_image") {
-          throw optionError("--aspect-ratio requires an image-generation operation");
-        }
-        if (aspectRatio !== undefined && !/^[1-9]\d{0,2}:[1-9]\d{0,2}$/u.test(aspectRatio)) {
-          throw optionError("--aspect-ratio must use W:H with positive integers");
-        }
-        const imageValue = optionValue(argv, "--image");
-        if (imageValue !== undefined &&
-            operation !== "grok.edit_image" && operation !== "grok.generate_video") {
-          throw optionError("--image requires --operation grok.edit_image or grok.generate_video");
-        }
-        if (operation === "grok.edit_image" && imageValue === undefined) {
-          throw optionError("--operation grok.edit_image requires --image PATH");
-        }
-        const image = imageValue === undefined ? undefined : realpathSync(imageValue);
-        const durationValue = optionValue(argv, "--duration");
-        const duration = durationValue === undefined ? undefined : Number(durationValue);
-        if (durationValue !== undefined && operation !== "grok.generate_video") {
-          throw optionError("--duration requires --operation grok.generate_video");
-        }
-        if (duration !== undefined && duration !== 6 && duration !== 10) {
-          throw optionError("--duration must be 6 or 10");
-        }
         const timeoutValue = optionValue(argv, "--timeout-ms");
         const timeoutMs = timeoutValue === undefined ? undefined : Number(timeoutValue);
         if (timeoutValue !== undefined && !isNodeTimerDelayMs(timeoutMs)) {
           throw optionError(`--timeout-ms must be a positive safe integer no greater than ${MAX_NODE_TIMER_DELAY_MS}`);
-        }
-        if (operation !== undefined && MEDIA_OPERATIONS.has(operation) &&
-            (optionValue(argv, "--model") !== undefined || optionValue(argv, "--effort") !== undefined)) {
-          throw optionError("media operations use the provider media skill and do not accept --model or --effort");
-        }
-        if (operation === "grok.x_search" &&
-            (optionValue(argv, "--model") !== undefined || optionValue(argv, "--effort") !== undefined)) {
-          throw optionError("grok.x_search uses the provider default and does not accept --model or --effort");
         }
         const prompt = await readRunPrompt(io);
         if (!prompt) throw optionError("run requires a non-empty prompt on stdin");
@@ -666,11 +503,6 @@ export async function main(
           config: loaded.config,
           prompt,
           provider,
-          ...(operation === undefined ? {} : { operation }),
-          ...(limit === undefined ? {} : { limit }),
-          ...(aspectRatio === undefined ? {} : { aspectRatio }),
-          ...(image === undefined ? {} : { image }),
-          ...(duration === undefined ? {} : { duration: duration as 6 | 10 }),
           ...(optionValue(argv, "--model") ? { model: optionValue(argv, "--model") } : {}),
           ...(optionValue(argv, "--effort") ? { effort: optionValue(argv, "--effort") } : {}),
           ...(timeoutMs === undefined ? {} : { timeoutMs }),
@@ -680,17 +512,11 @@ export async function main(
         return payload.ok === true ? 0 : 1;
       } catch (error) {
         const provider = runProviderFromArgs(argv);
-        const operationIndex = argv.indexOf("--operation");
-        const operationValue = operationIndex >= 0 ? argv[operationIndex + 1] : undefined;
-        const operation = operationValue !== undefined && CLI_OPERATIONS.has(operationValue as CliOperation)
-          ? operationValue as CliOperation
-          : undefined;
         const inputFailure = error instanceof CliInputError;
         io.stdout(`${JSON.stringify(runFailure(
           error instanceof Error ? error.message : String(error),
           inputFailure ? "provider_failure" : "unsupported_field",
           provider,
-          operation,
           inputFailure
         ))}\n`);
         return 2;

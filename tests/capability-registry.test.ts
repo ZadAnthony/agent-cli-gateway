@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { CapabilityRegistry } from "../src/capabilities/registry.js";
-import { capabilityDescriptors } from "../src/capabilities/registration.js";
+import { capabilityDescriptors } from "../src/capabilities/registry.js";
 import { normalizeGatewayConfig } from "../src/config/schema.js";
 import type { DiscoverySnapshot, ProviderDiscovery } from "../src/discovery/types.js";
 import type { ProviderId } from "../src/types.js";
@@ -51,44 +51,6 @@ function fixtureCapabilityRegistry(experimental: string[] = []): CapabilityRegis
 }
 
 describe("capability registry", () => {
-  it("catalogs the Codex imagegen facade as stable and exposed", () => {
-    const registry = fixtureCapabilityRegistry();
-
-    expect(registry.get("codex.generate_image")).toMatchObject({
-      provider: "codex",
-      maturity: "stable",
-      disposition: "exposed",
-      sideEffect: "external_write"
-    });
-    expect(registry.registeredOperations()).toContain("codex.generate_image");
-  });
-
-  it("catalogs product Grok media as stable exposed and leaves edit_video gated", () => {
-    const registry = fixtureCapabilityRegistry();
-
-    expect(registry.get("grok.generate_image")).toMatchObject({
-      provider: "grok",
-      maturity: "stable",
-      disposition: "exposed"
-    });
-    expect(registry.get("grok.edit_image")).toMatchObject({ maturity: "stable", disposition: "exposed" });
-    expect(registry.get("grok.generate_video")).toMatchObject({ maturity: "stable", disposition: "exposed" });
-    expect(registry.get("grok.edit_video")).toMatchObject({ maturity: "gated", disposition: "catalog_only" });
-    expect(registry.registeredOperations()).toContain("grok.generate_image");
-  });
-
-  it("exposes experimental Grok X only with the exact normalized opt-in", () => {
-    expect(fixtureCapabilityRegistry().registeredOperations()).not.toContain("grok.x_search");
-    expect(fixtureCapabilityRegistry(["grok_x_search"]).registeredOperations()).not.toContain("grok.x_search");
-    expect(fixtureCapabilityRegistry(["grok.x_search"]).registeredOperations()).toContain("grok.x_search");
-    expect(fixtureCapabilityRegistry(["grok.x_search"]).get("grok.x_search")).toMatchObject({
-      maturity: "experimental",
-      disposition: "exposed",
-      availability: "available",
-      sideEffect: "read_only"
-    });
-  });
-
   it("derives availability and evidence from the discovery snapshot", () => {
     const registry = new CapabilityRegistry({
       snapshot: fixtureSnapshot({
@@ -142,11 +104,12 @@ describe("capability registry", () => {
       "codex:login.status",
       "codex:model/list"
     ]);
+    // Forking is outside the delegation product scope, so it stays cataloged
+    // but never becomes available regardless of probe evidence.
     expect(registry.get("codex.fork_session")).toMatchObject({
-      availability: "unknown",
-      unavailabilityReason: expect.stringContaining("operation-specific")
+      disposition: "out_of_scope",
+      availability: "unavailable"
     });
-    expect(registry.get("codex.fork_session")?.evidence).toEqual([]);
     expect(registry.get("codex.app_server_driver")).toMatchObject({ availability: "available" });
     expect(registry.get("codex.app_server_driver")?.evidence.map(item => item.evidenceId)).toEqual([
       "codex:model/list",
@@ -347,9 +310,10 @@ describe("capability registry", () => {
   it("builds the catalog from discovery and normalized config", () => {
     const registry = CapabilityRegistry.catalog(
       fixtureSnapshot(),
-      normalizeGatewayConfig({ tools: { experimental: ["grok.x_search"], disabled: [] } })
+      normalizeGatewayConfig({ tools: { experimental: ["codex.app_server_driver"], disabled: [] } })
     );
 
-    expect(registry.registeredOperations()).toContain("grok.x_search");
+    expect(registry.registeredOperations()).toContain("codex.request");
+    expect(registry.registeredOperations()).toContain("codex.app_server_driver");
   });
 });

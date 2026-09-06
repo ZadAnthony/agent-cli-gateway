@@ -71,7 +71,6 @@ const SPECIALIZED_PROBES: Readonly<Record<string, readonly string[]>> = {
   // Normal execution validates the bound request and structured X sources.
   // Discovery only needs to observe an executable Grok runtime; exact build
   // identity remains diagnostic evidence.
-  "grok.x_search": ["version"]
 };
 
 function probeIdsFor(

@@ -31,8 +31,7 @@ const policies: Readonly<Record<string, SanitizationPolicy>> = Object.freeze({
   "codex.review": reviewPolicy,
   "codex.text": textPolicy,
   "grok.request": textPolicy,
-  "grok.text": textPolicy,
-  "grok.x_search": textPolicy
+  "grok.text": textPolicy
 });
 
 export function sanitizationPolicyFor(operationId: string): SanitizationPolicy | undefined {

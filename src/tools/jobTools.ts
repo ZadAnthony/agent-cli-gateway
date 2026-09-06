@@ -14,44 +14,28 @@ import { normalizeExecutionPolicy } from "../policy/normalize.js";
 import type { NormalizedExecutionPolicy } from "../policy/types.js";
 import { makeGatewayError } from "../process/errors.js";
 import { knownSecrets } from "../security/redact.js";
-import { sanitizeOutputReferences } from "../execution/resultProjection.js";
+import { sanitizeOutputReferences, sanitizeStructuredOutput } from "../execution/resultProjection.js";
 import { nativeResumeForSession, nativeResumeSchema } from "../sessions/nativeResume.js";
 import type { SessionService } from "../sessions/service.js";
-import { stableExecutionOutputSchema } from "./agentTools.js";
-import {
-  bindUnifiedContinuation,
-  isRequestToolName,
-  isExactOperationInput,
-  operationIdForRequestTool,
-  preflightRequestSensitivity,
-  providerForRequestTool,
-  requestPersistencePreflightFailure,
-  requestToolDefinitions,
-  requestToolRegistrationError,
-  resolveRequestToolPolicy,
-  sanitizeStructuredOutput,
-  type RequestToolOptions,
-  type RequestToolName
-} from "./requestTools.js";
+import type { NormalizedGatewayConfig } from "../config/schema.js";
+import type { ExecutionService } from "../execution/service.js";
+import type { SessionStore } from "../sessions/store.js";
+import type { ToolPolicy } from "./policy.js";
 
 const JobIdArgsSchema = z.object({ jobId: z.string().min(1) }).strict();
 const JobListArgsSchema = z.object({ limit: z.number().int().positive().default(100) }).strict();
-const JobEventsArgsSchema = z.object({
-  jobId: z.string().min(1),
-  afterSequence: z.number().int().min(0).optional(),
-  limit: z.number().int().min(1).optional()
-}).strict();
 const JobWaitArgsSchema = z.object({
   jobId: z.string().min(1),
   timeoutMs: z.number().int().min(0).max(60_000).optional()
 }).strict();
-const JobStartArgsSchema = z.object({
-  toolName: z.string().min(1),
-  arguments: z.record(z.unknown()).optional(),
-  idempotencyKey: z.string().min(1).optional()
-}).strict();
 
-export interface JobToolOptions extends RequestToolOptions {
+export interface JobToolOptions {
+  config?: NormalizedGatewayConfig;
+  toolPolicy?: ToolPolicy;
+  knownSecrets?: readonly string[];
+  sessionStore?: SessionStore;
+  executionService?: Pick<ExecutionService, "execute">;
+  resolveExecutionService?: () => Pick<ExecutionService, "execute"> | undefined;
   jobRepository?: JobRepository;
   resolveJobRepository?: () => JobRepository | undefined;
   eventRepository?: EventRepository;
@@ -249,20 +233,6 @@ function stableJobOutputSchema(name: string): Tool["outputSchema"] {
 
 export const jobTools: Tool[] = [
   {
-    name: "job_start", title: "Job Start",
-    description: "Commit a restart-safe durable request and return its Gateway job id.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        toolName: { type: "string" }, arguments: { type: "object" }, idempotencyKey: { type: "string" }
-      },
-      required: ["toolName"],
-      additionalProperties: false
-    },
-    outputSchema: stableExecutionOutputSchema as Tool["outputSchema"],
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true }
-  },
-  {
     name: "job_list", title: "Job List",
     description: "List recent Gateway jobs, newest first. Defaults to the latest 100 jobs.",
     inputSchema: {
@@ -300,24 +270,7 @@ export const jobTools: Tool[] = [
       readOnlyHint: name !== "job_cancel", destructiveHint: name === "job_cancel",
       idempotentHint: true, openWorldHint: false
     }
-  } satisfies Tool)),
-  {
-    name: "job_events",
-    title: "Job Events",
-    description: "Return a bounded cursor page of normalized public events for a durable Gateway job.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        jobId: { type: "string" },
-        afterSequence: { type: "number", minimum: 0 },
-        limit: { type: "number", minimum: 1, maximum: 1000 }
-      },
-      required: ["jobId"],
-      additionalProperties: false
-    },
-    outputSchema: stableJobOutputSchema("job_events"),
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
-  }
+  } satisfies Tool))
 ];
 
 function jsonResult(payload: unknown, isError = false): CallToolResult {
@@ -327,19 +280,6 @@ function jsonResult(payload: unknown, isError = false): CallToolResult {
   };
 }
 
-function executionPolicy(name: RequestToolName, options: JobToolOptions): NormalizedExecutionPolicy {
-  const provider = providerForRequestTool(name)!;
-  if (options.persistenceResolution?.policy) return options.persistenceResolution.policy;
-  const operationId = operationIdForRequestTool(name)!;
-  const sideEffect = capabilitySideEffect(operationId);
-  return normalizeExecutionPolicy({
-    gatewayPersistenceMode: options.config?.persistence.gatewayPersistenceMode ?? "durable",
-    requiresDurablePersistence: true,
-    sideEffect,
-    sideEffectPolicy: sideEffect === "read_only" ? "read_only" :
-      sideEffect === "external_write" ? "allow_external" : "allow_workspace"
-  }, { provider });
-}
 
 function publicJob(job: DurableJobRecord): Record<string, unknown> {
   const spec = job.operationSpec && !Array.isArray(job.operationSpec) && typeof job.operationSpec === "object"
@@ -540,74 +480,6 @@ export async function callJobTool(name: string, args: unknown, options: JobToolO
       : options.eventRepository;
     const sessionService = options.resolveSessionService?.() ??
       options.sessionService ?? options.sessionStore?.persistentService();
-    if (name === "job_start") {
-      const loose = z.object({ toolName: z.string().min(1), arguments: z.record(z.unknown()).optional() }).parse(args ?? {});
-      if (!isRequestToolName(loose.toolName)) {
-        return jsonResult(makeGatewayError({ code: "unsupported_field", message: `Unknown request tool: ${loose.toolName}` }), true);
-      }
-      const provider = providerForRequestTool(loose.toolName)!;
-      const policy = resolveRequestToolPolicy(options);
-      const registrationError = requestToolRegistrationError(loose.toolName, loose.arguments ?? {}, policy);
-      if (registrationError) return registrationError;
-      try { preflightRequestSensitivity(loose.toolName, options); } catch (error) {
-        if (error instanceof PersistencePolicyError) return requestPersistencePreflightFailure(provider, error);
-        throw error;
-      }
-      const start = JobStartArgsSchema.parse(args ?? {});
-      const operationId = operationIdForRequestTool(loose.toolName)!;
-      if (stable && !isExactOperationInput(operationId, start.arguments ?? {})) {
-        return stable
-          ? stableJobError(name, "Job arguments do not match the exact operation schema.", "unsupported_field")
-          : jsonResult(makeGatewayError({
-              code: "unsupported_field", provider, message: "Job arguments do not match the exact operation schema."
-            }), true);
-      }
-      const executionService = options.resolveExecutionService?.() ?? options.executionService;
-      if (!executionService) {
-        return stableJobError(name, "The durable execution service is unavailable.");
-      }
-      {
-        let boundContinuation;
-        try {
-          boundContinuation = bindUnifiedContinuation(
-            operationId,
-            start.arguments ?? {},
-            options.sessionStore?.persistentService()
-          );
-        } catch {
-          return stableJobError(name, "The supplied Gateway session is not continuable.", "session_continuation_unavailable");
-        }
-        const media = requestToolDefinitions.find(definition => definition.name === loose.toolName)?.prepare === "media";
-        const argumentModel = typeof (start.arguments ?? {}).model === "string"
-          ? (start.arguments ?? {}).model as string
-          : undefined;
-        const requestedModel = media ? undefined : argumentModel;
-        const argumentEffort = typeof (start.arguments ?? {}).effort === "string"
-          ? (start.arguments ?? {}).effort as string
-          : undefined;
-        const result = await executionService.execute({
-          requestId: randomUUID(),
-          publicOperation: name,
-          responseMode: "async",
-          route: { mode: "manual", provider, operationId },
-          arguments: boundContinuation.arguments,
-          policy: executionPolicy(loose.toolName, options),
-          modelPolicy: "provider_default",
-          ...(boundContinuation.sessionBinding ? { sessionBinding: boundContinuation.sessionBinding } : {}),
-          ...(requestedModel ? { requestedModel } : {}),
-          ...(!media && argumentEffort
-            ? { effort: argumentEffort }
-            : {}),
-          idempotencyKey: start.idempotencyKey
-        });
-        return {
-          ...(result.ok ? {} : { isError: true }),
-          structuredContent: result as unknown as Record<string, unknown>,
-          content: [{ type: "text", text: JSON.stringify(result) }]
-        };
-      }
-    }
-
     if (name === "job_list") {
       const input = JobListArgsSchema.parse(args ?? {});
       if (!repository) {
@@ -617,17 +489,6 @@ export async function callJobTool(name: string, args: unknown, options: JobToolO
       }
       const jobs = repository.listRecent(input.limit);
       return stable ? stableJobResult(name, { jobs: jobs.map(publicJob) }) : jsonResult(jobs);
-    }
-
-    if (name === "job_events") {
-      const input = JobEventsArgsSchema.parse(args ?? {});
-      if (!eventRepository) {
-        return stable
-          ? stableJobError(name, "Durable event state is unavailable.")
-          : jsonResult(makeGatewayError({ code: "capability_unavailable", message: "Durable event state is unavailable." }), true);
-      }
-      const page = eventRepository.list(input);
-      return stable ? stableJobResult(name, page as unknown as Record<string, unknown>) : jsonResult(page);
     }
 
     if (name === "job_wait") {
@@ -696,4 +557,3 @@ export async function callJobTool(name: string, args: unknown, options: JobToolO
   }
 }
 
-export { requestToolDefinitions };

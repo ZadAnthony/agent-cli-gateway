@@ -56,25 +56,20 @@ async function connectClient(
 
 function asyncRun(input: {
   provider: "claude" | "codex";
-  operationId: "claude.request" | "codex.request";
   idempotencyKey: string;
   prompt: string;
   workingDir?: string;
 }): Record<string, unknown> {
   return {
     prompt: input.prompt,
-    routingMode: "manual",
     provider: input.provider,
-    operationId: input.operationId,
     responseMode: "async",
     idempotencyKey: input.idempotencyKey,
     // Every dispatch names its own task directory.
     cwd: input.workingDir ?? process.cwd(),
-    arguments: input.workingDir ? { workingDir: input.workingDir } : {},
-    policy: {
-      writableRoots: [input.workingDir ?? process.cwd()],
-      ...(input.provider === "codex" ? { requiredSandboxStrength: "os_enforced" } : {})
-    }
+    ...(input.provider === "codex"
+      ? { policy: { requiredSandboxStrength: "os_enforced" } }
+      : {})
   };
 }
 
@@ -149,7 +144,7 @@ describe("two independent stdio clients sharing SQLite", () => {
       const first = await connectClient("task18-idempotency-a", directory, ledger, cwd);
       const second = await connectClient("task18-idempotency-b", directory, ledger, cwd);
       const request = asyncRun({
-        provider: "claude", operationId: "claude.request", idempotencyKey: "shared-key", prompt: "same work"
+        provider: "claude", idempotencyKey: "shared-key", prompt: "same work"
       });
       const [left, right] = await Promise.all([
         first.callTool({ name: "agent_run", arguments: request }),
@@ -176,11 +171,11 @@ describe("two independent stdio clients sharing SQLite", () => {
       const second = await connectClient("task18-provider-b", directory, ledger, cwd, rendezvous);
       const [left, right] = await Promise.all([
         first.callTool({ name: "agent_run", arguments: asyncRun({
-          provider: "codex", operationId: "codex.request", idempotencyKey: "provider-a",
+          provider: "codex", idempotencyKey: "provider-a",
           prompt: "provider lock a", workingDir: cwd
         }) }),
         second.callTool({ name: "agent_run", arguments: asyncRun({
-          provider: "codex", operationId: "codex.request", idempotencyKey: "provider-b",
+          provider: "codex", idempotencyKey: "provider-b",
           prompt: "provider lock b", workingDir: cwd
         }) })
       ]);
@@ -207,10 +202,10 @@ describe("two independent stdio clients sharing SQLite", () => {
       const second = await connectClient("task18-cwd-b", directory, ledger, cwd, rendezvous);
       const [left, right] = await Promise.all([
         first.callTool({ name: "agent_run", arguments: asyncRun({
-          provider: "claude", operationId: "claude.request", idempotencyKey: "cwd-a", prompt: "cwd lock a"
+          provider: "claude", idempotencyKey: "cwd-a", prompt: "cwd lock a"
         }) }),
         second.callTool({ name: "agent_run", arguments: asyncRun({
-          provider: "codex", operationId: "codex.request", idempotencyKey: "cwd-b",
+          provider: "codex", idempotencyKey: "cwd-b",
           prompt: "cwd lock b", workingDir: cwd
         }) })
       ]);
@@ -237,18 +232,12 @@ describe("two independent stdio clients sharing SQLite", () => {
       const second = await connectClient("task18-conversation-b", directory, ledger, cwd, rendezvous);
       const [left, right] = await Promise.all([
         first.callTool({ name: "agent_continue", arguments: {
-          prompt: "conversation lock agy", routingMode: "manual", provider: "agy",
-          operationId: "agy.resume_session", sessionId: "task18-smoke-agy-session",
-          responseMode: "async", idempotencyKey: "conversation-agy",
-          cwd,
-          policy: { riskAcknowledgement: "host_privileged_native_memory" }
+          prompt: "conversation lock agy", sessionId: "task18-smoke-agy-session",
+          responseMode: "async", idempotencyKey: "conversation-agy", cwd
         } }),
         second.callTool({ name: "agent_continue", arguments: {
-          prompt: "conversation lock agy alias", routingMode: "manual", provider: "agy",
-          operationId: "agy.resume_session", sessionId: "task18-smoke-agy-alias-session",
-          responseMode: "async", idempotencyKey: "conversation-agy-alias",
-          cwd,
-          policy: { riskAcknowledgement: "host_privileged_native_memory" }
+          prompt: "conversation lock agy alias", sessionId: "task18-smoke-agy-alias-session",
+          responseMode: "async", idempotencyKey: "conversation-agy-alias", cwd
         } })
       ]);
       await waitForLedger(ledger, value => value.filter(record => record.phase === "start").length === 1);

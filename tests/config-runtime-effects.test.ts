@@ -216,60 +216,12 @@ function completed(command: PreparedCommand): CompletedProcess {
 }
 
 describe("v2 configuration runtime effects", () => {
-  it("joins providerOrder and costClasses into the server route_plan result", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "gateway-config-routing-"));
-    try {
-      const shared = {
-        version: 2 as const,
-        executionMode: "compatibility" as const,
-        tools: { surface: "full" as const },
-        providers: {
-          claude: { binary: "/fixture/claude" },
-          codex: { binary: "/fixture/codex" },
-          grok: { enabled: false },
-          agy: { enabled: false }
-        }
-      };
-      const orderedClaude = normalizeGatewayConfig({
-        ...shared,
-        stateBaseDir: join(directory, "ordered-claude-state"),
-        routing: {
-          providerOrder: ["claude", "codex", "grok", "agy"],
-          costClasses: { claude: "standard", codex: "standard" }
-        }
-      });
-      const orderedCodex = normalizeGatewayConfig({
-        ...shared,
-        stateBaseDir: join(directory, "ordered-codex-state"),
-        routing: {
-          providerOrder: ["codex", "claude", "grok", "agy"],
-          costClasses: { claude: "standard", codex: "standard" }
-        }
-      });
-      const costFavoursCodex = normalizeGatewayConfig({
-        ...shared,
-        stateBaseDir: join(directory, "cost-state"),
-        routing: {
-          providerOrder: ["claude", "codex", "grok", "agy"],
-          costClasses: { claude: "premium", codex: "economy" }
-        }
-      });
-
-      await expect(firstRouteCandidate(orderedClaude)).resolves.toBe("claude");
-      await expect(firstRouteCandidate(orderedCodex)).resolves.toBe("codex");
-      await expect(firstRouteCandidate(costFavoursCodex)).resolves.toBe("codex");
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
-  });
-
   it("changes unified Agy execution from acknowledgement rejection to trusted execution", async () => {
     const directory = await mkdtemp(join(tmpdir(), "gateway-config-host-"));
     const run = async (hostPrivilegedRouting: "disabled" | "trusted_workspace") => {
       const config = normalizeGatewayConfig({
         version: 2,
         executionMode: "compatibility",
-        tools: { surface: "full" },
         stateBaseDir: join(directory, `${hostPrivilegedRouting}-state`),
         providers: {
           claude: { enabled: false },
@@ -294,10 +246,8 @@ describe("v2 configuration runtime effects", () => {
           name: "agent_run",
           arguments: {
             prompt: "host privilege fixture",
-            routingMode: "manual",
             provider: "agy",
             cwd: process.cwd(),
-            operationId: "agy.request",
             responseMode: "async",
             idempotencyKey: `config-runtime-host-${hostPrivilegedRouting}`
           }

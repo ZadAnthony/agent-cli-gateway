@@ -118,13 +118,10 @@ npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/downloa
 ```
 
 Optional: narrow `enabled_tools` if the client should not see every tool. The
-default surface contains the core status, model discovery, agent, session, and
-job tools. `tools.surface: "full"` preserves legacy and specialist provider
-interfaces, including the retained Grok compatibility facades
-`grok_generate_image`, `grok_edit_image`, and `grok_generate_video`. They are
-for older full-surface consumers; normal prompt work uses `agent_run` and
-`agent_continue`. Multi-turn uses `agent_continue` with a gateway `sessionId`
-from a prior `agent_run` (Claude, Codex, Grok, Agy).
+published surface is fixed — status, model discovery, agent, session, and job
+tools — and there is no larger surface to opt into. Multi-turn uses
+`agent_continue` with a gateway `sessionId` from a prior `agent_run` (Claude,
+Codex, Grok, Agy).
 
 ## Claude Code / Claude CLI
 
@@ -215,12 +212,8 @@ back to its own process directory. A request that names no directory is refused
 rather than run somewhere unrelated to the task. Pass the calling agent's current
 task directory when the delegated work belongs to that project — the same
 directory a native sub-agent would inherit — or another absolute directory when
-it does not. Full-surface Codex tools name the same directory through
-`workingDir`; those tools accept either field and require one of them.
-`workspace_write` requests native CLI edit permission; it is not a blanket
-per-root containment guarantee. Use the separately supported explicit
-`writableRoots` policy boundary when the caller needs a stronger declared write
-scope.
+it does not. `workspace_write` requests native CLI edit permission; it is not a
+blanket per-root containment guarantee.
 
 For unattended Antigravity file and command tasks, use `provider: "agy"` with
 `access: "full_access"`. Only the compatibility Agy adapter translates this to
@@ -282,11 +275,8 @@ across restart. A synchronous response can wait through execution and cleanup;
 `job_wait` remains a separate observation tool capped at 60 seconds and does
 not cancel work. Use `job_cancel` when cancellation is intended.
 
-New clients should use `agent_continue` for continuation. Legacy provider
-continuation facades on the full surface are compatibility-only and do not
-provide the same session cwd/settings inheritance. In particular,
-`agy_resume_conversation` can swap a Gateway/native id but cannot recover the
-original cwd when the Gateway was launched elsewhere.
+`agent_continue` is the only continuation entry point. It inherits the
+session's provider binding, working directory, and explicit settings.
 
 `idempotencyKey` is optional. Reusing the same key for the same explicit retry
 deduplicates that retry. Omitting it means there is no cross-retry deduplication
@@ -294,9 +284,7 @@ guarantee.
 
 For a fresh session in the selected-provider flow, per-call `model` and
 `effort` take precedence over optional `providers.<id>.model` and
-`providers.<id>.effort` defaults, then native CLI defaults. Full-surface legacy
-auto/agent routing uses explicit request settings or native CLI defaults; it
-does not apply the selected provider's configured Gateway defaults.
+`providers.<id>.effort` defaults, then native CLI defaults.
 `provider_models` is useful for discovery, but a normal request does not wait
 for it. Exact model proof is required only for an explicit strict request; an
 unknown actual model does not fail a normal one.
@@ -326,128 +314,35 @@ confirmations even when its edit setting is active, then exit successfully with
 an explanatory reply. Gateway returns that reply for the primary agent to
 assess; it is not proof that the requested task completed.
 
-## Grok normal sessions and legacy X search
+## Grok normal sessions
 
-Normal Grok sessions use provider-native search and media tools from the task
-prompt. The legacy X and media interfaces remain available on the full surface
-for compatibility; they are not needed for the default session path.
+Normal Grok sessions reach the CLI's own native search and media tools from the
+task prompt. Ask for the work in the prompt:
 
-The full-surface `grok_request` facade also accepts optional serialized
-`jsonSchema` and `disableWebSearch` inputs. Gateway forwards both to Grok. If
-`jsonSchema` is supplied, the returned structured value must validate before it
-is returned inside the existing closed public result envelope. Calls that omit
-the schema keep the ordinary text/JSON result behavior.
+```text
+agent_run({
+  "provider": "grok",
+  "prompt": "Search X for recent posts about bitcoin and summarize the top 5.",
+  "cwd": "/absolute/workspace"
+})
+```
 
-`grok_x_search` is a legacy full-surface wrapper, not a default tool. The exact
-normalized Experimental opt-in id `grok.x_search` in
-`tools.experimental` is required in addition to `tools.surface: "full"`. The
-facade name `grok_x_search` is not a valid opt-in id. With the exact opt-in,
-the facade is listed and routed through the unified driver.
-Runtime version/SHA drift from the Grok CLI `0.2.106` X-search qualification
-baseline is surfaced as a structured warning. Each X-search request uses a
-fresh Gateway-issued session. Normal success validates the bound query and limit, a non-empty closed
-structured result, and unique HTTPS X status URLs at the Gateway boundary. The
-provider must exit zero before the configured timeout and output cap; nonzero
-exit, timeout, or output overflow fails the operation. It does not pin a
-provider `--model` or require private trace, native fan-out, or trace-derived
-result capacity as a normal success gate.
-Invocation-scoped model/effort preferences do not apply to X search, and the
-CLI rejects explicit X-search model controls rather than converting them into
-an exact-model gate. A continuation identity is returned only when provider output
-echoes the bound session id; sessionless direct structured output remains a
-successful one-shot result but is not continuable.
+The Gateway no longer ships dedicated X-search, image, or video operations, and
+the CLI no longer accepts `--operation`, `--limit`, `--image`, `--aspect-ratio`,
+or `--duration`. Those operations pinned a specific Grok CLI version and its
+native flags, so a CLI upgrade broke them while the ordinary prompt path kept
+working. Whatever the provider produces — result text, absolute output paths,
+`links` — comes back in the normal result envelope.
 
-The canonical `--cwd` remains part of the caller request identity, but it is
-not the Grok provider process cwd for this workspace-independent operation.
-The provider runs from a private Gateway-owned context directory, and the
-Gateway fails closed if that directory is equal to or nested within the
-canonical caller workspace. This cwd separation is not an OS sandbox and does
-not prove that global or provider-defined ancestor context is absent.
-The retained provider-trace parser is maintainer-only. Trace availability or
-contents do not affect normal compatibility success and cannot trigger a retry.
-This is high-availability boundary validation, not end-to-end native
-provenance.
-
-The operation's `read_only` classification is business-facing. It does not
-promise provider-local zero persistence. Grok CLI may create a local session
-trace whose location, contents, and lifecycle the CLI controls. A
-maintainer-only parser can inspect it, but normal compatibility success does
-not depend on it. Uninstalling the Gateway does not delete provider-owned local
-data.
-
-The script-friendly equivalent is:
+The script-friendly equivalent of a delegated task is:
 
 ```bash
-printf '%s\n' 'bitcoin' | agent-cli-gateway run \
-  --provider grok --operation grok.x_search --limit 5 --cwd /absolute/workspace
+printf '%s\n' 'Search X for recent posts about bitcoin and summarize the top 5.' \
+  | agent-cli-gateway run --provider grok --cwd /absolute/workspace
 ```
 
-## Legacy Script-Friendly Media
-
-The package CLI retains provider-specific compatibility media facades. Prompts
-come from stdin and results are canonical JSON. They are separate from the
-default normal-session path:
-
-```bash
-printf '%s\n' 'a clean geometric app icon' | agent-cli-gateway run \
-  --provider codex --operation codex.generate_image \
-  --aspect-ratio 1:1 --cwd /absolute/workspace
-
-printf '%s\n' 'a clean geometric app icon' | agent-cli-gateway run \
-  --provider grok --operation grok.generate_image \
-  --aspect-ratio 1:1 --cwd /absolute/workspace
-
-printf '%s\n' 'replace the background with navy' | agent-cli-gateway run \
-  --provider grok --operation grok.edit_image \
-  --image /absolute/workspace/source.png --cwd /absolute/workspace
-
-printf '%s\n' 'subtle six-second camera push-in' | agent-cli-gateway run \
-  --provider grok --operation grok.generate_video \
-  --duration 6 --cwd /absolute/workspace
-```
-
-Media operations do not accept `--model` or `--effort`. The CLI generates a
-unique idempotency key for each invocation. `--image` is required for
-`grok.edit_image` and optional for `grok.generate_video`; `--duration` accepts
-only `6` or `10`.
-
-Grok media keeps native UUID and path fallback state within one invocation, so
-concurrent requests cannot attach one another's artifacts.
-
-Grok video is callable when the provider account and installed CLI expose all
-required inputs. Some Zero Data Retention account policies require
-`output.upload_url`, while an installed Grok CLI may not expose that input in
-its `image_to_video` schema. This is not a Gateway rate limit and a retry cannot
-add a missing provider field. The canonical failure is nonzero and includes:
-
-```json
-{
-  "ok": false,
-  "code": "provider_failure",
-  "details": {
-    "reason": "zdr_upload_url_required"
-  }
-}
-```
-
-A successful image command has this minimum operation-specific shape:
-
-```json
-{
-  "contractVersion": "1.0",
-  "requestId": "request-id",
-  "operation": "codex_generate_image",
-  "provider": "codex",
-  "ok": true,
-  "warnings": [],
-  "value": {
-    "structured": {
-      "path": "/absolute/workspace/generated.png",
-      "kind": "image"
-    }
-  }
-}
-```
+`run` accepts `--provider`, `--model`, `--effort`, `--timeout-ms`, `--cwd`, and
+`--config`. Its prompt comes from stdin and its result is canonical JSON.
 
 ## Safety Defaults
 
@@ -461,9 +356,9 @@ A successful image command has this minimum operation-specific shape:
 - The gateway never exposes a raw shell tool.
 - Gateway result envelopes use structural public allowlists. Raw stdout,
   stderr, argv, environment, cwd, and provider envelopes are excluded.
-- The full surface can list Codex `$imagegen` and Grok Imagine compatibility
-  media tools when their provider is ready. Those files are provider output;
-  the Gateway does not inspect or filter their contents.
+- A provider CLI can write its own files (images, video, traces) while
+  answering a prompt. Those files are provider output; the Gateway does not
+  inspect or filter their contents.
 
 ## References Checked
 

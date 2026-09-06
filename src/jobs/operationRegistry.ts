@@ -16,21 +16,18 @@ import {
 } from "./runtimeRevisions.js";
 import type { JobLockRequest, OperationSpec, StoredExecutionEnvelope } from "./types.js";
 
+/**
+ * requestToolName is a durable payload label kept for records written before
+ * the legacy facades were removed; it is not a public MCP tool name.
+ */
 const OPERATIONS = {
   "claude.request": { provider: "claude", drivers: ["claude.headless"], requestToolName: "claude_request" },
   "claude.resume_session": { provider: "claude", drivers: ["claude.headless"], requestToolName: "claude_request" },
-  "claude.structured_request": { provider: "claude", drivers: ["claude.headless"], requestToolName: "claude_structured_request" },
   "codex.request": { provider: "codex", drivers: ["codex.exec_review"], requestToolName: "codex_exec" },
   "codex.resume_session": { provider: "codex", drivers: ["codex.exec_review"], requestToolName: "codex_exec" },
-  "codex.review": { provider: "codex", drivers: ["codex.exec_review"], requestToolName: "codex_review" },
   "codex.fork_session": { provider: "codex", drivers: ["codex.exec_review"], requestToolName: "codex_fork_session" },
-  "codex.generate_image": { provider: "codex", drivers: ["codex.exec_review"], requestToolName: "codex_generate_image" },
   "grok.request": { provider: "grok", drivers: ["grok.headless"], requestToolName: "grok_request" },
   "grok.resume_session": { provider: "grok", drivers: ["grok.headless"], requestToolName: "grok_request" },
-  "grok.x_search": { provider: "grok", drivers: ["grok.headless"], requestToolName: "grok_x_search" },
-  "grok.generate_image": { provider: "grok", drivers: ["grok.headless"], requestToolName: "grok_generate_image" },
-  "grok.edit_image": { provider: "grok", drivers: ["grok.headless"], requestToolName: "grok_edit_image" },
-  "grok.generate_video": { provider: "grok", drivers: ["grok.headless"], requestToolName: "grok_generate_video" },
   "agy.request": { provider: "agy", drivers: ["agy.headless"], requestToolName: "agy_request" },
   "agy.resume_session": { provider: "agy", drivers: ["agy.headless"], requestToolName: "agy_resume_conversation" }
 } as const;

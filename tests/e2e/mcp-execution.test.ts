@@ -3,7 +3,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import Ajv from "ajv";
 import { describe, expect, it, vi } from "vitest";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -16,8 +16,6 @@ import type { CompletedProcess, PreparedCommand } from "../../src/types.js";
 import { driverEnforcementMatrix } from "../../src/policy/enforcementMatrix.js";
 import { PROVIDER_ADAPTER_REVISION } from "../../src/jobs/runtimeRevisions.js";
 import type { ProviderDriver } from "../../src/providers/drivers/types.js";
-import { normalizeExecutionPolicy } from "../../src/policy/normalize.js";
-import { executionRequestHash } from "../../src/execution/service.js";
 import { runOwnedProcess } from "../../src/process/runner.js";
 
 function discovered(command: PreparedCommand): CompletedProcess {
@@ -114,10 +112,7 @@ describe("MCP unified execution surface", () => {
         driverId: "claude.headless",
         revision: "claude.headless-v1",
         driverMaturity: "stable",
-        operations: [
-          { operationId: "claude.request", maturity: "stable", disposition: "exposed" },
-          { operationId: "claude.structured_request", maturity: "stable", disposition: "exposed" }
-        ],
+        operations: [{ operationId: "claude.request", maturity: "stable", disposition: "exposed" }],
         supportedBuilds: [{
           platform: process.platform,
           architecture: process.arch,
@@ -170,12 +165,7 @@ describe("MCP unified execution surface", () => {
         await runOwnedProcess(invocation.command, processHost.processOptions(signal));
         providerExecutions += 1;
         return {
-          value: {
-            text: "fixture-result",
-            ...(invocation.command.argv[2] === "claude.structured_request"
-              ? { structured: { answer: "fixture" } }
-              : {})
-          },
+          value: { text: "fixture-result" },
           events: [],
           actualModel: "fixture-model",
           nativeSessionId: `native-${invocation.command.argv[3]}`
@@ -196,12 +186,10 @@ describe("MCP unified execution surface", () => {
     };
     const runtime = createGatewayServer({
       config: normalizeGatewayConfig({
-        version: 1,
+        version: 2,
         stateBaseDir: join(directory, "state"),
         timeouts: { requestMs: 1_000 },
         output: { maxBytes: 1_024 },
-        // This lifecycle fixture calls route_plan directly below.
-        tools: { surface: "full" },
         providers: {
           claude: { binary }, codex: { binary }, grok: { binary }, agy: { binary }
         }
@@ -219,25 +207,18 @@ describe("MCP unified execution surface", () => {
       // the explicit scan returns without doing work.
       await runtime.jobDispatcher?.stop();
       await Promise.all([runtime.server.connect(serverTransport), client.connect(clientTransport)]);
-      const unavailableTools = await client.listTools();
-      const unavailableToolNames = unavailableTools.tools.map(tool => tool.name);
-      expect(unavailableToolNames).toEqual(expect.arrayContaining([
-        "claude_request", "agent_run", "agent_continue"
-      ]));
-      expect(unavailableToolNames).not.toEqual(expect.arrayContaining([
-        "codex_exec", "grok_request", "agy_request", "claude_structured_request"
-      ]));
+      const publishedNames = (await client.listTools()).tools.map(tool => tool.name);
+      // The surface is fixed: a provider without a verified driver is refused at
+      // dispatch, not by hiding or adding tools.
+      expect(publishedNames).toEqual(expect.arrayContaining(["agent_run", "agent_continue"]));
       const missingDriver = await client.callTool({
         name: "agent_run",
         arguments: {
           prompt: "fixture",
-          routingMode: "manual",
           provider: "codex",
-          operationId: "codex.request",
           cwd: process.cwd(),
           responseMode: "async",
-          idempotencyKey: "task17-missing-driver",
-          policy: { writableRoots: [process.cwd()] }
+          idempotencyKey: "task17-missing-driver"
         }
       });
       expect(missingDriver.structuredContent).toMatchObject({
@@ -248,101 +229,23 @@ describe("MCP unified execution surface", () => {
         name: "agent_run",
         arguments: {
           prompt: "fixture",
-          routingMode: "manual",
           provider: "claude",
-          operationId: "claude.request",
           cwd: process.cwd(),
           responseMode: "async",
-          idempotencyKey: "task17-runtime",
-          policy: { writableRoots: [process.cwd()] }
+          idempotencyKey: "task17-runtime"
         }
       });
 
       expect(result.structuredContent).toMatchObject({
         ok: true, provider: "claude", job: { state: "queued" }
       });
-      const listed = await client.listTools();
-      // This lifecycle fixture explicitly opts into the full public surface.
-      expect(listed.tools.map(tool => tool.name)).toEqual(expect.arrayContaining([
-        "agent_run", "agent_continue", "claude_request", "route_plan"
-      ]));
-      const semantic = await client.callTool({
-        name: "claude_request",
-        arguments: {
-          prompt: "fixture",
-          cwd: process.cwd(),
-          responseMode: "async",
-          idempotencyKey: "task17-semantic", policy: { writableRoots: [process.cwd()] }
-        }
-      });
-      const automatic = await client.callTool({
-        name: "agent_run",
-        arguments: {
-          prompt: "fixture-auto", routingMode: "auto", cwd: process.cwd(), responseMode: "async",
-          idempotencyKey: "task17-auto", policy: { writableRoots: [process.cwd()] }
-        }
-      });
-      const agentPolicy = normalizeExecutionPolicy({
-        sideEffect: "read_only",
-        sideEffectPolicy: "read_only",
-        continuationIntent: false,
-        gatewayPersistenceMode: "durable",
-        requiresDurablePersistence: true
-      }, { provider: "codex", continuation: false });
-      const agentRequestHash = executionRequestHash({
-        requestId: "hash-only",
-        publicOperation: "agent_run",
-        responseMode: "async",
-        route: { mode: "agent", routePlanId: "pending", candidateId: "pending", requestHash: "pending" },
-        arguments: { prompt: "fixture-agent", cwd: process.cwd() },
-        policy: agentPolicy,
-        modelPolicy: "provider_default",
-        idempotencyKey: "task17-agent"
-      });
-      const planned = await client.callTool({
-        name: "route_plan",
-        arguments: {
-          requestHash: agentRequestHash,
-          requestedPlanStorage: "process_local",
-          policy: agentPolicy,
-          requiredInputModalities: ["text"],
-          modelPolicy: "provider_default",
-          preference: "balanced",
-          offloadPolicy: "allow_primary",
-          allowedProviders: ["claude"],
-          deniedProviders: ["codex", "grok", "agy"],
-          experimentalOperationOptIns: []
-        }
-      });
-      if (planned.structuredContent?.ok !== true) throw new Error(JSON.stringify(planned.structuredContent));
-      const plan = planned.structuredContent?.value as {
-        routePlanId: string;
-        candidates: Array<{ candidateId: string }>;
-      };
-      const agentSelected = await client.callTool({
-        name: "agent_run",
-        arguments: {
-          prompt: "fixture-agent",
-          routingMode: "agent",
-          routePlanId: plan.routePlanId,
-          candidateId: plan.candidates[0]!.candidateId,
-          requestHash: agentRequestHash,
-          cwd: process.cwd(),
-          responseMode: "async",
-          idempotencyKey: "task17-agent",
-          policy: { sideEffect: "read_only", sideEffectPolicy: "read_only" }
-        }
-      });
-      expect(semantic.structuredContent).toMatchObject({ ok: true, provider: "claude" });
-      expect(automatic.structuredContent).toMatchObject({ ok: true, provider: "claude" });
-      expect(agentSelected.structuredContent).toMatchObject({ ok: true, provider: "claude" });
       expect(runtime.executionService).toBeDefined();
-      expect(runtime.jobRepository?.list()).toHaveLength(4);
+      expect(runtime.jobRepository?.list()).toHaveLength(1);
       expect(result.content[0]).toEqual({ type: "text", text: JSON.stringify(result.structuredContent) });
       await runtime.jobDispatcher?.scanOnce();
-      expect(providerExecutions).toBe(4);
-      expect(driverPreparations).toBe(4);
-      expect(driverNormalizations).toBe(4);
+      expect(providerExecutions).toBe(1);
+      expect(driverPreparations).toBe(1);
+      expect(driverNormalizations).toBe(1);
       const stored = await client.callTool({
         name: "job_result",
         arguments: { jobId: (result.structuredContent?.job as { jobId: string }).jobId }
@@ -367,21 +270,18 @@ describe("MCP unified execution surface", () => {
         name: "agent_run",
         arguments: {
           prompt: "fixture-sync",
-          routingMode: "manual",
           provider: "claude",
-          operationId: "claude.request",
           cwd: process.cwd(),
           responseMode: "sync",
-          idempotencyKey: "task17-sync",
-          policy: { writableRoots: [process.cwd()] }
+          idempotencyKey: "task17-sync"
         }
       });
       const queuedDeadline = Date.now() + 500;
-      while (runtime.jobRepository!.list().length < 5 && Date.now() < queuedDeadline) {
+      while (runtime.jobRepository!.list().length < 2 && Date.now() < queuedDeadline) {
         await new Promise<void>(resolve => setTimeout(resolve, 5));
       }
       const beforeSynchronousScan = runtime.jobRepository!.list().map(job => ({ jobId: job.jobId, state: job.state }));
-      expect(beforeSynchronousScan).toHaveLength(5);
+      expect(beforeSynchronousScan).toHaveLength(2);
       await runtime.jobDispatcher?.scanOnce();
       const synchronousResult = await synchronous;
       if (synchronousResult.structuredContent?.ok !== true) {
@@ -417,20 +317,17 @@ describe("MCP unified execution surface", () => {
         nativeSessionId: "native-fixture-sync",
         actualModel: "fixture-model"
       });
-      expect(providerExecutions).toBe(5);
-      expect(driverDiscoveries).toBeGreaterThanOrEqual(5);
-      expect(driverPreparations).toBe(5);
-      expect(driverNormalizations).toBe(5);
-      expect(preparedPrompts).toEqual(expect.arrayContaining([
-        "fixture", "fixture-auto", "fixture-agent", "fixture-sync"
-      ]));
+      expect(providerExecutions).toBe(2);
+      expect(driverDiscoveries).toBeGreaterThanOrEqual(2);
+      expect(driverPreparations).toBe(2);
+      expect(driverNormalizations).toBe(2);
+      expect(preparedPrompts).toEqual(expect.arrayContaining(["fixture", "fixture-sync"]));
       driftDiscoveryEvidence = true;
       const drifted = await client.callTool({
         name: "agent_run",
         arguments: {
-          prompt: "fixture-drift", routingMode: "manual", provider: "claude",
-          operationId: "claude.request", cwd: process.cwd(), responseMode: "async", idempotencyKey: "task17-drift",
-          policy: { writableRoots: [process.cwd()] }
+          prompt: "fixture-drift", provider: "claude",
+          cwd: process.cwd(), responseMode: "async", idempotencyKey: "task17-drift"
         }
       });
       expect(drifted.structuredContent).toMatchObject({ ok: true, job: { state: "queued" } });
@@ -440,34 +337,33 @@ describe("MCP unified execution surface", () => {
         // probe-evidence change after rebinding the same accepted driver.
         state: "succeeded"
       });
-      expect(driverPreparations).toBe(6);
-      expect(providerExecutions).toBe(6);
+      expect(driverPreparations).toBe(3);
+      expect(providerExecutions).toBe(3);
       driftDiscoveryEvidence = false;
       const ephemeral = await client.callTool({
         name: "agent_run",
         arguments: {
-          prompt: "fixture-ephemeral", routingMode: "manual", provider: "claude",
-          operationId: "claude.request", cwd: process.cwd(), responseMode: "sync", idempotencyKey: "task17-ephemeral",
-          policy: { gatewayPersistenceMode: "ephemeral", writableRoots: [process.cwd()] }
+          prompt: "fixture-ephemeral", provider: "claude",
+          cwd: process.cwd(), responseMode: "sync", idempotencyKey: "task17-ephemeral",
+          policy: { gatewayPersistenceMode: "ephemeral" }
         }
       });
       const sensitive = await client.callTool({
         name: "agent_run",
         arguments: {
-          prompt: "fixture-sensitive", routingMode: "manual", provider: "claude",
-          operationId: "claude.request", cwd: process.cwd(), responseMode: "async", idempotencyKey: "task17-sensitive",
+          prompt: "fixture-sensitive", provider: "claude",
+          cwd: process.cwd(), responseMode: "async", idempotencyKey: "task17-sensitive",
           policy: {
             sensitivity: "sensitive", acknowledgeSensitiveStorage: true,
-            acknowledgeProviderServiceRetention: true, writableRoots: [process.cwd()]
+            acknowledgeProviderServiceRetention: true
           }
         }
       });
-      const inapplicableFork = await client.callTool({
-        name: "agent_fork",
+      const unknownSession = await client.callTool({
+        name: "agent_continue",
         arguments: {
-          prompt: "fixture-fork", routingMode: "auto", responseMode: "async",
-          sessionId: "verified-session", idempotencyKey: "task17-fork",
-          policy: { writableRoots: [process.cwd()] }
+          prompt: "fixture-continue", responseMode: "async",
+          sessionId: "verified-session", cwd: process.cwd(), idempotencyKey: "task17-continue"
         }
       });
       expect(ephemeral.structuredContent).toMatchObject({
@@ -476,12 +372,12 @@ describe("MCP unified execution surface", () => {
       expect(sensitive.structuredContent).toMatchObject({
         ok: false, code: "capability_gated", details: { reason: "sensitive_execution_gated" }, artifact: null
       });
-      expect(inapplicableFork.structuredContent).toMatchObject({
+      expect(unknownSession.structuredContent).toMatchObject({
         ok: false, code: "session_continuation_unavailable", artifact: null
       });
-      // The inapplicable fork is rejected before it can create another job or execution.
-      expect(runtime.jobRepository?.list()).toHaveLength(6);
-      expect(providerExecutions).toBe(6);
+      // Each refusal happens before a job or an execution can be created.
+      expect(runtime.jobRepository?.list()).toHaveLength(3);
+      expect(providerExecutions).toBe(3);
     } finally {
       await client.close().catch(() => undefined);
       await runtime.close().catch(() => undefined);
@@ -606,8 +502,6 @@ describe("MCP unified execution surface", () => {
         stateBaseDir: join(directory, "state"),
         timeouts: { requestMs: 1_000 },
         output: { maxBytes: 1_024 },
-        // This verifies the retained legacy Antigravity resume entry point.
-        tools: { surface: "full" },
         providers: {
           claude: { binary }, codex: { binary }, grok: { binary }, agy: { binary }
         }
@@ -618,6 +512,8 @@ describe("MCP unified execution surface", () => {
       } as never,
       executionDrivers: [driver]
     });
+    const agyWorkspaceIdentity = `sha256:${createHash("sha256")
+      .update(await realpath(process.cwd()), "utf8").digest("hex")}`;
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "task17-agy-session-client", version: "0.1.0" });
     try {
@@ -628,7 +524,7 @@ describe("MCP unified execution surface", () => {
         nativeConversationId: "native-agy-conversation",
         nativeIdentityVerified: true,
         driverId: "agy.headless",
-        workspaceIdentity: "workspace-agy",
+        workspaceIdentity: agyWorkspaceIdentity,
         modelPolicy: "provider_default",
         requestedModel: null,
         actualModel: null,
@@ -648,17 +544,13 @@ describe("MCP unified execution surface", () => {
       await Promise.all([runtime.server.connect(serverTransport), client.connect(clientTransport)]);
       const blockedLease = runtime.sessionService!.beginContinuation("gateway-agy-session");
       const blocked = await client.callTool({
-        name: "agy_resume_conversation",
+        name: "agent_continue",
         arguments: {
           prompt: "blocked continuation",
-          conversation: "gateway-agy-session",
+          sessionId: "gateway-agy-session",
           cwd: process.cwd(),
           responseMode: "async",
-          idempotencyKey: "task17-agy-blocked-continuation",
-          policy: {
-            continuationIntent: true,
-            riskAcknowledgement: "host_privileged_native_memory"
-          }
+          idempotencyKey: "task17-agy-blocked-continuation"
         }
       });
       expect(blocked.structuredContent).toMatchObject({ ok: true, provider: "agy", job: { state: "queued" } });
@@ -670,17 +562,13 @@ describe("MCP unified execution surface", () => {
       runtime.sessionService!.endContinuation(blockedLease);
       const beforeSuccess = runtime.sessionService!.get("gateway-agy-session")!;
       const result = await client.callTool({
-        name: "agy_resume_conversation",
+        name: "agent_continue",
         arguments: {
           prompt: "continue",
-          conversation: "gateway-agy-session",
+          sessionId: "gateway-agy-session",
           cwd: process.cwd(),
           responseMode: "async",
-          idempotencyKey: "task17-agy-continuation",
-          policy: {
-            continuationIntent: true,
-            riskAcknowledgement: "host_privileged_native_memory"
-          }
+          idempotencyKey: "task17-agy-continuation"
         }
       });
       if (result.structuredContent?.ok !== true) throw new Error(JSON.stringify(result.structuredContent));

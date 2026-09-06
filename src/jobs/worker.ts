@@ -44,8 +44,7 @@ function sanitizedFailureDiagnostic(error: unknown): {
       ? rawDetails.reason
     : stage === "provider_process" && (
       rawDetails?.reason === "spawn_failure" ||
-      rawDetails?.reason === "process_close_unconfirmed" ||
-      rawDetails?.reason === "zdr_upload_url_required"
+      rawDetails?.reason === "process_close_unconfirmed"
     )
       ? rawDetails.reason
     : stage === "output_parse" && typeof rawDetails?.reason === "string" &&

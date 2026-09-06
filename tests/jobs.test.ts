@@ -103,111 +103,11 @@ function createSessionBoundJob(repository: JobRepository, gatewaySessionId: stri
 describe("durable job tools", () => {
   it("lists the public job tools without exposing the internal worker", () => {
     expect(jobTools.map(tool => tool.name)).toEqual([
-      "job_start", "job_list", "job_wait", "job_status", "job_result", "job_cancel", "job_events"
+      "job_list", "job_wait", "job_status", "job_result", "job_cancel"
     ]);
   });
 
-  it("fails job_start closed without a durable service and creates no fallback row", async () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const repository = new JobRepository(fixture.store);
-      const create = vi.spyOn(repository, "create");
-      const createBound = vi.spyOn(repository, "createBound");
-
-      const result = await callJobTool("job_start", {
-        toolName: "codex_exec",
-        arguments: { prompt: "unavailable" },
-        idempotencyKey: "no-service"
-      }, {
-        jobRepository: repository,
-        resolveExecutionService: () => undefined
-      });
-
-      expect(result.isError).toBe(true);
-      expect(result.structuredContent).toMatchObject({
-        ok: false,
-        code: "capability_unavailable",
-        artifact: null
-      });
-      expect(create).not.toHaveBeenCalled();
-      expect(createBound).not.toHaveBeenCalled();
-      expect(repository.list()).toEqual([]);
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("translates a unified job_start exactly once with idempotency and continuation binding", async () => {
-    const execute = vi.fn(async input => canonicalSuccess(input as Record<string, unknown>));
-    const requireContinuable = vi.fn(() => ({
-      gatewaySessionId: "gateway-session",
-      provider: "codex" as const,
-      providerFingerprint: "fixture-fingerprint",
-      nativeConversationId: "native-thread"
-    }));
-
-    const result = await callJobTool("job_start", {
-      toolName: "codex_fork_session",
-      arguments: { prompt: "fork", sessionId: "gateway-session" },
-      idempotencyKey: "unified-continuation"
-    }, {
-      executionService: { execute } as never,
-      sessionStore: {
-        persistentService: () => ({ requireContinuable })
-      } as never
-    });
-
-    expect(execute).toHaveBeenCalledTimes(1);
-    expect(requireContinuable).toHaveBeenCalledWith("gateway-session");
-    expect(execute).toHaveBeenCalledWith(expect.objectContaining({
-      publicOperation: "job_start",
-      responseMode: "async",
-      route: { mode: "manual", provider: "codex", operationId: "codex.fork_session" },
-      arguments: { prompt: "fork", sessionId: "native-thread" },
-      sessionBinding: {
-        gatewaySessionId: "gateway-session",
-        provider: "codex",
-        providerFingerprint: "fixture-fingerprint",
-        nativeConversationId: "native-thread"
-      },
-      idempotencyKey: "unified-continuation"
-    }));
-    expect(result.isError).toBeUndefined();
-    expect(result.structuredContent).toMatchObject({
-      ok: true,
-      operation: "job_start",
-      job: { jobId: "job-unified", state: "queued" }
-    });
-  });
-
-  it("allows job_start without a caller idempotency key", async () => {
-    const execute = vi.fn(async input => canonicalSuccess(input as Record<string, unknown>));
-    const result = await callJobTool("job_start", {
-      toolName: "codex_exec",
-      arguments: { prompt: "fresh task" }
-    }, { executionService: { execute } as never });
-
-    expect(result.structuredContent).toMatchObject({ ok: true, operation: "job_start" });
-    expect(execute).toHaveBeenCalledTimes(1);
-    expect(execute.mock.calls[0]?.[0]).toMatchObject({
-      route: { mode: "manual", provider: "codex", operationId: "codex.request" }
-    });
-    expect(execute.mock.calls[0]?.[0]).toHaveProperty("idempotencyKey", undefined);
-  });
-
-  it("rejects malformed job_start input before durable execution", async () => {
-    const execute = vi.fn();
-    const result = await callJobTool("job_start", {
-      toolName: "codex_exec",
-      arguments: { prompt: "fixture", argv: ["--raw"] },
-      idempotencyKey: "strict-job-input"
-    }, { executionService: { execute } as never });
-
-    expect(result.structuredContent).toMatchObject({ ok: false, code: "unsupported_field", artifact: null });
-    expect(execute).not.toHaveBeenCalled();
-  });
-
-  it("keeps stable list, status, result, events, and cancellation projections", async () => {
+  it("keeps stable list, status, result, and cancellation projections", async () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
@@ -230,15 +130,6 @@ describe("durable job tools", () => {
       expect(status.structuredContent).toMatchObject({
         ok: true,
         value: { job: expect.objectContaining({ jobId: job.jobId, state: "queued" }) }
-      });
-
-      const page = await callJobTool("job_events", { jobId: job.jobId }, { eventRepository: events, executionService });
-      expect(page.structuredContent).toMatchObject({
-        ok: true,
-        value: {
-          events: [expect.objectContaining({ jobId: job.jobId, kind: "warning" })],
-          nextCursor: null
-        }
       });
 
       const cancelled = await callJobTool("job_cancel", { jobId: job.jobId }, { jobRepository: repository, executionService });

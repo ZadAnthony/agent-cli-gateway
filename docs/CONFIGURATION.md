@@ -48,7 +48,7 @@ split before moving to v2.
 
 - `executionMode`: retired; accepted for backward compatibility and ignored.
 - `providers.<id>` for `claude`, `codex`, `grok`, and `agy`: `enabled` defaults to `true`; `binary` defaults to the provider command on `PATH`. Optional `model` and `effort` set defaults only for a new compact selected-provider session.
-- `tools.surface`: `default` (the normal public MCP tool set) or `full` (legacy and specialist provider interfaces plus advanced catalogs, routing diagnostics, event streams, and native invocation controls).
+- `tools.surface`: retired; accepted so older files keep loading, and ignored. The published tool set is fixed.
 - `tools.experimental`: exact normalized capability operation ids. It only opts experimental operations into registration; it never becomes an allowlist for normal MCP facades. Gated capabilities remain non-executable.
 - `tools.allowlist`: exact MCP facade names. It defaults to empty (unrestricted). A non-empty array is an explicit global public-tool allowlist.
 - `tools.disabled`: exact MCP facade names only. It defaults to empty and denial wins over `allowlist`; it does not accept operation ids.
@@ -93,10 +93,6 @@ effort in this order:
 1. Explicit `agent_run` fields.
 2. Optional `providers.<id>.model` and `providers.<id>.effort` values.
 3. The provider CLI's own defaults.
-
-Full-surface legacy auto/agent routing uses explicit request settings or native
-CLI defaults. It does not apply the selected provider's configured Gateway
-model or effort defaults.
 
 When continuation fields are omitted, `agent_continue` preserves the original
 session's explicit choices and inherits the latest job's working directory.
@@ -244,9 +240,6 @@ agent-cli-gateway run --provider grok --cwd /absolute/workspace \
   --timeout-ms 900000 < /absolute/prompt.txt
 ```
 
-The same `--timeout-ms` option applies when `run` uses a legacy specialist
-`--operation`.
-
 The caller's process/tool deadline must cover startup/routing, queue wait,
 provider execution, and terminal settlement. With no queue wait, allow more
 than the effective execution budget plus `idleMs`, startup/routing time, and a
@@ -260,74 +253,40 @@ research request completes. Output remains subject to `output.maxBytes`.
 Timeout still terminates the owned process group and returns a typed failure;
 an unconfirmed process exit remains quarantined under the existing job rules.
 
-## Default And Full Tool Surfaces
+## The Published Tool Surface
 
-The default tool surface is intended for normal MCP clients and needs no
-configuration. It exposes `gateway_status`, `provider_models`, `agent_run`,
-`agent_continue`, `agent_sessions`, `agent_read`, `job_list`, `job_wait`,
-`job_status`, `job_result`, and `job_cancel`.
+The published tool set is fixed and needs no configuration. It is
+`gateway_status`, `provider_models`, `agent_run`, `agent_continue`,
+`agent_sessions`, `agent_read`, `job_list`, `job_wait`, `job_status`,
+`job_result`, and `job_cancel`.
 
 `job_list` returns the latest 100 jobs in descending order by default. Pass a
 positive `limit` to request another count.
 
-Maintainers and integrations that need catalogs, routing diagnostics,
-`job_events`, native invocation controls, or legacy and specialist provider
-interfaces can opt into the full surface:
+There is no larger surface to opt into. Provider-specific facades, catalogs,
+routing diagnostics, native invocation controls, and dedicated media or
+X-search operations were removed: they pinned provider CLI versions and native
+flags, so a CLI upgrade broke them while the ordinary prompt path kept working.
+
+## Restricting The Tool Surface
+
+`tools.allowlist` and `tools.disabled` take exact MCP tool names and are the
+only tool-surface settings that still do anything. Both default to empty, and
+denial wins:
 
 ```json
 {
   "version": 2,
   "tools": {
-    "surface": "full"
-  }
-}
-```
-
-Choosing `full` only changes which MCP tools are registered. It does not bypass
-provider readiness, capability gates, side-effect policy, or risk
-acknowledgements. Most users should leave the default unchanged and use normal
-`agent_run` or `agent_continue` prompts for ordinary provider work. Legacy
-provider continuation facades on the full surface are compatibility-only and do
-not provide compact `agent_continue` cwd/settings inheritance. In particular,
-`agy_resume_conversation` does not inherit the session's original cwd, so its
-caller has to name that directory itself.
-
-## Experimental Operations And Tool Allowlisting
-
-An experimental capability is not a global surface restriction. Normal Grok
-sessions can ask for native X search through `agent_run`; the following setting
-only exposes the legacy specialist `grok_x_search` wrapper on the full surface:
-
-```json
-{
-  "version": 2,
-  "tools": {
-    "surface": "full",
-    "experimental": ["grok.x_search"]
-  }
-}
-```
-
-Only add `allowlist` when the integration deliberately wants a smaller public
-MCP surface. This is separate from capability registration:
-
-```json
-{
-  "version": 2,
-  "tools": {
-    "surface": "full",
-    "experimental": ["grok.x_search"],
-    "allowlist": ["agent_run", "agent_continue", "gateway_status", "grok_x_search"],
+    "allowlist": ["agent_run", "agent_continue", "gateway_status"],
     "disabled": ["job_cancel"]
   }
 }
 ```
 
-The example still registers the experimental operation, but the non-empty
-allowlist controls which public facades are exposed and `disabled` wins.
-`tools.disabled` never accepts operation ids: experimental registration is
-controlled only by `tools.experimental`, while calls are controlled only by
-the facade allowlist and facade disable list.
+`tools.experimental` takes exact normalized capability operation ids. It opts
+experimental operations into capability registration; it is not a tool
+allowlist, and gated capabilities remain non-executable.
 
 `doctor --json` reports `policyDenials`, a seven-day summary of bounded
 public/internal pre-job denial aggregates. These records contain only operation,

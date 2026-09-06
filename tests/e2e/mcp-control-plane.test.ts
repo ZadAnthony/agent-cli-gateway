@@ -10,19 +10,11 @@ import { normalizeGatewayConfig } from "../../src/config/schema.js";
 import { MemoryDiscoveryCache } from "../../src/discovery/cache.js";
 import { DiscoveryManager } from "../../src/discovery/manager.js";
 import { GATEWAY_PACKAGE_VERSION } from "../../src/jobs/runtimeRevisions.js";
-import { normalizeExecutionPolicy } from "../../src/policy/normalize.js";
 import type { CommandRunner } from "../../src/providers/base.js";
 import { createGatewayServer } from "../../src/server.js";
 import type { CompletedProcess, PreparedCommand } from "../../src/types.js";
 
-const CONTROL_TOOLS = [
-  "gateway_status",
-  "provider_catalog",
-  "model_catalog",
-  "capability_catalog",
-  "route_plan",
-  "discovery_refresh"
-];
+const CONTROL_TOOLS = ["gateway_status"];
 
 function completed(command: PreparedCommand, stdout: string): CompletedProcess {
   return {
@@ -60,44 +52,18 @@ function fixtureRunner(): CommandRunner & { modelInvocationCount: number } {
   return runner;
 }
 
-function routeArguments(): Record<string, unknown> {
-  return {
-    requestHash: "request-e2e-1",
-    requestedPlanStorage: "process_local",
-    policy: normalizeExecutionPolicy({
-      sideEffect: "workspace_write",
-      sideEffectPolicy: "allow_workspace"
-    }),
-    requiredInputModalities: ["text"],
-    modelPolicy: "provider_default",
-    preference: "balanced",
-    originProvider: "codex",
-    offloadPolicy: "allow_primary",
-    allowedProviders: ["claude", "codex", "grok", "agy"],
-    deniedProviders: [],
-    experimentalOperationOptIns: []
-  };
-}
-
 describe("MCP control plane", () => {
-  it("lists and calls all six tools without a model request", { timeout: 30_000 }, async () => {
+  it("lists and calls the control tool without a model request", { timeout: 30_000 }, async () => {
     const directory = await mkdtemp(join(tmpdir(), "gateway-control-plane-"));
     const runner = fixtureRunner();
-    let planNumber = 0;
     const runtime = createGatewayServer({
       config: normalizeGatewayConfig({
-        version: 1,
-        // Fixture binaries are not exact-fingerprint evidence; keep the control-plane
-        // surface deterministic without activating host CLI soft-matches.
-        executionMode: "strict",
-        // Full ListTools so this e2e can exercise the entire control plane.
-        tools: { surface: "full" },
+        version: 2,
         stateBaseDir: join(directory, "state")
       }),
       discoveryRunner: runner,
       clock: () => new Date("2026-07-11T00:00:00.000Z"),
-      routerRevision: "router-e2e-v1",
-      routePlanIdFactory: () => `plan-e2e-${++planNumber}`
+      routerRevision: "router-e2e-v1"
     });
     await runtime.startup();
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -116,8 +82,7 @@ describe("MCP control plane", () => {
       for (const name of CONTROL_TOOLS) {
         const definition = listed.tools.find(tool => tool.name === name);
         expect(definition?.outputSchema).toBeDefined();
-        const argumentsForTool = name === "route_plan" ? routeArguments() : {};
-        const result = await client.callTool({ name, arguments: argumentsForTool });
+        const result = await client.callTool({ name, arguments: {} });
         const content = result.content[0];
         expect(content?.type).toBe("text");
         if (content?.type === "text") {
@@ -148,15 +113,6 @@ describe("MCP control plane", () => {
           ...valid,
           value: { ...(valid.value as Record<string, unknown>), unexpectedValue: true }
         })).toBe(false);
-        if (name === "route_plan") {
-          expect(result.structuredContent).toMatchObject({ ok: true });
-          expect((result.structuredContent as { value: { candidates: unknown[] } }).value.candidates.length)
-            .toBeGreaterThan(0);
-          expect(definition?.inputSchema.properties?.requestedPlanStorage).toEqual({
-            type: "string",
-            const: "process_local"
-          });
-        }
 
         const error = await client.callTool({ name, arguments: { unexpected: true } });
         expect(ajv.validate(definition?.outputSchema ?? false, error.structuredContent)).toBe(true);
@@ -165,24 +121,6 @@ describe("MCP control plane", () => {
         expect(ajv.validate(definition?.outputSchema ?? false, malformedError)).toBe(false);
       }
 
-      const exact = await client.callTool({
-        name: "route_plan",
-        arguments: { ...routeArguments(), modelPolicy: "exact", requestedModel: "gpt-exact" }
-      });
-      // An exact model the fixture CLIs cannot prove leaves the plan empty and
-      // records why, instead of silently binding a different model.
-      const exactPlan = (exact.structuredContent as {
-        value: { candidates: unknown[]; rejected: Array<{ reason: string }> };
-      }).value;
-      expect(exactPlan.candidates).toEqual([]);
-      expect(exactPlan.rejected.every(entry => entry.reason === "model_unavailable")).toBe(true);
-
-      const durable = await client.callTool({
-        name: "route_plan",
-        arguments: { ...routeArguments(), requestedPlanStorage: "durable" }
-      });
-      expect(durable).toMatchObject({ isError: true });
-      expect(durable.structuredContent).toMatchObject({ code: "unsupported_field" });
       expect(runner.modelInvocationCount).toBe(0);
     } finally {
       await runtime.close();
@@ -206,9 +144,7 @@ describe("MCP control plane", () => {
     const runner = fixtureRunner();
     const cache = new FailRefreshCache();
     const config = normalizeGatewayConfig({
-      version: 1,
-      executionMode: "strict",
-      tools: { surface: "full" },
+      version: 2,
       stateBaseDir: join(directory, "state")
     });
     const discovery = new DiscoveryManager({ cache, runner });
@@ -222,16 +158,15 @@ describe("MCP control plane", () => {
       await Promise.all([runtime.server.connect(serverTransport), client.connect(clientTransport)]);
       cache.failPublication = true;
 
-      const refresh = await client.callTool({ name: "discovery_refresh", arguments: {} });
-      expect(refresh).toMatchObject({ isError: true });
-      expect(refresh.structuredContent).toMatchObject({
-        ok: false,
-        code: "catalog_unavailable",
-        phase: "discovery",
-        retryable: true,
+      // A failed publication must surface a bounded catalog error and leave the
+      // previously published generation serving requests.
+      await expect(runtime.discovery.refresh()).rejects.toMatchObject({
+        message: expect.stringContaining("catalog_unavailable"),
         details: { reason: "catalog_publication_failed" }
       });
-      expect(JSON.stringify(refresh.structuredContent)).not.toContain("fixture catalog publication failed");
+      await expect(runtime.discovery.refresh()).rejects.not.toMatchObject({
+        message: expect.stringContaining("fixture catalog publication failed")
+      });
       expect(runtime.discovery.current()?.revision).toBe(publishedRevision);
 
       const status = await client.callTool({ name: "gateway_status", arguments: {} });

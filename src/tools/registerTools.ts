@@ -1,10 +1,7 @@
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 
-import { CapabilityRegistry, unknownDiscoverySnapshot } from "../capabilities/registry.js";
-import { buildToolDefinitions } from "../capabilities/registration.js";
 import { defaultGatewayConfig, type NormalizedGatewayConfig } from "../config/schema.js";
-import type { ProviderAdapterOptionsById } from "../server.js";
 import { callJobTool, jobTools, type JobToolOptions } from "./jobTools.js";
 import {
   callControlTool,
@@ -12,198 +9,55 @@ import {
   isControlTool,
   type ControlToolServices
 } from "./controlTools.js";
-import { callProviderTool, type ProviderToolOptions } from "./providerTools.js";
-import {
-  callRequestTool,
-  isRequestToolName,
-  type RequestToolOptions
-} from "./requestTools.js";
+import { callProviderTool, providerTools, type ProviderToolOptions } from "./providerTools.js";
 import { createToolPolicy } from "./policy.js";
-import {
-  agentTools,
-  agentToolsForSurface,
-  callAgentTool,
-  stableExecutionOutputSchema,
-  type AgentToolOptions
-} from "./agentTools.js";
-import {
-  buildProviderSemanticTools,
-  callProviderSemanticTool,
-  isProviderSemanticToolName
-} from "./providerSemanticTools.js";
+import { agentTools, callAgentTool, type AgentToolOptions } from "./agentTools.js";
 
 export type ToolRegistrationOptions = ProviderToolOptions &
-  RequestToolOptions &
   JobToolOptions & {
     config?: NormalizedGatewayConfig;
-    providerOptionsById?: ProviderAdapterOptionsById;
     controlServices?: () => ControlToolServices;
-    executionOperationAvailable?: (operationId: string) => boolean;
   } & AgentToolOptions;
 
-export const stableJobToolNames = new Set(["job_list", "job_wait", "job_status", "job_result", "job_cancel", "job_events"]);
-export const stableAgentToolNames = new Set(agentTools.map(tool => tool.name));
+export const jobToolNames = new Set(jobTools.map(tool => tool.name));
+export const agentToolNames = new Set(agentTools.map(tool => tool.name));
 
-/** The default product surface is deliberately the ordinary task lifecycle. */
-const DEFAULT_PUBLIC_CONTROL = new Set(["gateway_status"]);
-const DEFAULT_PUBLIC_TOOLS = new Set([
-  "gateway_status",
-  "provider_models",
-  "agent_run",
-  "agent_continue",
-  "agent_sessions",
-  "agent_read",
-  "job_list",
-  "job_wait",
-  "job_status",
-  "job_result",
-  "job_cancel"
-]);
-
-function overlayTools(...groups: Tool[][]): Tool[] {
-  const tools = new Map<string, Tool>();
-  for (const group of groups) for (const tool of group) tools.set(tool.name, tool);
-  return [...tools.values()];
-}
-
-function unifiedCompatibilityFacade(tool: Tool): Tool {
-  if (!isRequestToolName(tool.name)) return tool;
-  const properties = { ...(tool.inputSchema.properties ?? {}) };
-  return {
-    ...tool,
-    inputSchema: { ...tool.inputSchema, properties },
-    outputSchema: stableExecutionOutputSchema as Tool["outputSchema"]
-  };
-}
-
-function applyDefaultSurface(tools: Tool[], surface: "default" | "full"): Tool[] {
-  if (surface === "full") return tools;
-  return tools.filter(tool => DEFAULT_PUBLIC_TOOLS.has(tool.name));
-}
-
-export interface UnifiedToolDefinitionOptions {
-  includeControl?: boolean;
-  operationAvailable?: (operationId: string) => boolean;
-}
-
-export function buildUnifiedToolDefinitions(
-  registry: CapabilityRegistry,
-  config: NormalizedGatewayConfig,
-  options: UnifiedToolDefinitionOptions = {}
-): Tool[] {
-  const policy = createToolPolicy(config, new Set(registry.registeredOperations()));
-  const compatibilityFacades = policy.filterTools(buildToolDefinitions(registry))
-    // Grok X has an explicit experimental registration contract: once opted
-    // in, expose its facade even before runtime availability is known. The
-    // semantic dispatcher still rejects execution until the unified verifier
-    // reports the operation callable.
-    .filter(tool => !isProviderSemanticToolName(tool.name) || tool.name === "grok_x_search")
-    .map(unifiedCompatibilityFacade);
-  const stableJobs = jobTools.filter(tool => stableJobToolNames.has(tool.name));
-  const semantic = buildProviderSemanticTools(registry, options.operationAvailable);
-  const control = options.includeControl
-    ? controlToolDefinitions().filter(tool =>
-        config.tools.surface === "full" || DEFAULT_PUBLIC_CONTROL.has(tool.name)
-      )
-    : [];
-  const executionTools = overlayTools(
-    compatibilityFacades,
-    agentToolsForSurface(config.tools.surface),
-    stableJobs,
-    semantic
-  );
-  // The v2 facade policy is a public MCP boundary, not merely a compatibility
-  // facade filter. Apply it after every public facade has been assembled.
-  return policy.filterTools(applyDefaultSurface([...control, ...executionTools], config.tools.surface));
+/**
+ * The public surface is the ordinary delegation lifecycle: read the Gateway's
+ * own state, dispatch a task to a CLI, and collect its result.
+ */
+export function buildPublicToolDefinitions(config: NormalizedGatewayConfig): Tool[] {
+  return createToolPolicy(config)
+    .filterTools([...controlToolDefinitions(), ...providerTools, ...agentTools, ...jobTools]);
 }
 
 export function registerTools(server: Server, options: ToolRegistrationOptions = {}): void {
   const config = options.config ?? defaultGatewayConfig();
-  const unifiedExecutionConfigured = Boolean(options.executionService || options.resolveExecutionService);
+  const policy = createToolPolicy(config);
+  const definitions = buildPublicToolDefinitions(config);
+  const published = new Set(definitions.map(tool => tool.name));
 
-  function registryAndPolicy(): { registry: CapabilityRegistry; policy: ReturnType<typeof createToolPolicy> } {
-    const snapshot = options.discovery?.current() ?? unknownDiscoverySnapshot(config);
-    const registry = CapabilityRegistry.catalog(snapshot, config);
-    const policy = createToolPolicy(config, new Set(registry.registeredOperations()));
-    return { registry, policy };
-  }
-
-  function publicToolDefinitions(
-    registry: CapabilityRegistry,
-    policy: ReturnType<typeof createToolPolicy>
-  ): Tool[] {
-    if (!unifiedExecutionConfigured) return policy.filterTools(buildToolDefinitions(registry));
-    return buildUnifiedToolDefinitions(registry, config, {
-      includeControl: Boolean(options.controlServices),
-      operationAvailable: options.executionOperationAvailable
-    });
-  }
-
-  server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const { registry, policy } = registryAndPolicy();
-    return { tools: publicToolDefinitions(registry, policy) };
-  });
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: definitions.map(tool => structuredClone(tool))
+  }));
 
   server.setRequestHandler(CallToolRequestSchema, async request => {
-    const { registry, policy } = registryAndPolicy();
-    if (unifiedExecutionConfigured &&
-        !publicToolDefinitions(registry, policy).some(tool => tool.name === request.params.name)) {
-      const provider = policy.providerForRequestTool(request.params.name);
-      if (provider && !policy.isProviderEnabled(provider)) {
-        return policy.disabledProviderResult(provider, request.params.name);
-      }
-      return policy.disabledResult(request.params.name);
-    }
-    if (!policy.isToolEnabled(request.params.name)) {
-      const provider = policy.providerForRequestTool(request.params.name);
-      if (provider && !policy.isProviderEnabled(provider)) {
-        return policy.disabledProviderResult(provider, request.params.name);
-      }
-      return policy.disabledResult(request.params.name);
-    }
+    const name = request.params.name;
+    if (!published.has(name)) return policy.disabledResult(name);
+    const args = request.params.arguments ?? {};
 
-    if (options.controlServices && isControlTool(request.params.name)) {
-      return callControlTool(
-        request.params.name,
-        request.params.arguments ?? {},
-        options.controlServices()
-      );
+    if (options.controlServices && isControlTool(name)) {
+      return callControlTool(name, args, options.controlServices());
     }
-
-    if (unifiedExecutionConfigured && stableAgentToolNames.has(request.params.name)) {
-      return callAgentTool(request.params.name, request.params.arguments ?? {}, {
+    if (agentToolNames.has(name)) {
+      return callAgentTool(name, args, {
         ...options,
         hostPrivilegedRouting: config.sideEffects.hostPrivilegedRouting
       });
     }
-    if (unifiedExecutionConfigured && stableJobToolNames.has(request.params.name)) {
-      return callJobTool(request.params.name, request.params.arguments ?? {}, { ...options, toolPolicy: policy });
+    if (jobToolNames.has(name)) {
+      return callJobTool(name, args, { ...options, toolPolicy: policy });
     }
-    if (unifiedExecutionConfigured && isProviderSemanticToolName(request.params.name)) {
-      return callProviderSemanticTool(request.params.name, request.params.arguments ?? {}, {
-        capabilities: registry,
-        operationAvailable: options.executionOperationAvailable,
-        executionService: options.executionService,
-        resolveExecutionService: options.resolveExecutionService,
-        sessionService: options.sessionService,
-        resolveSessionService: options.resolveSessionService,
-        hostPrivilegedRouting: config.sideEffects.hostPrivilegedRouting
-      });
-    }
-    if (request.params.name === "job_start") {
-      return callJobTool(request.params.name, request.params.arguments ?? {}, { ...options, toolPolicy: policy });
-    }
-
-    const providerResult = await callProviderTool(request.params.name, request.params.arguments ?? {}, {
-      ...options,
-      toolPolicy: policy
-    });
-    if (!providerResult.isError || request.params.name.startsWith("provider_")) {
-      return providerResult;
-    }
-    return callRequestTool(request.params.name, request.params.arguments ?? {}, {
-      ...options,
-      toolPolicy: policy
-    });
+    return callProviderTool(name, args, { ...options, toolPolicy: policy });
   });
 }

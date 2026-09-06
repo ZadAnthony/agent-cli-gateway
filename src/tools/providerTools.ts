@@ -4,11 +4,7 @@ import { z } from "zod";
 import type { NormalizedGatewayConfig } from "../config/schema.js";
 import type { DiscoveryManager } from "../discovery/manager.js";
 import { makeGatewayError, type GatewayErrorCode } from "../process/errors.js";
-import type { ProviderAdapterOptions } from "../providers/base.js";
-import { getProvider } from "../providers/registry.js";
 import { ProviderIdSchema } from "../types.js";
-import type { ProviderAdapterOptionsById } from "../server.js";
-import type { ProviderId } from "../types.js";
 import type { ToolPolicy } from "./policy.js";
 
 const ProviderToolArgsSchema = z.object({
@@ -16,69 +12,13 @@ const ProviderToolArgsSchema = z.object({
 });
 
 export interface ProviderToolOptions {
-  providerOptions?: ProviderAdapterOptions;
-  providerOptionsById?: ProviderAdapterOptionsById;
   discovery?: Pick<DiscoveryManager, "current">;
   /** Legacy/runtime defaults are informational only; they never gate invocation. */
   config?: Pick<NormalizedGatewayConfig, "providers">;
   toolPolicy?: ToolPolicy;
 }
 
-function providerOptionsFor(
-  provider: ProviderId,
-  options: { providerOptions?: ProviderAdapterOptions; providerOptionsById?: ProviderAdapterOptionsById }
-): ProviderAdapterOptions {
-  return {
-    ...(options.providerOptions ?? {}),
-    ...(options.providerOptionsById?.[provider] ?? {})
-  };
-}
-
 export const providerTools = [
-  {
-    name: "provider_health",
-    title: "Provider Health",
-    description: "Probe one local CLI provider for binary/version availability.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        provider: {
-          type: "string",
-          enum: ["claude", "codex", "grok", "agy"],
-          description: "Provider id to inspect."
-        }
-      },
-      required: ["provider"]
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false
-    }
-  },
-  {
-    name: "provider_capabilities",
-    title: "Provider Capabilities",
-    description: "Return static supported/degraded/unsupported capability facts for one provider.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        provider: {
-          type: "string",
-          enum: ["claude", "codex", "grok", "agy"],
-          description: "Provider id to inspect."
-        }
-      },
-      required: ["provider"]
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false
-    }
-  },
   {
     name: "provider_models",
     title: "Provider Models",
@@ -165,16 +105,6 @@ export async function callProviderTool(
             ? { note: `Model catalog is ${discovery.catalog}; shown models may be incomplete.` }
             : {})
       });
-    }
-
-    const adapter = getProvider(provider, providerOptionsFor(provider, options));
-
-    if (name === "provider_health") {
-      return jsonResult(await adapter.probe());
-    }
-
-    if (name === "provider_capabilities") {
-      return jsonResult(adapter.capabilities());
     }
 
     return errorResult(new Error(`Unknown tool: ${name}`));

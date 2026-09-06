@@ -76,10 +76,12 @@ describe("provider probes", () => {
     const imageField = grok.fields.find(field => field.name === "imageGeneration");
 
     expect(grok.supports.request).toBe(true);
-    // Product path exposes Grok Imagine media as supported static capability facts.
-    expect(grok.supports.imageGeneration).toBe(true);
+    // Media and X search retired with the legacy provider facades, so the
+    // static facts must stop advertising them.
+    expect(grok.supports.imageGeneration).toBe(false);
     expect(imageField).toMatchObject({
-      supported: true
+      supported: false,
+      reason: expect.stringContaining("retired")
     });
   });
 

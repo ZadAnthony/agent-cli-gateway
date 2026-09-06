@@ -97,9 +97,7 @@ is refused instead of running somewhere unrelated. Pass the calling agent's
 current task directory to work on that project, exactly as a native sub-agent
 would inherit it, or another absolute directory for work that belongs outside
 it. `workspace_write` asks the native CLI for edit permission; it is not a
-blanket per-root filesystem-containment promise. Callers that need a stronger
-declared write scope use the separately supported explicit `writableRoots`
-policy boundary.
+blanket per-root filesystem-containment promise.
 
 ```text
 agent_run({
@@ -120,9 +118,7 @@ configuration's execution timeout. For a new session in this selected-provider
 flow, per-call model and effort win over `providers.<id>.model` and
 `providers.<id>.effort`; those provider settings in turn win over native CLI
 defaults. A continued session keeps the explicit fields chosen when it was
-created. Full-surface legacy auto/agent routing uses explicit request settings
-or native CLI defaults; it does not apply the selected provider's configured
-Gateway defaults.
+created.
 
 ```text
 agent_run({
@@ -135,12 +131,11 @@ agent_run({
 ```
 
 `provider_models` is a discovery helper, not a prerequisite for a normal
-request. The Gateway only requires exact model proof for an explicitly strict
-model request; an unavailable actual-model report does not by itself fail a
-normal request.
+request. `model` is a preference for the turn; an unavailable actual-model
+report does not by itself fail a request.
 
 For an Antigravity task that needs unattended file or command tools, explicitly
-select `full_access` in the default compatibility mode:
+select `full_access`:
 
 ```text
 agent_run({
@@ -151,7 +146,7 @@ agent_run({
 })
 ```
 
-The compatibility Agy adapter alone translates this to native automatic
+The Agy adapter alone translates this to native automatic
 approval of all tool requests. It is never enabled by `workspace_write`,
 ordinary defaults, or another provider. A continuation without `access`
 inherits the session's original choice; explicit `read_only` or
@@ -255,9 +250,9 @@ cancels a job; use `job_cancel` to request cancellation. A synchronous caller
 must leave enough time for execution and cleanup. See the [request and terminal
 wait budgets](docs/CONFIGURATION.md#request-and-terminal-wait-budgets).
 
-## Default MCP tools
+## MCP tools
 
-The default surface is the normal task path:
+The published surface is the delegation lifecycle and nothing else:
 
 - `gateway_status`
 - `provider_models`
@@ -271,22 +266,18 @@ The default surface is the normal task path:
 - `job_result`
 - `job_cancel`
 
-The optional full surface preserves legacy and specialist provider interfaces,
-plus advanced catalogs, routing diagnostics, event streams, and native
-invocation controls. Normal tasks should start with `agent_run` or
-`agent_continue`; see [Configuration](docs/CONFIGURATION.md) when an explicit
-specialist interface is needed. New clients should use `agent_continue` for
-continuation: legacy provider continuation facades on the full surface are
-compatibility-only and do not provide the unified session cwd/settings
-inheritance.
+This list is fixed. There is no second, larger tool surface and no
+provider-specific facade: every dispatch goes through `agent_run`, every
+continuation through `agent_continue`, and a provider CLI that the Gateway
+cannot verify is refused at dispatch rather than hidden from the tool list.
 
 ## Provider capabilities
 
 | Provider CLI | Text | Continue | Additional typed capability |
 | --- | --- | --- | --- |
 | Claude Code (`claude`) | yes | yes | exact model and effort when the CLI can verify them |
-| Codex (`codex`) | yes | yes | image generation through Codex `$imagegen` |
-| Grok (`grok`) | yes | yes | normal prompts can request native X search and media tools |
+| Codex (`codex`) | yes | yes | app-server thread execution with verified thread identity |
+| Grok (`grok`) | yes | yes | normal prompts can request the CLI's own native tools |
 | Antigravity (`agy`) | yes | yes | host-privileged workspace execution |
 
 This table describes implemented Gateway paths, not a promise that every
@@ -306,93 +297,16 @@ assess; it is not proof that the requested task completed.
 ## Grok normal sessions
 
 For Grok, use the normal `agent_run` and `agent_continue` flow and describe the
-task in the prompt. The provider can use its native X search, image generation
-and editing, and video tools when they are available to the installed CLI and
-account. Ordinary Grok image, edit, and video results can report absolute
-output paths in `value.result.text`; X results can also provide `links`. Those
-optional references are not required for normal prompt work.
+task in the prompt. The provider can use its own native tools — including X
+search, image generation and editing, and video — when they are available to
+the installed CLI and account. Those results can report absolute output paths
+in `value.result.text` and X results can provide `links`; both are optional and
+are produced by the CLI itself, not by a Gateway-specific operation.
 
-The optional full surface retains `grok_x_search`, `grok_generate_image`,
-`grok_edit_image`, and `grok_generate_video` as legacy specialist interfaces.
-They are not needed for the default normal-session path.
-
-### Legacy `grok_request` structured output
-
-On the full surface, `grok_request` accepts the optional serialized
-`jsonSchema` and `disableWebSearch` fields. The Gateway forwards both fields to
-Grok. When `jsonSchema` is supplied, the returned `structured` value must
-validate against that schema before it is placed in the existing closed public
-result envelope. Supported schema roots include objects, arrays, and scalars.
-Ordinary text and JSON consumers that omit `jsonSchema` keep
-their existing result shape.
-
-### Legacy `grok_x_search` wrapper
-
-For the legacy `grok.x_search` wrapper, `read_only` describes the business operation: the Gateway
-does not treat it as a workspace or external business write. It does not mean
-provider-local zero persistence. Grok CLI may create a local session trace,
-whose location, contents, and lifecycle are controlled by that CLI. An optional
-maintainer-only parser can inspect that provider data, but it does not
-participate in normal compatibility success. Uninstalling the Gateway does not
-delete provider-owned local data.
-
-This legacy X-search wrapper is Experimental and is registered only by the
-exact normalized `grok.x_search` opt-in on the full surface. Each invocation
-uses a fresh Gateway-issued session and runs the provider from a private
-Gateway-owned context directory rather than the canonical caller workspace; the
-caller cwd remains part of request identity, but is not the provider process
-cwd. The Gateway fails closed if the isolated directory is equal to or nested
-within the caller workspace. This cwd separation is not an OS sandbox and does
-not prove that global or provider-defined ancestor context is absent.
-The operation uses the provider default model; configured or per-call model and
-effort preferences do not become X-search success gates. A provider session is
-published for continuation only when the output echoes the same bound session
-id. Valid direct structured output without a session id succeeds without
-creating a verified continuation identity.
-
-Compatibility success validates the bound query and limit, a non-empty closed
-structured result, and unique HTTPS X status URLs at the Gateway boundary. The
-provider must exit zero before the configured timeout and output cap; nonzero
-exit, timeout, or output overflow fails the operation. Compatibility does not
-pin a provider `--model`, use private trace/fan-out/capacity evidence as a
-normal success gate, or retry from trace contents. Runtime version/SHA drift
-from the Grok CLI `0.2.106` qualification baseline is a structured warning.
-This is high-availability boundary validation, not end-to-end native
-provenance.
-
-### Legacy provider-specific media wrappers
-
-The full surface retains provider-specific media wrappers for compatibility.
-They can use an optional `idempotencyKey` when an explicit retry needs
-deduplication:
-
-```text
-codex_generate_image({
-  "prompt": "a minimal cobalt app icon"
-})
-
-grok_generate_image({
-  "prompt": "a minimal cobalt app icon"
-})
-```
-
-Grok media also includes `grok_edit_image` and `grok_generate_video`. Some Grok
-account policies require an `output.upload_url` that the installed CLI may not
-expose. In that case the Gateway returns a structured
-`zdr_upload_url_required` failure; retrying without changing the provider
-prerequisite cannot fix it.
-
-For Grok media, the Gateway selects recent regular files from the invocation's
-native session directory, including when the provider reports a path directly.
-Concurrent requests cannot borrow files from another session.
-
-The one-shot command-line equivalents read prompts from stdin:
-
-```bash
-printf '%s\n' 'a minimal cobalt app icon' | agent-cli-gateway run \
-  --provider codex --operation codex.generate_image \
-  --aspect-ratio 1:1 --cwd /absolute/workspace
-```
+The Gateway no longer ships dedicated X-search or media operations. They pinned
+provider CLI versions and native flags that upstream releases changed, so a CLI
+upgrade broke them while the ordinary prompt path kept working. Ask for the
+same work in the prompt instead.
 
 ## Security and local data
 

@@ -22,11 +22,7 @@ import {
   matchDiscoveryEvidence,
 } from "../src/providers/drivers/registry.js";
 import { createBuiltInExecutionDrivers } from "../src/providers/drivers/builtins.js";
-import {
-  buildGrokMediaAgentPrompt,
-  extractCompatMediaPath,
-  extractCompatText
-} from "../src/providers/drivers/builtins.js";
+import { extractCompatText } from "../src/providers/drivers/builtins.js";
 import { DriverRegistry } from "../src/providers/drivers/registry.js";
 import type {
   DriverDescriptor,
@@ -219,113 +215,19 @@ describe("compat text extraction", () => {
   });
 });
 
-describe("grok media compat", () => {
-  it("builds image_gen agent prompts", () => {
-    const prompt = buildGrokMediaAgentPrompt("grok.generate_image", {
-      prompt: "a red circle",
-      aspectRatio: "1:1"
-    });
-    expect(prompt).toContain("image_gen");
-    expect(prompt).toContain("a red circle");
-    expect(prompt).toContain("1:1");
-  });
-
-  it("requires image path for edit", () => {
-    expect(() => buildGrokMediaAgentPrompt("grok.edit_image", { prompt: "make blue" }))
-      .toThrow(/image is required/i);
-  });
-
-  it("uses only recent media attributed to the minted Grok session for direct paths and fallback", async () => {
-    const sessionsRoot = await mkdtemp(join(tmpdir(), "gateway-grok-sessions-"));
-    const executionCwd = await mkdtemp(join(tmpdir(), "gateway-grok-media-cwd-"));
-    const thisSession = "11111111-1111-4111-8111-111111111111";
-    const otherSession = "22222222-2222-4222-8222-222222222222";
-    const startedAtMs = Date.now();
-    try {
-      const encodedCwd = encodeURIComponent(await realpath(executionCwd));
-      const otherPath = join(sessionsRoot, encodedCwd, otherSession, "images", "other.png");
-      await mkdir(join(sessionsRoot, encodedCwd, otherSession, "images"), { recursive: true });
-      await writeFile(otherPath, "other invocation media");
-
-      expect(extractCompatMediaPath(
-        "", "", "grok.generate_image", startedAtMs,
-        executionCwd, thisSession, sessionsRoot
-      )).toBeUndefined();
-      expect(extractCompatMediaPath(
-        JSON.stringify({ type: "text", data: otherPath }), "", "grok.generate_image", startedAtMs,
-        executionCwd, thisSession, sessionsRoot
-      )).toBeUndefined();
-
-      const thisPath = join(sessionsRoot, encodedCwd, thisSession, "images", "this.png");
-      await mkdir(join(sessionsRoot, encodedCwd, thisSession, "images"), { recursive: true });
-      await writeFile(thisPath, "this invocation media");
-      expect(extractCompatMediaPath(
-        "", "", "grok.generate_image", startedAtMs,
-        executionCwd, thisSession, sessionsRoot
-      )).toBe(thisPath);
-
-      // A foreign path reported in stdout cannot override the current
-      // invocation's session inventory.
-      expect(extractCompatMediaPath(
-        JSON.stringify({ type: "text", data: otherPath }), "", "grok.generate_image", startedAtMs,
-        executionCwd, thisSession, sessionsRoot
-      )).toBe(thisPath);
-      expect(extractCompatMediaPath(
-        JSON.stringify({ type: "text", data: thisPath }), "", "grok.generate_image", startedAtMs,
-        executionCwd, thisSession, sessionsRoot
-      )).toBe(thisPath);
-      expect(extractCompatMediaPath(
-        JSON.stringify({ type: "text", data: thisPath }), "", "grok.generate_image", startedAtMs,
-        executionCwd, "not-a-minted-session", sessionsRoot
-      )).toBeUndefined();
-    } finally {
-      await rm(sessionsRoot, { recursive: true, force: true });
-      await rm(executionCwd, { recursive: true, force: true });
-    }
-  });
-
-  it("rejects a foreign direct path when the current Grok session has only stale media", async () => {
-    const sessionsRoot = await mkdtemp(join(tmpdir(), "gateway-grok-sessions-"));
-    const executionCwd = await mkdtemp(join(tmpdir(), "gateway-grok-media-cwd-"));
-    const thisSession = "33333333-3333-4333-8333-333333333333";
-    const otherSession = "44444444-4444-4444-8444-444444444444";
-    const startedAtMs = Date.now();
-    try {
-      const encodedCwd = encodeURIComponent(await realpath(executionCwd));
-      const stalePath = join(sessionsRoot, encodedCwd, thisSession, "images", "stale.png");
-      const foreignPath = join(sessionsRoot, encodedCwd, otherSession, "images", "foreign.png");
-      await mkdir(join(sessionsRoot, encodedCwd, thisSession, "images"), { recursive: true });
-      await mkdir(join(sessionsRoot, encodedCwd, otherSession, "images"), { recursive: true });
-      await writeFile(stalePath, "stale current-session media");
-      await writeFile(foreignPath, "foreign media");
-      await utimes(stalePath, new Date(startedAtMs - 10_000), new Date(startedAtMs - 10_000));
-
-      expect(extractCompatMediaPath(
-        JSON.stringify({ type: "text", data: foreignPath }), "", "grok.generate_image", startedAtMs,
-        executionCwd, thisSession, sessionsRoot
-      )).toBeUndefined();
-    } finally {
-      await rm(sessionsRoot, { recursive: true, force: true });
-      await rm(executionCwd, { recursive: true, force: true });
-    }
-  });
-});
 
 describe("host privilege workspace trust", () => {
-  it("auto-acknowledges under trusted_workspace for any route mode", () => {
-    expect(shouldAutoAcknowledgeHostPrivilege("trusted_workspace", "auto")).toBe(true);
-    expect(shouldAutoAcknowledgeHostPrivilege("trusted_workspace", "manual")).toBe(true);
-    expect(shouldAutoAcknowledgeHostPrivilege("manual_only", "manual")).toBe(true);
-    expect(shouldAutoAcknowledgeHostPrivilege("manual_only", "auto")).toBe(false);
-    expect(shouldAutoAcknowledgeHostPrivilege("disabled", "manual")).toBe(false);
+  it("auto-acknowledges only under trusted_workspace", () => {
+    expect(shouldAutoAcknowledgeHostPrivilege("trusted_workspace")).toBe(true);
+    expect(shouldAutoAcknowledgeHostPrivilege("disabled")).toBe(false);
   });
 
   it("injects riskAcknowledgement for agy when trusted", () => {
-    expect(hostPrivilegePolicyPatch("agy", "trusted_workspace", "auto", undefined)).toEqual({
+    expect(hostPrivilegePolicyPatch("agy", "trusted_workspace", undefined)).toEqual({
       riskAcknowledgement: "host_privileged_native_memory"
     });
-    expect(hostPrivilegePolicyPatch("codex", "trusted_workspace", "manual", undefined)).toEqual({});
-    expect(hostPrivilegePolicyPatch("agy", "disabled", "manual", undefined)).toEqual({});
+    expect(hostPrivilegePolicyPatch("codex", "trusted_workspace", undefined)).toEqual({});
+    expect(hostPrivilegePolicyPatch("agy", "disabled", undefined)).toEqual({});
   });
 
   it("makes host-privileged agy eligible after workspace trust patch", () => {
@@ -502,12 +404,8 @@ describe.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
     const temporary = await mkdtemp(join(tmpdir(), "gateway-refresh-reverify-"));
     try {
       const config = normalizeGatewayConfig({
-        version: 1,
-        executionMode: "compatibility",
-        stateBaseDir: join(temporary, "state"),
-        // This regression covers legacy provider facades, which intentionally
-        // live on the opt-in full surface.
-        tools: { surface: "full" }
+        version: 2,
+        stateBaseDir: join(temporary, "state")
       });
       let revision = 0;
       let snapshot: DiscoverySnapshot | undefined;
@@ -569,6 +467,12 @@ describe.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
           snapshot = makeSnapshot(`rev-${++revision}`, String(revision));
           return snapshot!;
         },
+        previewRefresh: async () => makeSnapshot(`rev-${revision + 1}`, String(revision + 1)),
+        publish: async (candidate: DiscoverySnapshot) => {
+          revision += 1;
+          snapshot = candidate;
+          return candidate;
+        },
         current: () => snapshot,
         invalidate: () => undefined
       } as unknown as DiscoveryManager;
@@ -579,21 +483,20 @@ describe.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
       try {
         await gateway.startup();
         await Promise.all([gateway.server.connect(serverTransport), client.connect(clientTransport)]);
-        const before = await client.listTools();
-        const beforeNames = before.tools.map(tool => tool.name);
-        expect(beforeNames).toEqual(expect.arrayContaining([
-          "claude_request", "codex_exec", "grok_request", "agy_request"
-        ]));
-        await client.callTool({ name: "discovery_refresh", arguments: {} });
-        const after = await client.listTools();
-        const afterNames = after.tools.map(tool => tool.name);
-        // Regression: refresh used to drop every verified driver by changing revision
-        // without re-verify, leaving only the missing-provider 19-tool surface.
-        expect(afterNames).toEqual(expect.arrayContaining([
-          "claude_request", "codex_exec", "grok_request", "agy_request"
-        ]));
-        // Default product surface is slim; facades must remain after refresh.
-        expect(afterNames.length).toBeGreaterThan(10);
+        const verifiedProviders = async (): Promise<string[]> => {
+          const status = await client.callTool({ name: "gateway_status", arguments: {} });
+          const value = (status.structuredContent as {
+            value: { diagnostics: { verifiedExecutionProviders: string[] } };
+          }).value;
+          return [...value.diagnostics.verifiedExecutionProviders].sort();
+        };
+
+        const before = await verifiedProviders();
+        expect(before).toEqual(["agy", "claude", "codex", "grok"]);
+        // Regression: refresh used to drop every verified driver by changing the
+        // revision without re-verifying, leaving the Gateway unable to dispatch.
+        await gateway.discovery.refresh();
+        expect(await verifiedProviders()).toEqual(before);
       } finally {
         await clientTransport.close().catch(() => undefined);
         await gateway.close().catch(() => undefined);
@@ -604,173 +507,3 @@ describe.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
   }, 60_000);
 });
 
-describe("Gateway compatibility execution without a binary SHA", () => {
-  it("executes full-surface Grok X search synchronously and through job_start under read-only policy", { timeout: 30_000 }, async () => {
-    const temporary = await mkdtemp(join(tmpdir(), "gateway-compat-no-sha-"));
-    await mkdir(join(temporary, "grok-context"));
-    const config = normalizeGatewayConfig({
-      version: 2,
-      executionMode: "compatibility",
-      stateBaseDir: join(temporary, "state"),
-      providers: {
-        claude: { enabled: false },
-        codex: { enabled: false },
-        grok: { enabled: true, binary: "grok" },
-        agy: { enabled: false }
-      },
-      tools: { surface: "full", experimental: ["grok.x_search"] }
-    });
-    const unavailable = (provider: "claude" | "codex" | "agy") => ({
-      provider,
-      binary: "missing" as const,
-      authentication: "missing" as const,
-      catalog: "unknown" as const,
-      requestedModel: "unknown" as const,
-      policy: "disabled" as const,
-      requestEligibility: "ineligible" as const,
-      fingerprints: {},
-      models: [],
-      evidence: [],
-      warnings: []
-    });
-    const snapshot: DiscoverySnapshot = {
-      revision: "compat-no-sha-revision",
-      observedAt: "2026-08-10T00:00:00.000Z",
-      providers: {
-        claude: unavailable("claude"),
-        codex: unavailable("codex"),
-        grok: {
-          provider: "grok",
-          binary: "present",
-          authentication: "ready",
-          catalog: "unavailable",
-          requestedModel: "unknown",
-          policy: "eligible",
-          requestEligibility: "eligible",
-          fingerprints: {},
-          models: [],
-          evidence: [],
-          warnings: []
-        },
-        agy: unavailable("agy")
-      }
-    };
-    const nativeCommands: Array<{ argv: readonly string[] }> = [];
-    const processExecutor = async (command: { argv: string[] }) => {
-      nativeCommands.push({ argv: [...command.argv] });
-      return {
-        exitCode: 0,
-        signal: null,
-        stderr: "",
-        stdout: JSON.stringify({
-          query: "from:OpenAI",
-          results: [{ text: "update", url: "https://x.com/OpenAI/status/123" }]
-        }),
-        timedOut: false,
-        cancelled: false,
-        outputOverflow: false,
-        terminationConfirmed: true
-      };
-    };
-    const discovery = {
-      startup: async () => snapshot,
-      refresh: async () => snapshot,
-      current: () => snapshot,
-      invalidate: () => undefined
-    } as unknown as DiscoveryManager;
-    const runtime = createGatewayServerForTest(
-      { config, discovery },
-      { processExecutor, grokXSearchExecutionCwd: join(temporary, "grok-context") }
-    );
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    const client = new Client({ name: "compat-no-sha-client", version: "1" });
-    try {
-      await runtime.startup();
-      await Promise.all([runtime.server.connect(serverTransport), client.connect(clientTransport)]);
-      const listed = await client.listTools();
-      expect(listed.tools.map(tool => tool.name)).toEqual(expect.arrayContaining([
-        "grok_x_search", "job_start", "job_result"
-      ]));
-      const request = client.callTool({
-        name: "grok_x_search",
-        arguments: { query: "from:OpenAI", limit: 1, cwd: process.cwd() }
-      });
-      for (let attempt = 0; attempt < 100 && runtime.jobRepository!.list().length === 0; attempt += 1) {
-        await new Promise<void>(resolve => setImmediate(resolve));
-      }
-      await runtime.jobDispatcher?.scanOnce();
-      const result = await request;
-
-      if (result.structuredContent?.ok !== true) {
-        const details = result.structuredContent?.details as { jobId?: string } | undefined;
-        throw new Error(JSON.stringify({
-          result: result.structuredContent,
-          job: details?.jobId ? runtime.jobRepository?.get(details.jobId) : undefined,
-          events: details?.jobId ? runtime.eventRepository?.list({ jobId: details.jobId }) : undefined
-        }));
-      }
-      expect(result.structuredContent).toMatchObject({
-        ok: true,
-        warnings: expect.arrayContaining([expect.objectContaining({
-          code: "grok_x_search_runtime_identity_unavailable",
-          message: expect.stringContaining("compatibility execution continued")
-        })]),
-        value: {
-          structured: {
-            query: "from:OpenAI",
-            results: [{ url: "https://x.com/OpenAI/status/123" }]
-          }
-        }
-      });
-      const jobId = (result.structuredContent.job as { jobId: string }).jobId;
-      expect(runtime.jobRepository!.executionEnvelope(jobId).routeDecision).toMatchObject({
-        executionAccessProfile: { sideEffect: "read_only", sideEffectPolicy: "read_only" }
-      });
-      expect(runtime.sessionService?.get(jobId)).toBeUndefined();
-
-      const started = await client.callTool({
-        name: "job_start",
-        arguments: {
-          toolName: "grok_x_search",
-          arguments: { query: "from:OpenAI", limit: 1, cwd: process.cwd() }
-        }
-      });
-      expect(started.structuredContent).toMatchObject({
-        ok: true,
-        operation: "job_start",
-        job: { state: expect.any(String) }
-      });
-      const startedJobId = (started.structuredContent!.job as { jobId: string }).jobId;
-      expect(runtime.jobRepository!.executionEnvelope(startedJobId).routeDecision).toMatchObject({
-        executionAccessProfile: { sideEffect: "read_only", sideEffectPolicy: "read_only" }
-      });
-
-      await runtime.jobDispatcher?.scanOnce();
-      expect(runtime.jobRepository!.get(startedJobId)).toMatchObject({ state: "succeeded" });
-      const completed = await client.callTool({ name: "job_result", arguments: { jobId: startedJobId } });
-      expect(completed.structuredContent).toMatchObject({
-        ok: true,
-        value: {
-          job: { jobId: startedJobId, state: "succeeded" },
-          result: {
-            ok: true,
-            structured: {
-              query: "from:OpenAI",
-              results: [{ url: "https://x.com/OpenAI/status/123" }]
-            }
-          }
-        }
-      });
-      expect(nativeCommands).toHaveLength(2);
-      for (const command of nativeCommands) {
-        expect(command.argv).toEqual(expect.arrayContaining([
-          "-p", "--output-format", "json", "--tools", "x_search", "--no-memory", "--no-subagents"
-        ]));
-      }
-    } finally {
-      await client.close().catch(() => undefined);
-      await runtime.close().catch(() => undefined);
-      await rm(temporary, { recursive: true, force: true });
-    }
-  });
-});

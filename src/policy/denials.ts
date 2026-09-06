@@ -12,7 +12,6 @@ const DEFAULT_LIMIT = 20;
 const TOKEN = /^[A-Za-z0-9._:-]{1,256}$/u;
 const PUBLIC_OPERATIONS = new Set([
   "agent_continue",
-  "agent_fork",
   "agent_run",
   "agy_request",
   "agy_resume_conversation",

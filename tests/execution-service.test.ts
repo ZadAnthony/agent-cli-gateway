@@ -912,7 +912,7 @@ describe("ExecutionService", () => {
     }
   });
 
-  it.each(["spawn_failure", "process_close_unconfirmed", "zdr_upload_url_required"] as const)(
+  it.each(["spawn_failure", "process_close_unconfirmed"] as const)(
     "preserves provider-process reason %s through worker, repository, and public result",
     async reason => {
       const fixture = openFixtureStateStore();
@@ -978,93 +978,6 @@ describe("ExecutionService", () => {
       }
     }
   );
-
-  it("uses the actionable ZDR prerequisite message only for a bound Grok video failure", async () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
-      const videoPolicy = normalizeExecutionPolicy({
-        gatewayPersistenceMode: "durable",
-        sideEffect: "external_write",
-        sideEffectPolicy: "allow_external",
-        workspaceScope: "workspace",
-        ambientConfig: "native"
-      }, { provider: "grok" });
-      const videoRequest = request("manual", {
-        requestId: "request-grok-video-zdr",
-        publicOperation: "grok_generate_video",
-        responseMode: "sync",
-        route: { mode: "manual", provider: "grok", operationId: "grok.generate_video" },
-        arguments: { prompt: "PRIVATE_USER_PROMPT", duration: 6 },
-        policy: videoPolicy,
-        idempotencyKey: "key-grok-video-zdr"
-      });
-      const videoRouting = (input: ExecutionCreateRequest, requestHash: string): RouterPlanInput => {
-        const baseline = routing(input, requestHash);
-        return {
-          ...baseline,
-          candidates: [{
-            ...baseline.candidates[0]!,
-            provider: "grok",
-            operationId: "grok.generate_video",
-            driverId: "grok.headless",
-            actualModelVerification: false,
-            operationRequirements: {
-              sideEffect: "external_write",
-              workspaceScope: "workspace",
-              networkDomains: ["modelEgress", "agentToolEgress"],
-              tools: []
-            },
-            policyDescriptor: driverEnforcementMatrix["grok.headless"].descriptor
-          }],
-          policy: input.policy,
-          originProvider: "grok",
-          allowedProviders: ["grok"]
-        };
-      };
-      const service = new ExecutionService({
-        repository,
-        ...authority,
-        routing: videoRouting,
-        driverBinding,
-        waitForTerminal: async job => {
-          const claim = repository.claimQueued(job.jobId, "dispatcher-grok-video-zdr")!;
-          return new JobWorker(repository, {
-            ownerId: "worker-grok-video-zdr",
-            execute: async () => {
-              throw new DriverRuntimeError("provider_failure", "PRIVATE_PROVIDER_STDOUT", {
-                stage: "provider_process",
-                reason: "zdr_upload_url_required"
-              });
-            }
-          }).run(job.jobId, claim.fence);
-        }
-      });
-
-      const result = await service.execute(videoRequest);
-
-      expect(result).toMatchObject({
-        ok: false,
-        provider: "grok",
-        operation: "grok_generate_video",
-        code: "provider_failure",
-        message: expect.stringContaining("output.upload_url"),
-        details: {
-          state: "failed",
-          reason: "zdr_upload_url_required"
-        }
-      });
-      expect(JSON.stringify(result)).not.toContain("PRIVATE_USER_PROMPT");
-      expect(JSON.stringify(result)).not.toContain("PRIVATE_PROVIDER_STDOUT");
-    } finally {
-      fixture.close();
-    }
-  });
 
   it("projects stored structured output through the operation allowlist", async () => {
     const fixture = openFixtureStateStore();
