@@ -88,22 +88,6 @@ const TransportConfigSchema = z.discriminatedUnion("kind", [
   }).strict()
 ]);
 
-/**
- * Provider availability belongs to providers.<id>.enabled. A v2 route order
- * must therefore enumerate every provider exactly once, so it only affects
- * ranking and cannot become an implicit allowlist.
- */
-const CurrentProviderOrderSchema = z.array(ProviderIdSchema)
-  .length(ProviderIdSchema.options.length, "routing.providerOrder must list every provider exactly once")
-  .superRefine((providers, context) => {
-    if (new Set(providers).size !== providers.length) {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "routing.providerOrder must not contain duplicate providers"
-      });
-    }
-  });
-
 const LegacyV1GatewayConfigSchema = z.object({
   version: z.literal(1),
   /** Retired setting: still accepted so older config files load, always normalized to compatibility. */
@@ -160,8 +144,12 @@ const CurrentGatewayConfigSchema = z.object({
   stateBaseDir: z.string().min(1).optional(),
   providers: z.record(ProviderIdSchema, ProviderConfigSchema).optional(),
   tools: ToolsConfigSchema.optional(),
+  /**
+   * Retired setting: the Gateway binds the provider the caller names, so there
+   * is nothing left to rank. Still accepted so older config files load.
+   */
   routing: z.object({
-    providerOrder: CurrentProviderOrderSchema.optional(),
+    providerOrder: z.array(ProviderIdSchema).optional(),
     costClasses: z.record(ProviderIdSchema, z.enum(["economy", "standard", "premium"])).optional()
   }).strict().optional(),
   sideEffects: z.object({
@@ -199,7 +187,6 @@ export interface NormalizedGatewayConfigV2 {
   stateBaseDir: string;
   providers: Record<ProviderId, GatewayProviderConfig>;
   tools: { experimental: string[]; allowlist: string[]; disabled: string[] };
-  routing: { providerOrder: ProviderId[]; costClasses: Record<ProviderId, CostClass> };
   access: {
     workspaceScope: "none" | "explicit_paths" | "workspace" | "workspace_plus";
     ambientConfig: "isolated" | "minimal" | "native";
@@ -259,6 +246,7 @@ export interface NormalizedGatewayConfigV1 extends Omit<NormalizedGatewayConfigV
   version: 1;
   /** Retained only to decode canonical bootstraps that were queued under v1. */
   artifactBaseDir: string;
+  routing: LegacyV1ExecutionConfigProjection["routing"];
   sideEffects: LegacySideEffects;
   legacyV1ExecutionProjection: LegacyV1ExecutionConfigProjection;
 }
@@ -302,9 +290,6 @@ function legacyV1MigrationError(input: Record<string, unknown>): Error {
   const routing = input.routing;
   if (routing && typeof routing === "object" && "primaryProvider" in routing) changes.push("remove routing.primaryProvider");
   if (routing && typeof routing === "object" && "offloadPolicy" in routing) changes.push("remove routing.offloadPolicy");
-  if (routing && typeof routing === "object" && hasIncompleteProviderOrder(routing)) {
-    changes.push("set routing.providerOrder to each provider exactly once; use providers.<id>.enabled to disable a provider");
-  }
   if ("access" in input) changes.push("remove access; supply access policy on each invocation");
   if ("network" in input) changes.push("remove network; supply network policy on each invocation");
   const sideEffects = input.sideEffects;
@@ -321,13 +306,6 @@ function legacyV1MigrationError(input: Record<string, unknown>): Error {
   if ("transport" in input) changes.push("remove transport; the Gateway serves stdio only");
   const next = changes.length > 0 ? ` ${changes.join("; ")}.` : " Review the v2 configuration reference.";
   return migrationError(`version 1 is no longer a public configuration version. Set version to 2.${next}`);
-}
-
-function hasIncompleteProviderOrder(routing: object): boolean {
-  if (!("providerOrder" in routing)) return false;
-  const providerOrder = (routing as { providerOrder?: unknown }).providerOrder;
-  return Array.isArray(providerOrder) &&
-    (providerOrder.length !== ProviderIdSchema.options.length || new Set(providerOrder).size !== providerOrder.length);
 }
 
 function removedV2FieldError(input: Record<string, unknown>): Error | undefined {
@@ -355,10 +333,7 @@ function removedV2FieldError(input: Record<string, unknown>): Error | undefined 
     return migrationError("routing.primaryProvider is unsupported. Use the provider argument on the invocation.");
   }
   if (routing && typeof routing === "object" && "offloadPolicy" in routing) {
-    return migrationError("routing.offloadPolicy is unsupported. Use routing.providerOrder and costClasses only.");
-  }
-  if (routing && typeof routing === "object" && hasIncompleteProviderOrder(routing)) {
-    return migrationError("routing.providerOrder must list every provider exactly once. Use providers.<id>.enabled to disable a provider; providerOrder only controls ranking.");
+    return migrationError("routing.offloadPolicy is unsupported. Every dispatch names its provider.");
   }
   if ("access" in input) {
     return migrationError("access is unsupported as gateway-wide configuration. Supply access policy on the invocation that needs it.");
@@ -448,6 +423,8 @@ function normalizeCommon(
     artifactBaseDir,
     stateBaseDir: expandHomePath(parsed.stateBaseDir ?? join(dirname(artifactBaseDir), "state")),
     routing: {
+      offloadPolicy: parsed.routing?.offloadPolicy ?? "disabled",
+      ...(parsed.routing?.primaryProvider === undefined ? {} : { primaryProvider: parsed.routing.primaryProvider }),
       providerOrder: parsed.routing?.providerOrder ?? [...ProviderIdSchema.options],
       costClasses: {
         claude: parsed.routing?.costClasses?.claude ?? "standard",
@@ -495,7 +472,7 @@ export function defaultGatewayConfig(): NormalizedGatewayConfigV2 {
 export function normalizeGatewayConfig(input: unknown): NormalizedGatewayConfigV2 {
   const parsed = parseGatewayConfig(input);
   const common = normalizeCommon(parsed);
-  const { artifactBaseDir: _legacyArtifactBaseDir, ...currentCommon } = common;
+  const { artifactBaseDir: _legacyArtifactBaseDir, routing: _retiredRouting, ...currentCommon } = common;
   return {
     version: 2,
     ...currentCommon,
@@ -540,19 +517,13 @@ export function normalizeQueuedV1GatewayConfig(input: unknown): NormalizedGatewa
     // v1 worker bootstraps are fingerprinted over this exact projection.
     surface: parsed.tools?.surface ?? "default" as const
   };
-  const legacyRouting: LegacyV1ExecutionConfigProjection["routing"] = {
-    ...(parsed.routing?.primaryProvider === undefined ? {} : { primaryProvider: parsed.routing.primaryProvider }),
-    offloadPolicy: parsed.routing?.offloadPolicy ?? "disabled",
-    providerOrder: common.routing.providerOrder,
-    costClasses: common.routing.costClasses
-  };
   const legacyV1ExecutionProjection: LegacyV1ExecutionConfigProjection = {
     version: 1,
     artifactBaseDir: common.artifactBaseDir,
     stateBaseDir: common.stateBaseDir,
     providers: legacyProviders,
     tools: legacyTools,
-    routing: legacyRouting,
+    routing: common.routing,
     context: {
       mode: parsed.context?.mode ?? "auto",
       budgetBytes: parsed.context?.budgetBytes ?? 262_144

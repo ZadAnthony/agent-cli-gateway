@@ -256,9 +256,8 @@ export class JobRepository {
     const job = this.store[JOB_STATE_ACCESS](({ database, transaction, nowIso }) => {
       let bound;
       try {
-        bound = transaction.bindRouteAndCreateJob({
-          routePlanStore: input.routePlanStore,
-          command: input.command,
+        bound = transaction.createBoundJob({
+          requestHash: input.requestHash,
           decision: input.decision,
           job: {
             ...(input.job.jobId ? { jobId: input.job.jobId } : {}),

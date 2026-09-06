@@ -145,7 +145,7 @@ describe("Stable Agent tools", () => {
     }, { executionService: { execute } as never });
 
     expect(execute).toHaveBeenCalledWith(expect.objectContaining({
-      route: { mode: "manual", provider: "codex", operationId: "codex.request" },
+      route: { provider: "codex", operationId: "codex.request" },
       modelPolicy: "provider_default",
       arguments: expect.objectContaining({ model: "o3" })
     }));
@@ -194,12 +194,11 @@ describe("Stable Agent tools", () => {
       provider: "agy",
       prompt: "complete this task",
       access: "full_access",
-      cwd: process.cwd(),
-      policy: { writableRoots: [process.cwd()] }
+      cwd: process.cwd()
     }, { executionService: { execute } as never });
 
     expect(execute).toHaveBeenCalledWith(expect.objectContaining({
-      route: { mode: "manual", provider: "agy", operationId: "agy.request" },
+      route: { provider: "agy", operationId: "agy.request" },
       policy: expect.objectContaining({
         sideEffect: "external_write",
         sideEffectPolicy: "allow_external",
@@ -225,8 +224,9 @@ describe("Stable Agent tools", () => {
   it.each([
     ["an Antigravity run", { provider: "agy", prompt: "complete this task" }],
     ["a Codex run", { provider: "codex", prompt: "complete this task" }]
-  ])("rejects public nativePermissions injection for %s", async (_case, input) => {
+  ])("rejects a raw policy object for %s", async (_case, input) => {
     const execute = vi.fn();
+    // access is the only public permission control; there is no policy escape hatch.
     const result = await callAgentTool("agent_run", {
       cwd: process.cwd(),
       ...input,
@@ -237,15 +237,11 @@ describe("Stable Agent tools", () => {
       }
     }, { executionService: { execute } as never });
 
-    expect(result.structuredContent).toMatchObject({
-      ok: false,
-      code: "unsupported_field",
-      message: expect.stringContaining('access: "full_access"')
-    });
+    expect(result.structuredContent).toMatchObject({ ok: false, code: "unsupported_field" });
     expect(execute).not.toHaveBeenCalled();
   });
 
-  it("preserves an explicit legacy read-only policy unless access is supplied", async () => {
+  it("applies the requested access to the normalized side-effect policy", async () => {
     const execute = vi.fn(async input => ({
       contractVersion: "1.0" as const,
       requestId: input.requestId,
@@ -260,14 +256,13 @@ describe("Stable Agent tools", () => {
       cwd: process.cwd(),
       provider: "claude",
       prompt: "inspect",
-      policy: { sideEffect: "read_only", sideEffectPolicy: "read_only" }
+      access: "read_only"
     }, { executionService: { execute } as never });
     await callAgentTool("agent_run", {
       cwd: process.cwd(),
       provider: "claude",
       prompt: "edit",
-      access: "workspace_write",
-      policy: { sideEffect: "read_only", sideEffectPolicy: "read_only" }
+      access: "workspace_write"
     }, { executionService: { execute } as never });
 
     expect(execute.mock.calls[0]?.[0]).toMatchObject({
@@ -278,12 +273,12 @@ describe("Stable Agent tools", () => {
     });
   });
 
-  it("returns canonical validation errors for invalid policy", async () => {
+  it("returns canonical validation errors for invalid input", async () => {
     const execute = vi.fn();
     const invalidPolicy = await callAgentTool("agent_run", {
       cwd: process.cwd(),
       provider: "codex",
-      prompt: "fixture", policy: { gatewayPersistenceMode: "bogus" }
+      prompt: "fixture", responseMode: "eventually"
     }, { executionService: { execute } as never });
 
     expect(invalidPolicy.structuredContent).toMatchObject({ ok: false, code: "unsupported_field" });
@@ -477,7 +472,6 @@ describe("Stable Agent tools", () => {
 
     expect(execute).toHaveBeenCalledWith(expect.objectContaining({
       policy: expect.objectContaining({
-        workspaceScope: "explicit_paths",
         sideEffect: "external_write",
         sideEffectPolicy: "allow_external",
         nativePermissions: "full_access",
@@ -560,13 +554,7 @@ describe("Stable Agent tools", () => {
       sessionId: session.gatewaySessionId,
       cwd: process.cwd(),
       effort: "max",
-      access: "read_only",
-      policy: {
-        workspaceScope: "workspace",
-        requiredSandboxStrength: "none",
-        writableRoots: [process.cwd()],
-        memory: "disabled"
-      }
+      access: "read_only"
     }, options);
 
     expect(execute.mock.calls[0]?.[0]).toMatchObject({
@@ -584,23 +572,22 @@ describe("Stable Agent tools", () => {
     });
     expect(execute.mock.calls[0]?.[0]).not.toHaveProperty("requestedModel");
     // No model on this turn, so the stored binding survives while the explicit
-    // effort, access and policy replace what the session recorded.
+    // effort and access replace what the session recorded.
     expect(execute.mock.calls[1]?.[0]).toMatchObject({
       modelPolicy: "exact",
       requestedModel: "stored-exact-model",
       effort: "max",
       policy: {
-        workspaceScope: "workspace",
-        requiredSandboxStrength: "none",
-        writableRoots: [process.cwd()],
-        memory: "disabled",
+        workspaceScope: "workspace_plus",
+        requiredSandboxStrength: "provider_policy",
+        writableRoots: [process.cwd(), "/tmp/stored-session-root"],
         sideEffect: "read_only",
         sideEffectPolicy: "read_only"
       }
     });
   });
 
-  it("requires recovery roots for legacy explicit-path workspace writes", async () => {
+  it("falls back from a legacy explicit-path scope that stored no writable roots", async () => {
     const execute = vi.fn(async input => ({
       contractVersion: "1.0" as const,
       requestId: input.requestId,
@@ -622,7 +609,9 @@ describe("Stable Agent tools", () => {
       sessionService: { requireContinuable: vi.fn(() => session) } as never
     };
 
-    const missingRoots = await callAgentTool("agent_continue", {
+    // The scope is unusable without its roots, so the turn keeps the requested
+    // access instead of rejecting a continuation the caller cannot repair.
+    await callAgentTool("agent_continue", {
       prompt: "continue",
       sessionId: session.gatewaySessionId,
       cwd: process.cwd()
@@ -633,35 +622,18 @@ describe("Stable Agent tools", () => {
       cwd: process.cwd(),
       access: "read_only"
     }, options);
-    await callAgentTool("agent_continue", {
-      prompt: "continue with recovered roots",
-      sessionId: session.gatewaySessionId,
-      cwd: process.cwd(),
-      policy: { writableRoots: [process.cwd()] }
-    }, options);
 
-    expect(missingRoots.structuredContent).toMatchObject({
-      ok: false,
-      code: "session_continuation_unavailable",
-      message: expect.stringMatching(/writable roots/u)
-    });
     expect(execute).toHaveBeenCalledTimes(2);
     expect(execute.mock.calls[0]?.[0]).toMatchObject({
       policy: {
-        workspaceScope: "explicit_paths",
-        writableRoots: [],
-        sideEffect: "read_only",
-        sideEffectPolicy: "read_only"
-      }
-    });
-    expect(execute.mock.calls[1]?.[0]).toMatchObject({
-      policy: {
-        workspaceScope: "explicit_paths",
         requiredSandboxStrength: "provider_policy",
-        writableRoots: [process.cwd()],
         sideEffect: "workspace_write",
         sideEffectPolicy: "allow_workspace"
       }
+    });
+    expect(execute.mock.calls[0]?.[0].policy.workspaceScope).not.toBe("explicit_paths");
+    expect(execute.mock.calls[1]?.[0]).toMatchObject({
+      policy: { sideEffect: "read_only", sideEffectPolicy: "read_only" }
     });
   });
 
@@ -812,7 +784,7 @@ describe("Stable Agent tools", () => {
     });
 
     expect(execute).toHaveBeenCalledWith(expect.objectContaining({
-      route: { mode: "manual", provider: "claude", operationId: "claude.resume_session" },
+      route: { provider: "claude", operationId: "claude.resume_session" },
       arguments: {
         prompt: "continue", cwd: process.cwd(), sessionId: "verified-native-session"
       },
@@ -847,7 +819,7 @@ describe("Stable Agent tools", () => {
     });
 
     expect(execute).toHaveBeenCalledWith(expect.objectContaining({
-      route: { mode: "manual", provider: "grok", operationId: "grok.resume_session" },
+      route: { provider: "grok", operationId: "grok.resume_session" },
       arguments: {
         prompt: "continue", cwd: process.cwd(), sessionId: "verified-grok-session"
       }
@@ -879,7 +851,7 @@ describe("Stable Agent tools", () => {
     });
 
     expect(execute).toHaveBeenCalledWith(expect.objectContaining({
-      route: { mode: "manual", provider: "agy", operationId: "agy.resume_session" },
+      route: { provider: "agy", operationId: "agy.resume_session" },
       arguments: {
         prompt: "continue", cwd: process.cwd(), conversation: "verified-native-conversation"
       }

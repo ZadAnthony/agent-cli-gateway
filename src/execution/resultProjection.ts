@@ -120,11 +120,11 @@ function assertClosedPublicSchema(schema: unknown, path = "$"): asserts schema i
 }
 
 function requestPublicSchema(operationId: string, args: unknown): Record<string, unknown> | undefined {
-  if (!isRecord(args) || !["claude.request", "claude.structured_request", "grok.request"].includes(operationId) ||
+  if (!isRecord(args) || !["claude.request", "claude.structured_request"].includes(operationId) ||
       typeof args.jsonSchema !== "string") return undefined;
   const schema = JSON.parse(args.jsonSchema) as unknown;
   assertClosedPublicSchema(schema);
-  if (operationId !== "grok.request" && schema.type !== "object") {
+  if (schema.type !== "object") {
     throw new Error("public structured output schema must describe an object");
   }
   return schema;

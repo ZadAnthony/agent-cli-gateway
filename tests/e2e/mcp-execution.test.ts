@@ -340,23 +340,14 @@ describe("MCP unified execution surface", () => {
       expect(driverPreparations).toBe(3);
       expect(providerExecutions).toBe(3);
       driftDiscoveryEvidence = false;
-      const ephemeral = await client.callTool({
+      // Persistence and sensitivity are not caller-selectable: the facade
+      // rejects them as unknown input before any job exists.
+      const retiredPolicy = await client.callTool({
         name: "agent_run",
         arguments: {
           prompt: "fixture-ephemeral", provider: "claude",
           cwd: process.cwd(), responseMode: "sync", idempotencyKey: "task17-ephemeral",
           policy: { gatewayPersistenceMode: "ephemeral" }
-        }
-      });
-      const sensitive = await client.callTool({
-        name: "agent_run",
-        arguments: {
-          prompt: "fixture-sensitive", provider: "claude",
-          cwd: process.cwd(), responseMode: "async", idempotencyKey: "task17-sensitive",
-          policy: {
-            sensitivity: "sensitive", acknowledgeSensitiveStorage: true,
-            acknowledgeProviderServiceRetention: true
-          }
         }
       });
       const unknownSession = await client.callTool({
@@ -366,11 +357,8 @@ describe("MCP unified execution surface", () => {
           sessionId: "verified-session", cwd: process.cwd(), idempotencyKey: "task17-continue"
         }
       });
-      expect(ephemeral.structuredContent).toMatchObject({
-        ok: false, code: "ephemeral_containment_unavailable", artifact: null
-      });
-      expect(sensitive.structuredContent).toMatchObject({
-        ok: false, code: "capability_gated", details: { reason: "sensitive_execution_gated" }, artifact: null
+      expect(retiredPolicy.structuredContent).toMatchObject({
+        ok: false, code: "unsupported_field", artifact: null
       });
       expect(unknownSession.structuredContent).toMatchObject({
         ok: false, code: "session_continuation_unavailable", artifact: null

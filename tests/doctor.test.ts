@@ -113,7 +113,6 @@ describe("doctor", () => {
         phase: "routing",
         code: "policy_denied",
         reason: "experimental_opt_in_required",
-        routeMode: "manual" as const,
         responseMode: "sync" as const
       };
       denials.record(input);

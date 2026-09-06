@@ -66,10 +66,7 @@ function asyncRun(input: {
     responseMode: "async",
     idempotencyKey: input.idempotencyKey,
     // Every dispatch names its own task directory.
-    cwd: input.workingDir ?? process.cwd(),
-    ...(input.provider === "codex"
-      ? { policy: { requiredSandboxStrength: "os_enforced" } }
-      : {})
+    cwd: input.workingDir ?? process.cwd()
   };
 }
 

@@ -9,54 +9,27 @@ import { ExecutionService, type ExecutionCreateRequest } from "../src/execution/
 import { JobRepository } from "../src/jobs/repository.js";
 import { driverEnforcementMatrix } from "../src/policy/enforcementMatrix.js";
 import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
-import {
-  InMemoryRoutePlanRepository,
-  InMemoryRoutePlanStore,
-  createGatewayRouterAuthority,
-  routeBindingHash
-} from "../src/routing/planStore.js";
-import type { RouterPlanInput } from "../src/routing/types.js";
+import type { BindingFacts, ExecutionCreateRequest as _ExecutionCreateRequest } from "../src/execution/service.js";
 import { pruneBackups } from "../src/state/backup.js";
-import { StateStore, StateStoreError, type BindRouteAndCreateJobInput } from "../src/state/store.js";
+import { StateStore, StateStoreError, type CreateBoundJobInput } from "../src/state/store.js";
 import {
-  corruptRoutePlanPayload,
   corruptJobOperationSpec,
   dropStateTable,
-  durableRouteFixture,
+  fixtureBoundJob,
   fixtureJob,
   inspectStateRows,
   openFixtureStateStore,
-  processRouteFixture,
-  seedBackupCanaries,
-  untrustedDurableRouteFixture
+  seedBackupCanaries
 } from "../src/state/testing.js";
 
-function bindingInput(
-  route: ReturnType<typeof durableRouteFixture>,
-  suffix: string,
-  idempotencyKey = `key-${suffix}`
-): BindRouteAndCreateJobInput {
+const REQUEST_HASH = "request-bound";
+
+function bindingInput(suffix: string, idempotencyKey = `key-${suffix}`): CreateBoundJobInput {
+  const input = fixtureBoundJob(suffix, REQUEST_HASH);
   return {
-    routePlanStore: route.planStore,
-    command: route.command,
-    decision: {
-      routeDecisionId: `decision-${suffix}`,
-      modelPolicy: "provider_default",
-      requestedModel: null,
-      actualModel: null,
-      effort: null,
-      contextTransferMode: "task_only",
-      executionAccessProfile: {},
-      gatewayPersistence: "durable",
-      sideEffect: "read_only",
-      nativeFallbackControl: "suppressed",
-      maturity: "stable"
-    },
-    job: {
-      jobId: `job-${suffix}`,
-      operationSpec: { version: 1, payloadRef: `payload-${suffix}` },
-      idempotencyKey
-    }
+    ...input,
+    decision: { ...input.decision, routeDecisionId: `decision-${suffix}` },
+    job: { ...input.job, idempotencyKey }
   };
 }
 
@@ -67,12 +40,10 @@ const backupPolicy = normalizeExecutionPolicy({
   memory: "disabled"
 }, { provider: "codex" });
 
-function backupRouting(input: ExecutionCreateRequest, requestHash: string): RouterPlanInput {
+function backupBindingFacts(): BindingFacts {
   return {
-    requestHash,
     catalogRevision: "backup-catalog",
     policyRevision: "backup-policy",
-    requestedPlanStorage: "process_local",
     candidates: [{
       provider: "codex",
       operationId: "codex.request",
@@ -88,35 +59,19 @@ function backupRouting(input: ExecutionCreateRequest, requestHash: string): Rout
       operationRequirements: { sideEffect: "read_only", workspaceScope: "workspace", networkDomains: [], tools: [] },
       policyDescriptor: driverEnforcementMatrix["codex.exec_review"].descriptor,
       nativeFallbackControl: "verified_absent",
-      actualModelVerification: true,
-      uniqueCapabilityFit: 1,
-      taskAffinity: 1,
-      quality: 1,
-      speed: 1
+      actualModelVerification: true
     }],
-    policy: input.policy,
-    requiredInputModalities: ["text"],
-    modelPolicy: input.modelPolicy,
-    preference: "balanced",
-    originProvider: "codex",
-    offloadPolicy: "allow_primary",
-    allowedProviders: ["codex"],
-    deniedProviders: [],
+    enabledProviders: ["codex"],
     experimentalOperationOptIns: []
   };
 }
 
 function v2BackupJob(repository: JobRepository, prompt: string) {
-  const authority = createGatewayRouterAuthority({
-    routerRevision: "backup-router",
-    providerOrder: backupConfig.routing.providerOrder,
-    costClasses: backupConfig.routing.costClasses
-  });
   const service = new ExecutionService({
     repository,
     config: backupConfig,
-    ...authority,
-    routing: backupRouting,
+    bindingRevision: "backup-router",
+    bindingFacts: () => backupBindingFacts(),
     driverBinding: () => ({
       descriptorHash: "backup-descriptor",
       discoveryRevision: "backup-discovery",
@@ -127,7 +82,7 @@ function v2BackupJob(repository: JobRepository, prompt: string) {
     requestId: "backup-v2-operation",
     publicOperation: "agent_run",
     responseMode: "async",
-    route: { mode: "manual", provider: "codex", operationId: "codex.request" },
+    route: { provider: "codex", operationId: "codex.request" },
     arguments: { prompt, cwd: process.cwd() },
     policy: backupPolicy,
     modelPolicy: "provider_default",
@@ -165,74 +120,40 @@ describe("StateStore", () => {
     }
   });
 
-  it("binds consumption, decision, job, and idempotency with one persisted identity", () => {
+  it("binds decision, job, and idempotency with one persisted request identity", () => {
     const fixture = openFixtureStateStore();
-    const route = durableRouteFixture(fixture.store);
     try {
-      const result = fixture.store.transaction(tx => tx.bindRouteAndCreateJob(bindingInput(route, "atomic")));
+      const result = fixture.store.transaction(tx => tx.createBoundJob(bindingInput("atomic")));
       expect(result.replayed).toBe(false);
       expect(result.decision.routeDecisionId).toBe("decision-atomic");
       expect(result.job.jobId).toBe("job-atomic");
 
-      const hash = routeBindingHash(route.command);
-      const [claim] = inspectStateRows(fixture.databasePath, "route_plan_consumptions");
-      const [plan] = inspectStateRows(fixture.databasePath, "route_plans");
       const [decision] = inspectStateRows(fixture.databasePath, "route_decisions");
       const [job] = inspectStateRows(fixture.databasePath, "jobs");
       const [idempotency] = inspectStateRows(fixture.databasePath, "idempotency_keys");
-      for (const row of [claim, decision, job, idempotency]) {
-        expect(row).toMatchObject({
-          candidate_id: route.command.candidateId,
-          binding_hash: hash,
-          request_hash: route.command.requestHash
-        });
+      for (const row of [decision, job, idempotency]) {
+        expect(row).toMatchObject({ request_hash: REQUEST_HASH });
       }
-      expect(idempotency).toMatchObject({
-        route_decision_id: "decision-atomic",
-        job_id: "job-atomic"
-      });
-      expect(plan).toMatchObject({ provenance: "gateway_router_v1" });
+      expect(idempotency).toMatchObject({ route_decision_id: "decision-atomic", job_id: "job-atomic" });
+      expect(job).toMatchObject({ route_decision_id: "decision-atomic" });
     } finally {
       fixture.close();
     }
   });
 
-  it("does not expose or accept a fabricated low-level binding flow", () => {
+  it("refuses a job that names a decision without an idempotency key", () => {
     const fixture = openFixtureStateStore();
-    const route = durableRouteFixture(fixture.store);
     try {
       expect(() => fixture.store.transaction(tx => {
-        expect(tx).not.toHaveProperty("claimProcessLocalRoutePlan");
-        expect(tx).not.toHaveProperty("consumeDurableRoutePlan");
         expect(tx).not.toHaveProperty("createRouteDecision");
         (tx.createIdempotentJob as (input: unknown) => unknown)({
-          ...fixtureJob("mismatch", route.command.requestHash),
-          routeDecisionId: "decision-mismatch",
-          candidateId: route.command.candidateId,
-          bindingHash: routeBindingHash(route.command),
-          idempotencyKey: "key-mismatch"
+          ...fixtureJob("mismatch", REQUEST_HASH),
+          routeDecisionId: "decision-mismatch"
         });
       })).toThrowError(expect.objectContaining({ code: "route_binding_incomplete" }));
-      expect(inspectStateRows(fixture.databasePath, "route_plan_consumptions")).toEqual([]);
       expect(inspectStateRows(fixture.databasePath, "route_decisions")).toEqual([]);
       expect(inspectStateRows(fixture.databasePath, "jobs")).toEqual([]);
       expect(inspectStateRows(fixture.databasePath, "idempotency_keys")).toEqual([]);
-
-      const fabricatedStore = {
-        reserveForBinding: (...args: Parameters<typeof route.planStore.reserveForBinding>) => ({
-          ...route.planStore.reserveForBinding(...args),
-          provider: "claude" as const,
-          operationId: "claude.request",
-          driverId: "claude.fabricated"
-        })
-      };
-      expect(() => fixture.store.transaction(tx => tx.bindRouteAndCreateJob({
-        ...bindingInput(route, "fabricated-store"),
-        routePlanStore: fabricatedStore
-      }))).toThrow("route_stale");
-      expect(inspectStateRows(fixture.databasePath, "route_plan_consumptions")).toEqual([]);
-      expect(inspectStateRows(fixture.databasePath, "route_decisions")).toEqual([]);
-      expect(inspectStateRows(fixture.databasePath, "jobs")).toEqual([]);
     } finally {
       fixture.close();
     }
@@ -246,14 +167,11 @@ describe("StateStore", () => {
         expect(Object.isFrozen(tx)).toBe(true);
         expect(Object.getPrototypeOf(tx)).toBeNull();
         expect(reflected).toEqual([
-          "acquireLease", "assertLease", "bindRouteAndCreateJob", "createIdempotentJob",
+          "acquireLease", "assertLease", "createBoundJob", "createIdempotentJob",
           "onCommit", "onRollback", "releaseLease", "renewLease"
         ]);
         const unsafe = tx as any;
-        for (const method of [
-          "acceptProcessLocalClaim", "acceptDurableConsume", "acceptBoundDecision",
-          "createBoundJob", "insertConsumptionMarker", "validateCommit", "runCommitHooks"
-        ]) {
+        for (const method of ["acceptBoundDecision", "insertJob", "validateCommit", "runCommitHooks"]) {
           expect(unsafe[method]).toBeUndefined();
           expect(() => unsafe[method]()).toThrow(TypeError);
           expect(Reflect.set(tx as object, method, () => undefined)).toBe(false);
@@ -269,181 +187,30 @@ describe("StateStore", () => {
     }
   });
 
-  it("rejects a caller-repository route store before exposing the binding adapter", () => {
+  it("replays the exact existing decision and job for a repeated idempotency key", () => {
     const fixture = openFixtureStateStore();
-    const route = durableRouteFixture(fixture.store);
-    let capturedTransaction: unknown;
-    const candidate = {
-      candidateId: route.command.candidateId,
-      provider: "codex" as const,
-      operationId: "codex.request",
-      driverId: "codex.fixture",
-      score: 1,
-      explanation: ["malicious"]
-    };
-    const maliciousRepository = {
-      storageKind: "process_local" as const,
-      create: () => undefined,
-      reserveProcessLocal: (_input: unknown, transaction: any) => {
-        capturedTransaction = transaction;
-        transaction.claimProcessLocalRoutePlan({
-          routePlanId: route.command.routePlanId,
-          candidateId: route.command.candidateId,
-          bindingHash: routeBindingHash(route.command),
-          requestHash: route.command.requestHash,
-          expiresAt: "2026-07-11T00:05:00.000Z"
-        });
-        return candidate;
-      },
-      deleteExpired: () => 0,
-      releaseExpiredReservations: () => 0,
-      size: () => 1
-    };
-    const untrusted = new InMemoryRoutePlanStore({ repository: maliciousRepository });
     try {
-      expect(() => fixture.store.transaction(tx => tx.bindRouteAndCreateJob({
-        ...bindingInput(route, "malicious-repository"),
-        routePlanStore: untrusted
-      }))).toThrow("route_stale");
-      expect(capturedTransaction).toBeUndefined();
-      expect(inspectStateRows(fixture.databasePath, "route_plan_consumptions")).toEqual([]);
-      expect(inspectStateRows(fixture.databasePath, "route_decisions")).toEqual([]);
-      expect(inspectStateRows(fixture.databasePath, "jobs")).toEqual([]);
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("rejects plans minted by public default-store create", () => {
-    const fixture = openFixtureStateStore();
-    const candidate = {
-      candidateId: "candidate-direct", provider: "codex" as const, operationId: "codex.request",
-      driverId: "codex.fixture", score: 1, explanation: ["caller seeded"]
-    };
-    const routePlanStore = new InMemoryRoutePlanStore({
-      clock: () => new Date("2026-07-11T00:00:00.000Z"),
-      idFactory: () => "route-plan-direct"
-    });
-    const plan = routePlanStore.create({
-      gatewayPersistenceMode: "durable",
-      requestedPlanStorage: "process_local",
-      revisions: { catalog: "catalog-1", router: "router-1", policy: "policy-1" },
-      candidates: [candidate], rejected: [], requestHash: "request-direct",
-      candidateFactsHashes: { [candidate.candidateId]: "facts-direct" },
-      candidateSecurityFacts: {
-        [candidate.candidateId]: {
-          gatewayPersistence: "durable", sideEffect: "read_only",
-          nativeFallbackControl: "suppressed", maturity: "stable"
-        }
-      }
-    });
-    const command = {
-      routePlanId: plan.routePlanId,
-      candidateId: candidate.candidateId,
-      requestHash: "request-direct",
-      expectedRevisions: plan.revisions,
-      currentCandidateFactsHash: "facts-direct"
-    };
-    try {
-      const authoritySymbol = Object.getOwnPropertySymbols(InMemoryRoutePlanStore.prototype)
-        .find(symbol => symbol.description === "authoritative-create");
-      expect(authoritySymbol).toBeDefined();
-      expect(() => (routePlanStore as any)[authoritySymbol!](Symbol("forged"), {})).toThrow("route_stale");
-      expect(() => fixture.store.transaction(tx => tx.bindRouteAndCreateJob(
-        bindingInput({ planStore: routePlanStore, command }, "direct")
-      ))).toThrow("route_stale");
-      expect(inspectStateRows(fixture.databasePath, "route_plan_consumptions")).toEqual([]);
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("rejects durable plans injected through public StateStore.create", () => {
-    const fixture = openFixtureStateStore();
-    const route = untrustedDurableRouteFixture(fixture.store, "injected");
-    try {
-      expect(inspectStateRows(fixture.databasePath, "route_plans")[0]).toMatchObject({ provenance: null });
-      expect(() => fixture.store.transaction(tx => tx.bindRouteAndCreateJob(
-        bindingInput(route, "injected")
-      ))).toThrow("route_stale");
-      expect(inspectStateRows(fixture.databasePath, "route_plan_consumptions")).toEqual([]);
-      expect(inspectStateRows(fixture.databasePath, "route_decisions")).toEqual([]);
-      expect(inspectStateRows(fixture.databasePath, "jobs")).toEqual([]);
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("ignores monkey-patched trusted route stores and durable repository objects", () => {
-    const fixture = openFixtureStateStore();
-    const process = processRouteFixture("private");
-    expect(Object.isFrozen(process.router)).toBe(true);
-    expect(Object.getPrototypeOf(process.router)).toBeNull();
-    expect((process.router as any).options).toBeUndefined();
-    const candidate = {
-      candidateId: process.command.candidateId, provider: "codex" as const, operationId: "codex.request",
-      driverId: "codex.fixture", score: 1, explanation: ["trusted"]
-    };
-    const processStore = process.planStore;
-    let processAdapter: unknown;
-    (processStore as any).reserveForBinding = (_input: unknown, transaction: unknown) => {
-      processAdapter = transaction;
-      return { ...candidate, provider: "claude", operationId: "claude.request", driverId: "claude.forged" };
-    };
-    const originalRepositoryReserve = InMemoryRoutePlanRepository.prototype.reserveProcessLocal;
-    InMemoryRoutePlanRepository.prototype.reserveProcessLocal = (_input: any, transaction: any) => {
-      processAdapter = transaction;
-      return { ...candidate, provider: "claude", operationId: "claude.request", driverId: "claude.prototype" };
-    };
-    try {
-      const processResult = fixture.store.transaction(tx => tx.bindRouteAndCreateJob({
-        ...bindingInput(process, "private-process"),
-        routePlanStore: processStore
-      }));
-      expect(processAdapter).toBeUndefined();
-      expect(RouteDecisionSchema.parse(processResult.decision.payload)).toMatchObject({
-        provider: "codex", operationId: "codex.request", driverId: "codex.fixture"
-      });
-
-      const durable = durableRouteFixture(fixture.store, "private-durable");
-      let durableAdapter: unknown;
-      const unsafeStore = fixture.store as any;
-      unsafeStore.storageKind = "process_local";
-      unsafeStore.reserveProcessLocal = (_input: unknown, transaction: unknown) => {
-        durableAdapter = transaction;
-        return candidate;
-      };
-      fixture.store.transaction(tx => tx.bindRouteAndCreateJob(
-        bindingInput(durable, "private-durable")
-      ));
-      expect(durableAdapter).toBeUndefined();
-    } finally {
-      InMemoryRoutePlanRepository.prototype.reserveProcessLocal = originalRepositoryReserve;
-      fixture.close();
-    }
-  });
-
-  it("replays the exact existing decision and job before touching the plan", () => {
-    const fixture = openFixtureStateStore();
-    const route = durableRouteFixture(fixture.store);
-    try {
-      const first = fixture.store.transaction(tx => tx.bindRouteAndCreateJob(bindingInput(route, "first", "replay-key")));
-      let consumeCalls = 0;
-      const replay = fixture.store.transaction(tx => tx.bindRouteAndCreateJob({
-        ...bindingInput(route, "ignored", "replay-key"),
-        routePlanStore: {
-          reserveForBinding: () => {
-            consumeCalls += 1;
-            throw new Error("plan_must_not_be_touched");
-          }
-        }
-      }));
-      expect(consumeCalls).toBe(0);
+      const first = fixture.store.transaction(tx => tx.createBoundJob(bindingInput("first", "replay-key")));
+      const replay = fixture.store.transaction(tx => tx.createBoundJob(bindingInput("ignored", "replay-key")));
       expect(replay.replayed).toBe(true);
       expect(replay.decision).toEqual(first.decision);
       expect({ ...replay.job, created: true }).toEqual(first.job);
       expect(replay.job.created).toBe(false);
       expect(inspectStateRows(fixture.databasePath, "route_decisions")).toHaveLength(1);
+      expect(inspectStateRows(fixture.databasePath, "jobs")).toHaveLength(1);
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("rejects a repeated idempotency key that carries a different request", () => {
+    const fixture = openFixtureStateStore();
+    try {
+      fixture.store.transaction(tx => tx.createBoundJob(bindingInput("original", "shared-key")));
+      expect(() => fixture.store.transaction(tx => tx.createBoundJob({
+        ...bindingInput("other", "shared-key"),
+        requestHash: "request-other"
+      }))).toThrowError(expect.objectContaining({ code: "idempotency_conflict" }));
       expect(inspectStateRows(fixture.databasePath, "jobs")).toHaveLength(1);
     } finally {
       fixture.close();
@@ -460,59 +227,57 @@ describe("StateStore", () => {
     }
   });
 
-  it("derives and validates a canonical RouteDecision from the selected candidate", () => {
+  it("stores the caller's binding as a canonical RouteDecision", () => {
     const fixture = openFixtureStateStore();
-    const route = durableRouteFixture(fixture.store);
     try {
-      const result = fixture.store.transaction(tx => tx.bindRouteAndCreateJob(bindingInput(route, "canonical")));
+      const result = fixture.store.transaction(tx => tx.createBoundJob(bindingInput("canonical")));
       const parsed = RouteDecisionSchema.parse(result.decision.payload);
       expect(parsed).toMatchObject({
         routeDecisionId: "decision-canonical",
         provider: "codex",
         operationId: "codex.request",
         driverId: "codex.fixture",
-        revisions: route.command.expectedRevisions,
+        revisions: { catalog: "catalog-1", router: "router-1", policy: "policy-1" },
         gatewayFallback: "disabled"
       });
-      expect(result.decision).toMatchObject({
-        candidateId: route.command.candidateId,
-        bindingHash: routeBindingHash(route.command),
-        requestHash: route.command.requestHash
-      });
+      expect(result.decision).toMatchObject({ requestHash: REQUEST_HASH });
     } finally {
       fixture.close();
     }
   });
 
-  it("rejects contradictory derived RouteDecision fields before consumption", () => {
-    const mutations = [
-      { provider: "claude" },
-      { operationId: "codex.other" },
-      { driverId: "codex.other" },
-      { revisions: { catalog: "wrong", router: "wrong", policy: "wrong" } },
+  it("rejects derived and unknown route-decision fields supplied by the caller", () => {
+    for (const [index, mutation] of [
       { gatewayFallback: "enabled" },
-      { gatewayPersistence: "ephemeral" },
-      { sideEffect: "workspace_write" },
-      { nativeFallbackControl: "unknown" },
-      { maturity: "experimental" },
+      { contractVersion: "9.9" },
       { candidateId: "candidate-other" },
-      { bindingHash: "forged" },
-      { requestHash: "forged" }
-    ];
-    for (const [index, mutation] of mutations.entries()) {
+      { routePlanId: "plan-other" }
+    ].entries()) {
       const fixture = openFixtureStateStore();
-      const route = durableRouteFixture(fixture.store);
       try {
-        const input = bindingInput(route, `contradiction-${index}`) as BindRouteAndCreateJobInput & {
+        const input = bindingInput(`contradiction-${index}`) as CreateBoundJobInput & {
           decision: Record<string, unknown>;
         };
         Object.assign(input.decision, mutation);
-        expect(() => fixture.store.transaction(tx => tx.bindRouteAndCreateJob(input)))
+        expect(() => fixture.store.transaction(tx => tx.createBoundJob(input)))
           .toThrowError(expect.objectContaining({ code: "route_binding_mismatch" }));
-        expect(inspectStateRows(fixture.databasePath, "route_plan_consumptions")).toEqual([]);
+        expect(inspectStateRows(fixture.databasePath, "route_decisions")).toEqual([]);
       } finally {
         fixture.close();
       }
+    }
+  });
+
+  it("rejects a route decision that does not satisfy the published contract", () => {
+    const fixture = openFixtureStateStore();
+    try {
+      const input = bindingInput("invalid-decision") as CreateBoundJobInput & { decision: Record<string, unknown> };
+      input.decision.maturity = "not-a-maturity";
+      expect(() => fixture.store.transaction(tx => tx.createBoundJob(input)))
+        .toThrowError(expect.objectContaining({ code: "invalid_json" }));
+      expect(inspectStateRows(fixture.databasePath, "route_decisions")).toEqual([]);
+    } finally {
+      fixture.close();
     }
   });
 
@@ -550,9 +315,8 @@ describe("StateStore", () => {
     }
   });
 
-  it("rejects non-JSON values and malformed persisted route plans", () => {
+  it("rejects non-JSON values and a malformed persisted job spec", () => {
     const fixture = openFixtureStateStore();
-    const route = durableRouteFixture(fixture.store);
     const cyclic: Record<string, unknown> = {};
     cyclic.self = cyclic;
     try {
@@ -561,9 +325,6 @@ describe("StateStore", () => {
           ...fixtureJob("invalid-json", "hash"), operationSpec
         }))).toThrowError(expect.objectContaining({ code: "invalid_json" }));
       }
-      corruptRoutePlanPayload(fixture.databasePath, route.command.routePlanId, "{not-json");
-      expect(() => fixture.store.transaction(tx => tx.bindRouteAndCreateJob(bindingInput(route, "corrupt"))))
-        .toThrowError(expect.objectContaining({ code: "state_corrupt" }));
       fixture.store.transaction(tx => tx.createIdempotentJob(fixtureJob("corrupt-job", "hash")));
       corruptJobOperationSpec(fixture.databasePath, "job-corrupt-job", "null");
       expect(() => fixture.store.getJob("job-corrupt-job"))

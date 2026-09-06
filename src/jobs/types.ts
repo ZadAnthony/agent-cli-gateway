@@ -1,5 +1,5 @@
 import type { ProviderId } from "../types.js";
-import type { BindRouteAndCreateJobInput } from "../state/store.js";
+import type { CreateBoundJobInput } from "../state/store.js";
 import type { CONTRACT_VERSION } from "../contracts/index.js";
 import type { CURRENT_SCHEMA_VERSION } from "../state/schema.js";
 import type { OPERATION_SPEC_VERSION } from "./runtimeRevisions.js";
@@ -103,7 +103,7 @@ export interface DurableJobRequest {
   jobId?: string;
 }
 
-export interface BoundDurableJobRequest extends Omit<BindRouteAndCreateJobInput, "job"> {
+export interface BoundDurableJobRequest extends Omit<CreateBoundJobInput, "job"> {
   job: DurableJobRequest & { idempotencyKey: string };
 }
 

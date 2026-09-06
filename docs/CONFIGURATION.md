@@ -29,9 +29,8 @@ Remove `providers.<id>.driver`, `routing.primaryProvider`,
 routing with `trusted_workspace` or `disabled`. V2 now accepts optional
 `providers.<id>.model` and `providers.<id>.effort` defaults for fresh compact
 selected-provider sessions; they do not rewrite an existing session. Execution
-access, network, side effects, and persistence remain invocation preferences. A v2
-`routing.providerOrder`, when supplied, must list all four providers exactly
-once; use `providers.<id>.enabled` to control availability. The explicit v0 migration envelope
+access, network, side effects, and persistence remain invocation preferences.
+The explicit v0 migration envelope
 is `{"version":0,"config":{...v0 fields...}}`; it is accepted only when its
 fields map without ambiguity. A v0 `tools.enabled` requires the same manual
 split before moving to v2.
@@ -52,7 +51,7 @@ split before moving to v2.
 - `tools.experimental`: exact normalized capability operation ids. It only opts experimental operations into registration; it never becomes an allowlist for normal MCP facades. Gated capabilities remain non-executable.
 - `tools.allowlist`: exact MCP facade names. It defaults to empty (unrestricted). A non-empty array is an explicit global public-tool allowlist.
 - `tools.disabled`: exact MCP facade names only. It defaults to empty and denial wins over `allowlist`; it does not accept operation ids.
-- `routing.providerOrder` defaults to all providers. If supplied, it must be a unique complete ordering of `claude`, `codex`, `grok`, and `agy`; it controls ranking only, not provider availability. `routing.costClasses` values are `economy`, `standard` (default), or `premium` and feed route scoring.
+- `routing`: retired. Every dispatch names its provider, so there is nothing left to rank. `routing.providerOrder` and `routing.costClasses` are still accepted so older files keep loading, and ignored. Use `providers.<id>.enabled` to control provider availability.
 - `sideEffects.hostPrivilegedRouting`: `trusted_workspace` (default) or `disabled`.
 - Execution access, network egress, side effects, and `gatewayPersistenceMode` are invocation-scoped policy inputs. They are intentionally not Gateway-wide v2 settings because different request, job, agent, and semantic calls have distinct policy contracts.
 
@@ -75,15 +74,14 @@ is inherited when continuation omits `access`; explicit `read_only` or
 option does not edit the provider's global settings.
 
 `agent_continue` inherits the session's side-effect access, workspace scope,
-sandbox requirement, and writable roots. Explicit `policy` fields or `access`
-override those defaults. Older explicit-path sessions without stored roots need
-their original `policy.writableRoots` supplied before another write turn.
-Other advanced policy fields apply to the current
-invocation. In particular, `memory` controls use of existing context during
-this turn: requesting continuation selects session-only memory for Claude,
-Codex, and Grok, while Antigravity uses its native default. It does not inherit
-the first turn's `memory: "disabled"`; an explicit `policy.memory` still takes
-precedence. Provider-local retention is a separate persistence policy.
+sandbox requirement, and writable roots; `access` overrides the side effect for
+this turn. An older explicit-path session that stored no writable roots falls
+back to the requested access scope instead of failing.
+
+`access` is the only permission control on the public surface. Memory follows
+the same rule automatically: a continuation selects session-only memory for
+Claude, Codex, and Grok, while Antigravity uses its native default. Provider-local
+retention is a separate persistence policy the Gateway manages itself.
 
 ### Model and effort selection
 

@@ -68,10 +68,6 @@ export function executionConfigProjection(config: NormalizedGatewayConfig): Reco
       binary: value.binary
     }])),
     tools: config.tools,
-    routing: {
-      providerOrder: config.routing.providerOrder,
-      costClasses: config.routing.costClasses
-    },
     sideEffects: { hostPrivilegedRouting: config.sideEffects.hostPrivilegedRouting },
     timeouts: config.timeouts,
     output: config.output
@@ -99,21 +95,24 @@ export function internalWorkerStatePath(value: string): string {
 }
 
 export function computeJobPolicyRevision(config: NormalizedGatewayConfig): string {
-  const routing = config.version === 1
-    ? {
-        ...config.legacyV1ExecutionProjection.routing,
-        // Historic v1 policy canonicalization included this default even when
-        // execution projection omitted an unset optional field.
-        primaryProvider: config.legacyV1ExecutionProjection.routing.primaryProvider ?? null
-      }
-    : config.routing;
   return fingerprint({
     revision: POLICY_REVISION_SEED,
     access: config.access,
     network: config.network,
     sideEffects: config.sideEffects,
     persistence: config.persistence,
-    routing
+    // Frozen v1 wire term: queued v1 worker bootstraps are fingerprinted over
+    // this exact projection. v2 no longer ranks providers, so it has no term.
+    ...(config.version === 1
+      ? {
+          routing: {
+            ...config.legacyV1ExecutionProjection.routing,
+            // Historic v1 policy canonicalization included this default even when
+            // execution projection omitted an unset optional field.
+            primaryProvider: config.legacyV1ExecutionProjection.routing.primaryProvider ?? null
+          }
+        }
+      : {})
   });
 }
 

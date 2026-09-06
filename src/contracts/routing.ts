@@ -2,7 +2,6 @@ import { z } from "zod";
 
 import {
   ContractVersionSchema,
-  GatewayPersistenceModeSchema,
   GatewayPersistenceSchema,
   MaturitySchema,
   ProviderIdSchema,
@@ -14,34 +13,6 @@ export const RouteRevisionsSchema = z.object({
   router: z.string().min(1),
   policy: z.string().min(1)
 });
-
-export const RouteCandidateSchema = z.object({
-  candidateId: z.string().min(1),
-  provider: ProviderIdSchema,
-  operationId: z.string().min(1),
-  driverId: z.string().min(1),
-  score: z.number(),
-  explanation: z.array(z.string().min(1)).default([])
-});
-
-export const RouteRejectionSchema = z.object({
-  provider: ProviderIdSchema.optional(),
-  operationId: z.string().min(1).optional(),
-  code: z.string().min(1),
-  message: z.string().min(1)
-});
-
-export const RoutePlanSchema = z.object({
-  contractVersion: ContractVersionSchema,
-  routePlanId: z.string().min(1),
-  gatewayPersistenceMode: GatewayPersistenceModeSchema,
-  planStorage: z.enum(["process_local", "durable"]),
-  createdAt: z.string().datetime(),
-  expiresAt: z.string().datetime(),
-  revisions: RouteRevisionsSchema,
-  candidates: z.array(RouteCandidateSchema),
-  rejected: z.array(RouteRejectionSchema)
-}).strict();
 
 export const ModelPolicySchema = z.enum(["exact", "provider_default"]);
 export const ContextTransferModeSchema = z.enum(["task_only", "scoped", "handoff"]);
@@ -69,9 +40,6 @@ export const RouteDecisionSchema = z.object({
 });
 
 export type RouteRevisions = z.infer<typeof RouteRevisionsSchema>;
-export type RouteCandidate = z.infer<typeof RouteCandidateSchema>;
-export type RouteRejection = z.infer<typeof RouteRejectionSchema>;
-export type RoutePlan = z.infer<typeof RoutePlanSchema>;
 export type ModelPolicy = z.infer<typeof ModelPolicySchema>;
 export type ContextTransferMode = z.infer<typeof ContextTransferModeSchema>;
 export type RouteDecision = z.infer<typeof RouteDecisionSchema>;

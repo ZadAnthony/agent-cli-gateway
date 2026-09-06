@@ -1,4 +1,3 @@
-import Ajv from "ajv";
 
 import { ProtocolError } from "../../../protocol/framing.js";
 import {
@@ -43,17 +42,8 @@ export class GrokDriverError extends Error {
 
 export interface GrokNormalizeOptions extends JsonValueParseOptions {
   operationId: string;
-  structuredSchema?: unknown;
-  validatedSchema?: GrokValidatedSchema;
   observedAt?: string;
   knownSecrets?: readonly string[];
-}
-
-export interface GrokValidatedSchema {
-  readonly schema: unknown;
-  readonly serialized: string;
-  readonly bytes: number;
-  validate(value: unknown): unknown;
 }
 
 export interface GrokObservedToolInvocation {
@@ -78,26 +68,16 @@ export interface GrokNormalizedOutput {
 
 type PlainRecord = Record<string, unknown>;
 
-const AjvConstructor = Ajv as unknown as new (options: { allErrors: boolean; strict: boolean }) => {
-  compile(schema: object): (input: unknown) => boolean;
-};
 const MAX_IDENTITY_LENGTH = 512;
 const MAX_MODEL_LENGTH = 256;
-const SAFE_SCHEMA_FIELDS = new Set([
-  "$schema", "type", "additionalProperties", "properties", "required", "items", "enum", "const",
-  "minimum", "maximum", "minLength", "maxLength", "description", "title", "minItems", "maxItems"
-]);
-const PRIVATE_KEY = /(?:analysis|credential|secret|token|thought|reasoning|private|stdout|stderr|usage|cost|environment|argv)/iu;
 const AUTH_OR_RAW_KEY = /^(?:auth(?:entication)?|raw|command)(?:_|$)/iu;
 const DANGEROUS_KEYS = new Set(["__proto__", "prototype", "constructor"]);
-const TYPES = new Set(["object", "array", "string", "number", "integer", "boolean", "null"]);
 const OPERATIONS = new Set([
   "grok.auth_status", "grok.model_catalog", "grok.request", "grok.stream",
   "grok.structured_request", "grok.exact_model", "grok.resume_session",
   "grok.continue_session", "grok.capture_session", "grok.fork_session",
   "grok.workspace", "grok.web_search", "grok.acp_driver", "grok.x_search"
 ]);
-const DEFAULT_MAX_SCHEMA_BYTES = 64 * 1024;
 const HASH = /^[a-f0-9]{64}$/u;
 const ENVELOPE_FIELDS = Object.freeze({
   assistant: Object.freeze(["type", "text", "sessionId", "actualModel"]),
@@ -165,88 +145,6 @@ function identity(current: string | undefined, candidate: string | undefined, fi
   return candidate;
 }
 
-function assertSafeSchema(value: unknown, path = "$", depth = 0): asserts value is PlainRecord {
-  if (depth > 64) return fail("structured_output_invalid", "structured schema exceeded its depth cap");
-  const schema = plain(value, "structured schema", "structured_output_invalid");
-  if (Object.keys(schema).some(key => !SAFE_SCHEMA_FIELDS.has(key))) {
-    return fail("structured_output_invalid", `structured schema contains an unsupported field at ${path}`);
-  }
-  const type = own(schema, "type");
-  if (typeof type !== "string" || !TYPES.has(type)) {
-    return fail("structured_output_invalid", "structured schema requires one supported explicit type");
-  }
-  if (type === "object") {
-    if (own(schema, "additionalProperties") !== false) {
-      return fail("structured_output_invalid", `structured object schema must be closed at ${path}`);
-    }
-    const properties = plain(own(schema, "properties"), "structured schema properties", "structured_output_invalid");
-    for (const [key, child] of Object.entries(properties)) {
-      if (PRIVATE_KEY.test(key) || AUTH_OR_RAW_KEY.test(key) || DANGEROUS_KEYS.has(key)) {
-        return fail("structured_output_invalid", `structured schema contains a private field at ${path}`);
-      }
-      assertSafeSchema(child, `${path}.${key}`, depth + 1);
-    }
-    const required = own(schema, "required");
-    if (required !== undefined && (!Array.isArray(required) ||
-        required.some(key => typeof key !== "string" || !Object.hasOwn(properties, key)))) {
-      return fail("structured_output_invalid", `structured schema required fields are invalid at ${path}`);
-    }
-  } else if (type === "array") {
-    if (own(schema, "items") === undefined) return fail("structured_output_invalid", `structured array schema has no items at ${path}`);
-    assertSafeSchema(own(schema, "items"), `${path}[]`, depth + 1);
-  }
-  try { assertJsonValue(schema); }
-  catch { return fail("structured_output_invalid", "structured schema is not JSON-safe"); }
-}
-
-function project(value: unknown, schema: PlainRecord): unknown {
-  if (schema.type === "object") {
-    const source = plain(value, "structured output", "structured_output_invalid");
-    const properties = schema.properties as PlainRecord;
-    const output = Object.create(null) as PlainRecord;
-    for (const [key, child] of Object.entries(properties)) {
-      if (!Object.hasOwn(source, key)) continue;
-      output[key] = project(own(source, key), child as PlainRecord);
-    }
-    return output;
-  }
-  if (schema.type === "array") {
-    if (!Array.isArray(value)) return fail("structured_output_invalid", "structured output is not an array");
-    return value.map(item => project(item, schema.items as PlainRecord));
-  }
-  return value;
-}
-
-export function compileGrokStructuredSchema(
-  value: unknown,
-  maxBytes: number = DEFAULT_MAX_SCHEMA_BYTES
-): GrokValidatedSchema {
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) return fail("structured_output_invalid", "structured schema byte cap is invalid");
-  let schemaValue: unknown;
-  try { schemaValue = structuredClone(value); }
-  catch { return fail("structured_output_invalid", "structured schema is not cloneable JSON data"); }
-  assertSafeSchema(schemaValue);
-  let serialized: string;
-  try { serialized = JSON.stringify(schemaValue); }
-  catch { return fail("structured_output_invalid", "structured schema is not serializable"); }
-  const bytes = Buffer.byteLength(serialized, "utf8");
-  if (bytes > maxBytes) return fail("structured_output_invalid", "structured schema exceeded its byte cap");
-  let validate: (input: unknown) => boolean;
-  try { validate = new AjvConstructor({ allErrors: true, strict: false }).compile(schemaValue); }
-  catch { return fail("structured_output_invalid", "structured schema could not be compiled"); }
-  const schema = deepFreeze(schemaValue);
-  return Object.freeze({
-    schema,
-    serialized,
-    bytes,
-    validate(input: unknown): unknown {
-      const projected = project(input, schema as PlainRecord);
-      if (!validate(projected)) return fail("structured_output_invalid", "provider output did not match the promised schema");
-      return projected;
-    }
-  });
-}
-
 function publicEvent(kind: DriverEvent["kind"], timestamp: string, payload: PlainRecord): DriverEvent {
   return Object.freeze({ kind, observedAt: timestamp, payload: Object.freeze(payload) });
 }
@@ -273,16 +171,8 @@ export function normalizeGrokValues(values: readonly unknown[], options: GrokNor
   const observedTools: GrokObservedToolInvocation[] = [];
   let actualModel: string | undefined;
   let nativeSessionId: string | undefined;
-  let structuredValue: unknown;
   let terminalText: string | undefined;
   let terminal = false;
-
-  if (options.structuredSchema !== undefined && options.validatedSchema !== undefined) {
-    return fail("structured_output_invalid", "structured schema was supplied twice");
-  }
-  const validatedSchema = options.validatedSchema ?? (
-    options.structuredSchema === undefined ? undefined : compileGrokStructuredSchema(options.structuredSchema)
-  );
 
   for (const value of values) {
     if (terminal) return fail("protocol_incompatible", "provider emitted data after its terminal result");
@@ -345,22 +235,13 @@ export function normalizeGrokValues(values: readonly unknown[], options: GrokNor
     }
     if (type === "result") {
       terminal = true;
-      structuredValue = own(frame, "structuredOutput");
       events.push(publicEvent("completed", timestamp, { state: "succeeded" }));
     }
   }
 
   if (!terminal) return fail("protocol_incompatible", "provider output has no terminal result");
-  const structuredRequired = options.operationId === "grok.structured_request" || options.operationId === "grok.x_search";
-  let structured: unknown;
-  if (validatedSchema !== undefined && structuredValue !== undefined) {
-    structured = redactKnownSecrets(validatedSchema.validate(structuredValue), secrets);
-  } else if (structuredRequired) {
-    return fail("structured_output_invalid", "promised structured output is missing");
-  }
   return Object.freeze({
     ...(terminalText !== undefined ? { text: terminalText } : textParts.length === 0 ? {} : { text: textParts.join("") }),
-    ...(structured === undefined ? {} : { structured }),
     ...(actualModel === undefined ? {} : { actualModel }),
     ...(nativeSessionId === undefined ? {} : { nativeSessionId }),
     observedTools: Object.freeze(observedTools),

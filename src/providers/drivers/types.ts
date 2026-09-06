@@ -3,7 +3,7 @@ import type { DiscoveryFingerprints, DiscoverySnapshot } from "../../discovery/t
 import type { PublicJobEventKind } from "../../events/types.js";
 import type { OperationSpec } from "../../jobs/types.js";
 import type { DriverPolicyDescriptor, NormalizedExecutionPolicy } from "../../policy/types.js";
-import type { NativeFallbackControl } from "../../routing/types.js";
+import type { NativeFallbackControl } from "../../execution/eligibility.js";
 import type { PreparedCommand, ProviderWarning } from "../../types.js";
 import type { InvocationProcessHost } from "../../process/invocationProcessHost.js";
 

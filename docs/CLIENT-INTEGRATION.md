@@ -346,7 +346,7 @@ printf '%s\n' 'Search X for recent posts about bitcoin and summarize the top 5.'
 
 ## Safety Defaults
 
-- Exact Codex policy is route-owned and may use the accepted provider policy;
+- Exact Codex policy is binding-owned and may use the accepted provider policy;
   the Gateway does not describe every Codex path as OS-sandboxed.
 - Antigravity requests are host-privileged. The Gateway rejects the unverified
   `sandbox` input and never emits Antigravity's `--sandbox` flag.

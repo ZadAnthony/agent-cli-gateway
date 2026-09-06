@@ -5,7 +5,7 @@ import { JobRepository } from "../src/jobs/repository.js";
 import type { OperationSpec } from "../src/jobs/types.js";
 import { JOB_STATE_ACCESS } from "../src/state/store.js";
 import {
-  durableRouteFixture,
+  fixtureRouteDecision,
   inspectStateRows,
   openFixtureStateStore
 } from "../src/state/testing.js";
@@ -339,33 +339,20 @@ describe("JobRepository durable state machine", () => {
     }
   });
 
-  it("atomically consumes an authoritative route and commits decision, payload, idempotency, and dispatch intent", () => {
+  it("atomically commits decision, payload, idempotency, and dispatch intent", () => {
     const fixture = openFixtureStateStore();
-    const route = durableRouteFixture(fixture.store, "task10-create");
     try {
       const repository = new JobRepository(fixture.store);
-      const request = operation("atomic", { requestHash: route.command.requestHash });
+      const request = operation("atomic");
       const job = repository.createBound({
-        routePlanStore: route.planStore,
-        command: route.command,
-        decision: {
-          routeDecisionId: request.operationSpec.routeDecisionId,
-          modelPolicy: "provider_default",
-          requestedModel: null,
-          actualModel: null,
-          effort: null,
-          contextTransferMode: "task_only",
-          executionAccessProfile: {},
-          gatewayPersistence: "durable",
-          sideEffect: "read_only",
-          nativeFallbackControl: "suppressed",
-          maturity: "stable"
-        },
+        requestHash: request.requestHash,
+        decision: fixtureRouteDecision("atomic", {
+          routeDecisionId: request.operationSpec.routeDecisionId
+        }),
         job: { ...request, idempotencyKey: "key-atomic" }
       });
 
       expect(job.state).toBe("queued");
-      expect(inspectStateRows(fixture.databasePath, "route_plan_consumptions")).toHaveLength(1);
       expect(inspectStateRows(fixture.databasePath, "route_decisions")[0]).toMatchObject({
         route_decision_id: request.operationSpec.routeDecisionId
       });
@@ -395,35 +382,23 @@ describe("JobRepository durable state machine", () => {
   });
 
   it.each(["before_job_commit", "at_job_commit"] as const)(
-    "rolls back the complete route/job graph on %s",
+    "rolls back the complete binding graph on %s",
     point => {
       const fixture = openFixtureStateStore();
-      const route = durableRouteFixture(fixture.store, `task10-${point}`);
       try {
-        const request = operation(point, { requestHash: route.command.requestHash });
+        const request = operation(point);
         const repository = new JobRepository(fixture.store, {
           crashInjector: (at: string) => { if (at === point) throw new Error(`crash:${point}`); }
         });
         expect(() => repository.createBound({
-          routePlanStore: route.planStore,
-          command: route.command,
-          decision: {
-            routeDecisionId: request.operationSpec.routeDecisionId,
-            modelPolicy: "provider_default",
-            requestedModel: null,
-            actualModel: null,
-            effort: null,
-            contextTransferMode: "task_only",
-            executionAccessProfile: {},
-            gatewayPersistence: "durable",
-            sideEffect: "read_only",
-            nativeFallbackControl: "suppressed",
-            maturity: "stable"
-          },
+          requestHash: request.requestHash,
+          decision: fixtureRouteDecision(point, {
+            routeDecisionId: request.operationSpec.routeDecisionId
+          }),
           job: { ...request, idempotencyKey: `key-${point}` }
         })).toThrow(`crash:${point}`);
         for (const table of [
-          "route_plan_consumptions", "route_decisions", "jobs", "job_payloads", "idempotency_keys"
+          "route_decisions", "jobs", "job_payloads", "idempotency_keys"
         ]) expect(inspectStateRows(fixture.databasePath, table)).toEqual([]);
       } finally {
         fixture.close();

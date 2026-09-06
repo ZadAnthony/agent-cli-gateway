@@ -11,8 +11,6 @@ import { DiscoveryManager } from "./discovery/manager.js";
 import type { DiscoverySnapshot, NativeControlProbe } from "./discovery/types.js";
 import type { CommandRunner } from "./providers/base.js";
 import { driverEnforcementMatrix, type MatrixDriverId } from "./policy/enforcementMatrix.js";
-import { createGatewayRouterAuthority } from "./routing/planStore.js";
-import type { RouterCandidateInput, RouterPlanInput } from "./routing/types.js";
 import { SessionStore } from "./sessions/store.js";
 import { SessionRepository } from "./sessions/repository.js";
 import { SessionService } from "./sessions/service.js";
@@ -20,9 +18,11 @@ import { EventRepository } from "./events/repository.js";
 import {
   ExecutionService,
   ExecutionServiceError,
+  type BindingFacts,
   type ExecutionCreateRequest,
   type ExecutionSessionBinding
 } from "./execution/service.js";
+import type { ExecutionCandidate } from "./execution/eligibility.js";
 import { runDurableInvocationWorker } from "./execution/durableInvocation.js";
 import {
   type VerifiedExecutionDriver
@@ -48,7 +48,6 @@ import {
 } from "./providers/drivers/builtins.js";
 import { createCodexNativeControlProbe } from "./providers/drivers/codex/appServer.js";
 import type { ProviderDriver } from "./providers/drivers/types.js";
-import type { Router } from "./routing/router.js";
 import { StateStore } from "./state/store.js";
 import { registerTools } from "./tools/registerTools.js";
 import type { ProviderId } from "./types.js";
@@ -76,7 +75,6 @@ export interface GatewayServerOptions {
   nativeControlProbe?: NativeControlProbe;
   clock?: () => Date;
   routerRevision?: string;
-  routePlanIdFactory?: () => string;
   stateStore?: StateStore;
   jobRepository?: JobRepository;
   /** Explicit test seam. Product assembly uses the detached internal worker. */
@@ -101,12 +99,6 @@ export interface GatewayServer {
   startup(): Promise<DiscoverySnapshot>;
   cancelActiveWorkers(): Promise<void>;
   close(): Promise<void>;
-}
-
-function executionOperationIds(input: ExecutionCreateRequest): string[] {
-  if (input.route.mode === "manual") return [input.route.operationId];
-  if (input.publicOperation === "agent_continue") return ["agy.resume_session"];
-  return ["claude.request", "codex.request", "grok.request", "agy.request"];
 }
 
 // These are the ordinary prompt/continuation entrypoints.  Their route fact
@@ -322,13 +314,6 @@ function createGatewayServerInternal(
     : builtInTestRuntime
       ? createBuiltInExecutionDriversForTest({ config, currentDiscovery: () => freshness.current() }, builtInTestRuntime)
       : createBuiltInExecutionDrivers({ config, currentDiscovery: () => freshness.current() });
-  const { router, routePlanStore } = createGatewayRouterAuthority({
-    routerRevision,
-    providerOrder: config.routing.providerOrder,
-    costClasses: config.routing.costClasses,
-    clock: options.clock,
-    idFactory: options.routePlanIdFactory
-  });
   const server = new Server(
     {
       name: "agent-cli-gateway",
@@ -349,6 +334,10 @@ function createGatewayServerInternal(
     refresh: async () => (await refreshGeneration()).snapshot
   } as unknown as DiscoveryManager;
 
+  function enabledProviderIds(): ProviderId[] {
+    return (Object.keys(config.providers) as ProviderId[]).filter(provider => config.providers[provider].enabled);
+  }
+
   function resolvedExecutionDrivers(
     generation: DiscoveryDriverGeneration | undefined = freshness.currentGeneration()
   ): readonly VerifiedExecutionDriver[] {
@@ -363,10 +352,10 @@ function createGatewayServerInternal(
     snapshot: DiscoverySnapshot,
     operationIds: ReadonlySet<string>,
     generation?: DiscoveryDriverGeneration
-  ): RouterCandidateInput[] {
+  ): ExecutionCandidate[] {
     const capabilities = CapabilityRegistry.catalog(snapshot, config);
     const registered = new Set(capabilities.registeredOperations());
-    const candidates = new Map<string, RouterCandidateInput>();
+    const candidates = new Map<string, ExecutionCandidate>();
     for (const { driver, operation } of resolvedExecutionDrivers(generation)) {
       if (!operationIds.has(operation.operationId)) continue;
       const descriptor = capabilities.get(operation.operationId);
@@ -374,7 +363,7 @@ function createGatewayServerInternal(
           descriptor.maturity !== operation.maturity || descriptor.disposition !== operation.disposition) continue;
       const providerDiscovery = snapshot.providers[descriptor.provider];
       const ordinaryOperation = ORDINARY_AGENT_OPERATION_IDS.has(descriptor.operationId);
-      const candidate: RouterCandidateInput = {
+      const candidate: ExecutionCandidate = {
         provider: descriptor.provider,
         operationId: descriptor.operationId,
         driverId: driver.descriptor.driverId,
@@ -401,65 +390,32 @@ function createGatewayServerInternal(
         },
         policyDescriptor: driver.descriptor.access,
         nativeFallbackControl: driver.descriptor.model.nativeFallbackControl,
-        actualModelVerification: driver.descriptor.model.actualModelVerification,
-        uniqueCapabilityFit: 1,
-        taskAffinity: 1,
-        quality: 0.5,
-        speed: 0.5
+        actualModelVerification: driver.descriptor.model.actualModelVerification
       };
       candidates.set(`${candidate.provider}\0${candidate.operationId}\0${candidate.driverId}`, candidate);
     }
     return [...candidates.values()];
   }
 
-  function executionRouting(
+  /**
+   * The verified facts the binding needs for the provider the caller named.
+   * Nothing here ranks or substitutes providers.
+   */
+  function bindingFacts(
     input: ExecutionCreateRequest,
-    requestHash: string,
     generation?: DiscoveryDriverGeneration
-  ): RouterPlanInput {
+  ): BindingFacts {
     const currentGeneration = generation ?? freshness.currentGeneration();
     const snapshot = currentGeneration?.snapshot;
     if (!snapshot) throw new Error("capability_unavailable: discovery has not started");
-    const operationIds = new Set(executionOperationIds(input));
-    const allowedProviders = config.routing.providerOrder.filter(provider => config.providers[provider].enabled);
     return {
-      requestHash,
       catalogRevision: snapshot.revision,
       policyRevision,
-      requestedPlanStorage: "process_local",
-      candidates: exactCandidates(snapshot, operationIds, currentGeneration),
-      policy: input.policy,
-      requiredInputModalities: ["text"],
-      modelPolicy: input.modelPolicy,
-      ...(input.requestedModel ? { requestedModel: input.requestedModel } : {}),
-      preference: "balanced",
-      ...(input.route.mode === "manual" ? { originProvider: input.route.provider } : {}),
-      offloadPolicy: "allow_primary",
-      allowedProviders,
-      deniedProviders: config.routing.providerOrder.filter(provider => !allowedProviders.includes(provider)),
+      candidates: exactCandidates(snapshot, new Set([input.route.operationId]), currentGeneration),
+      enabledProviders: enabledProviderIds(),
       experimentalOperationOptIns: config.tools.experimental
     };
   }
-
-  function planExactControl(input: RouterPlanInput, generation?: DiscoveryDriverGeneration) {
-      const currentGeneration = generation ?? freshness.currentGeneration();
-      const snapshot = currentGeneration?.snapshot;
-      if (!snapshot) throw new Error("capability_unavailable: discovery has not started");
-      const candidates = exactCandidates(snapshot, ORDINARY_AGENT_OPERATION_IDS, currentGeneration);
-      if (candidates.length === 0) {
-        throw new Error("capability_unavailable: no verified exact execution driver is available");
-      }
-      return router.plan({
-        ...input,
-        candidates
-      });
-  }
-
-  const exactControlRouter = {
-    plan(input: RouterPlanInput) {
-      return planExactControl(input);
-    }
-  } as unknown as Router;
 
   registerTools(server, {
     config,
@@ -494,7 +450,7 @@ function createGatewayServerInternal(
                 discovery: current.revision,
                 capabilities: currentCapabilities.list()
               }),
-              router: router.routerRevision,
+              router: routerRevision,
               policy: policyRevision
             },
             diagnostics: {
@@ -538,8 +494,7 @@ function createGatewayServerInternal(
 
   function freshnessProvidersFor(input: ExecutionCreateRequest): ProviderId[] {
     if (input.sessionBinding) return [input.sessionBinding.provider];
-    if (input.route.mode === "manual") return [input.route.provider];
-    return config.routing.providerOrder.filter(provider => config.providers[provider].enabled);
+    return [input.route.provider];
   }
 
   const currentGenerationCatalog = {
@@ -658,10 +613,9 @@ function createGatewayServerInternal(
         );
         executionService = new ExecutionService({
           repository: jobRepository,
-          router,
-          routePlanStore,
+          bindingRevision: routerRevision,
           acquireFreshness: async input => await acquireGeneration(freshnessProvidersFor(input)),
-          routing: executionRouting,
+          bindingFacts,
           driverBinding: (candidate, generation) => {
             const exact = exactBindingFor(candidate.provider, candidate.operationId, candidate.driverId, generation);
             if (!exact) throw new Error("capability_unavailable: exact driver binding is unavailable");

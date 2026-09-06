@@ -29,8 +29,8 @@ import {
   type DriverSupportedBuild,
   type ProviderDriver
 } from "../src/providers/drivers/types.js";
-import { applyHardFilters } from "../src/routing/filters.js";
-import type { RouterCandidateInput, RouterPlanInput } from "../src/routing/types.js";
+import { checkEligibility } from "../src/execution/eligibility.js";
+import type { EligibilityInput, ExecutionCandidate } from "../src/execution/eligibility.js";
 import {
   createGatewayServer,
   createGatewayServerForTest,
@@ -464,13 +464,7 @@ describe("built-in execution driver assembly", () => {
     expect(JSON.stringify(raw)).not.toMatch(/future_notification_private_payload|private_hook_stdout/u);
   });
 
-  it("projects current Grok structured envelopes without exposing native private fields", async () => {
-    const schema = {
-      type: "object",
-      additionalProperties: false,
-      properties: { answer: { type: "string" } },
-      required: ["answer"]
-    };
+  it("projects current Grok result envelopes without exposing native private fields", async () => {
     const processExecutor = vi.fn(async (command: { argv: readonly string[] }) => {
       const sessionIndex = command.argv.indexOf("--session-id");
       const sessionId = command.argv[sessionIndex + 1]!;
@@ -483,15 +477,14 @@ describe("built-in execution driver assembly", () => {
         outputOverflow: false,
         terminationConfirmed: true,
         stdout: JSON.stringify({
-          text: JSON.stringify({ answer: "gateway-schema-ok" }),
+          text: "gateway-response-ok",
           stopReason: "end_turn",
           sessionId,
           requestId: "private-request-id",
           usage: { private_usage_should_not_surface: 1 },
           num_turns: 1,
           total_cost_usd: 0.001,
-          modelUsage: { "grok-4.6-build": { private_usage_should_not_surface: 1 } },
-          structuredOutput: { answer: "gateway-schema-ok" }
+          modelUsage: { "grok-4.6-build": { private_usage_should_not_surface: 1 } }
         })
       };
     });
@@ -501,74 +494,24 @@ describe("built-in execution driver assembly", () => {
     }, { processExecutor });
     const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
     const invocation = await grok.prepare(
-      boundOperation(grok, "grok.request", {
-        prompt: "return the schema fixture",
-        jsonSchema: JSON.stringify(schema),
-        disableWebSearch: true
-      }),
+      boundOperation(grok, "grok.request", { prompt: "return the fixture" }),
       context("grok")
     );
 
-    expect(invocation.command).toMatchObject({ expectedOutputFormat: "json" });
+    expect(invocation.command).toMatchObject({ expectedOutputFormat: "text" });
     expect(invocation.command.argv).toEqual(expect.arrayContaining([
-      "--output-format", "json",
-      "--json-schema", JSON.stringify(schema),
-      "--disable-web-search",
-      "--session-id"
+      "--output-format", "streaming-json", "--session-id"
     ]));
 
     const raw = await grok.execute(invocation, { emit() {} }, new AbortController().signal);
     const normalized = await grok.normalize(raw, "grok.request");
     const nativeSessionId = invocation.command.argv[invocation.command.argv.indexOf("--session-id") + 1]!;
     expect(normalized).toMatchObject({
-      text: JSON.stringify({ answer: "gateway-schema-ok" }),
-      structured: { answer: "gateway-schema-ok" },
+      text: "gateway-response-ok",
       nativeSessionId,
       actualModel: "grok-4.6-build"
     });
     expect(JSON.stringify({ raw, normalized })).not.toMatch(/private-request-id|private_usage_should_not_surface/u);
-  });
-
-  it.each([
-    ["missing", undefined],
-    ["invalid", { answer: 42 }]
-  ] as const)("fails closed when Grok's promised structuredOutput is %s", async (_label, structuredOutput) => {
-    const schema = {
-      type: "object",
-      additionalProperties: false,
-      properties: { answer: { type: "string" } },
-      required: ["answer"]
-    };
-    const processExecutor = vi.fn(async (command: { argv: readonly string[] }) => {
-      const sessionId = command.argv[command.argv.indexOf("--session-id") + 1]!;
-      return {
-        exitCode: 0,
-        signal: null,
-        stderr: "",
-        timedOut: false,
-        cancelled: false,
-        outputOverflow: false,
-        terminationConfirmed: true,
-        stdout: JSON.stringify({
-          text: "schema response",
-          stopReason: "end_turn",
-          sessionId,
-          ...(structuredOutput === undefined ? {} : { structuredOutput })
-        })
-      };
-    });
-    const drivers = createBuiltInExecutionDriversForTest({
-      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
-      currentDiscovery: () => undefined
-    }, { processExecutor });
-    const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
-    const invocation = await grok.prepare(
-      boundOperation(grok, "grok.request", { prompt: "schema", jsonSchema: JSON.stringify(schema) }),
-      context("grok")
-    );
-
-    await expect(grok.execute(invocation, { emit() {} }, new AbortController().signal))
-      .rejects.toMatchObject({ code: "provider_failure", details: { stage: "output_parse" } });
   });
 
   it("does not publish guessed Grok session ids and rejects a conflicting terminal id", async () => {
@@ -922,7 +865,7 @@ describe("built-in execution driver assembly", () => {
       ...codex.descriptor.access,
       supports: { ...codex.descriptor.access.supports, knownTools: ["request", "web_search"] }
     };
-    const candidate: RouterCandidateInput = {
+    const candidate: ExecutionCandidate = {
       provider: "codex",
       operationId: "codex.web_search",
       driverId: codex.descriptor.driverId,
@@ -942,39 +885,27 @@ describe("built-in execution driver assembly", () => {
       },
       policyDescriptor: searchAccess,
       nativeFallbackControl: codex.descriptor.model.nativeFallbackControl,
-      actualModelVerification: codex.descriptor.model.actualModelVerification,
-      uniqueCapabilityFit: 1,
-      taskAffinity: 1,
-      quality: 1,
-      speed: 1
+      actualModelVerification: codex.descriptor.model.actualModelVerification
     };
-    const input: RouterPlanInput = {
-      requestHash: "native-search-filter",
-      catalogRevision: "catalog-v1",
-      policyRevision: "policy-v1",
-      requestedPlanStorage: "process_local",
-      candidates: [candidate],
+    const input: EligibilityInput = {
       policy: normalizeExecutionPolicy({}, { provider: "codex" }),
       requiredInputModalities: ["text"],
       modelPolicy: "provider_default",
-      preference: "balanced",
-      offloadPolicy: "allow_primary",
-      allowedProviders: ["codex"],
-      deniedProviders: [],
+      enabledProviders: ["codex"],
       experimentalOperationOptIns: []
     };
 
-    expect(applyHardFilters(candidate, input)).toEqual({ eligible: true });
-    const missingNativeTool: RouterCandidateInput = {
+    expect(checkEligibility(candidate, input)).toBeUndefined();
+    const missingNativeTool: ExecutionCandidate = {
       ...candidate,
       policyDescriptor: {
         ...candidate.policyDescriptor,
         supports: { ...candidate.policyDescriptor.supports, knownTools: [] }
       }
     };
-    expect(applyHardFilters(missingNativeTool, input)).toMatchObject({
-      eligible: false,
-      rejection: { code: "policy_denied", operationId: "codex.web_search" }
+    expect(checkEligibility(missingNativeTool, input)).toMatchObject({
+      code: "policy_denied",
+      operationId: "codex.web_search"
     });
   });
 

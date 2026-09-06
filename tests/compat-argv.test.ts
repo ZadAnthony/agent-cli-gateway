@@ -71,23 +71,12 @@ describe("compatibility argvFor", () => {
     expect(argv).toEqual(expect.arrayContaining(["--reasoning-effort", "high"]));
   });
 
-  it("binds Grok's public schema and web-search controls to the native command", () => {
-    const schema = JSON.stringify({
-      type: "object",
-      additionalProperties: false,
-      properties: { answer: { type: "string" } },
-      required: ["answer"]
-    });
-    const argv = argvFor("grok", "return structured output", null, {
-      jsonSchema: schema,
-      disableWebSearch: true
-    });
+  it("emits Grok's streaming result format with no structured-output controls", () => {
+    const argv = argvFor("grok", "return a result", null, {});
 
-    expect(argv).toEqual(expect.arrayContaining([
-      "--output-format", "json",
-      "--json-schema", schema,
-      "--disable-web-search"
-    ]));
+    expect(argv).toEqual(expect.arrayContaining(["--output-format", "streaming-json"]));
+    expect(argv).not.toContain("--json-schema");
+    expect(argv).not.toContain("--disable-web-search");
   });
 
   it("keeps native search but isolates read-only Grok runs from ambient mutation tools", () => {

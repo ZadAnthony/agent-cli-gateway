@@ -1,8 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-import { RouteDecisionSchema, RoutePlanSchema } from "../contracts/index.js";
 import { isCompatibleOperationSpec } from "../jobs/operationRegistry.js";
-import { routeBindingHash, type StoredRoutePlan } from "../routing/planStore.js";
 import { migration001 } from "./migrations/001-v1.js";
 import { migration002 } from "./migrations/002-harden-state.js";
 import { migration003 } from "./migrations/003-close-binding-gaps.js";
@@ -12,6 +10,7 @@ import { migration006 } from "./migrations/006-sessions-events.js";
 import { migration007 } from "./migrations/007-session-projections-event-receipts.js";
 import { migration008 } from "./migrations/008-job-event-queue-cap.js";
 import { migration009 } from "./migrations/009-policy-denial-observability.js";
+import { migration010 } from "./migrations/010-drop-route-plans.js";
 import { CURRENT_SCHEMA_VERSION } from "./schema.js";
 
 const IDEMPOTENCY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
@@ -35,10 +34,10 @@ export class MigrationError extends Error {
 
 const migrations = [
   migration001, migration002, migration003, migration004, migration005, migration006, migration007, migration008,
-  migration009
+  migration009, migration010
 ] as const;
 const APPLICATION_TABLES = [
-  "route_plans", "route_plan_consumptions", "route_decisions", "jobs", "job_payloads",
+  "route_decisions", "jobs", "job_payloads",
   "idempotency_keys", "job_events", "job_event_receipts", "resource_locks", "sessions", "artifacts",
   "purge_audit", "leases", "policy_denial_daily"
 ] as const;
@@ -47,20 +46,6 @@ export interface MigrationOptions<TBackup = unknown> {
   beforeApply?: (currentVersion: number) => TBackup;
   afterApply?: (backup: TBackup) => void;
   validateState?: (version: number) => void;
-}
-
-interface LegacyBinding {
-  routePlanId: string;
-  routeDecisionId: string;
-  jobId: string;
-  idempotencyKey?: string;
-  candidateId: string;
-  bindingHash: string;
-  requestHash: string;
-  claimType: "durable" | "process_local";
-  consumedAtMs: number;
-  expiresAtMs: number;
-  createdAtMs: number;
 }
 
 interface LegacyIdempotencyRetention {
@@ -137,125 +122,6 @@ function legacyAmbiguous(context: string): MigrationError {
   return new MigrationError("legacy_binding_ambiguous", `legacy binding is incomplete or ambiguous: ${context}`);
 }
 
-function parseStoredPlan(payload: unknown, routePlanId: string): StoredRoutePlan {
-  try {
-    if (typeof payload !== "string") throw new Error("not string");
-    const record = JSON.parse(payload) as StoredRoutePlan;
-    const plan = RoutePlanSchema.parse(record.plan);
-    if (plan.routePlanId !== routePlanId || typeof record.requestHash !== "string" ||
-        !record.candidateFactsHashes || typeof record.candidateFactsHashes !== "object") throw new Error("invalid");
-    return { ...record, plan };
-  } catch (error) {
-    throw legacyAmbiguous(`${routePlanId}: malformed route plan (${error instanceof Error ? error.message : String(error)})`);
-  }
-}
-
-function analyzeLegacyBindings(database: DatabaseSync, current: number): LegacyBinding[] {
-  if (current === 0 || !tableExists(database, "route_plan_consumptions")) return [];
-  const markerColumns = columns(database, "route_plan_consumptions");
-  const markers = database.prepare(`
-    SELECT route_plan_id, candidate_id, binding_hash, consumed_at${
-      markerColumns.has("request_hash") ? ", request_hash, claim_type, expires_at_ms" : ""
-    } FROM route_plan_consumptions
-  `).all() as Array<Record<string, unknown>>;
-  const boundDecisionCount = Number((database.prepare(
-    "SELECT COUNT(*) AS count FROM route_decisions WHERE route_plan_id IS NOT NULL"
-  ).get() as { count: number }).count);
-  if (boundDecisionCount !== markers.length) throw legacyAmbiguous("marker/decision cardinality mismatch");
-
-  return markers.map(marker => {
-    const routePlanId = typeof marker.route_plan_id === "string" ? marker.route_plan_id : "unknown-plan";
-    const planRow = database.prepare(
-      "SELECT payload_json, expires_at FROM route_plans WHERE route_plan_id = ?"
-    ).get(routePlanId) as { payload_json: string; expires_at: string } | undefined;
-    let record: StoredRoutePlan | undefined;
-    let claimType: "durable" | "process_local";
-    let requestHash: string;
-    let expiresAtMs: number;
-    if (planRow) {
-      record = parseStoredPlan(planRow.payload_json, routePlanId);
-      claimType = "durable";
-      requestHash = record.requestHash;
-      expiresAtMs = canonicalEpoch(planRow.expires_at, `${routePlanId}: expiry`);
-    } else if (current >= 2 && marker.claim_type === "process_local" &&
-               typeof marker.request_hash === "string" && marker.request_hash !== "legacy-unknown" &&
-               typeof marker.expires_at_ms === "number" && Number.isInteger(marker.expires_at_ms)) {
-      claimType = "process_local";
-      requestHash = marker.request_hash;
-      expiresAtMs = marker.expires_at_ms;
-    } else {
-      throw legacyAmbiguous(`${routePlanId}: missing durable plan facts`);
-    }
-    const candidateId = typeof marker.candidate_id === "string" ? marker.candidate_id : "";
-    const bindingHash = typeof marker.binding_hash === "string" ? marker.binding_hash : "";
-    if (!candidateId || !bindingHash) throw legacyAmbiguous(`${routePlanId}: missing marker identity`);
-    if (record) {
-      const candidate = record.plan.candidates.find(item => item.candidateId === candidateId);
-      const factsHash = record.candidateFactsHashes[candidateId];
-      if (!candidate || !factsHash || routeBindingHash({
-        routePlanId, candidateId, requestHash,
-        expectedRevisions: record.plan.revisions,
-        currentCandidateFactsHash: factsHash
-      }) !== bindingHash) throw legacyAmbiguous(`${routePlanId}: marker does not match plan facts`);
-    }
-    const decisions = database.prepare(
-      "SELECT route_decision_id, payload_json FROM route_decisions WHERE route_plan_id = ?"
-    ).all(routePlanId) as Array<{ route_decision_id: string; payload_json: string }>;
-    if (decisions.length !== 1) throw legacyAmbiguous(`${routePlanId}: expected one decision`);
-    let decisionPayload: unknown;
-    try {
-      decisionPayload = JSON.parse(decisions[0]!.payload_json);
-    } catch (error) {
-      throw legacyAmbiguous(`${routePlanId}: malformed decision payload (${error instanceof Error ? error.message : String(error)})`);
-    }
-    const decision = RouteDecisionSchema.safeParse(decisionPayload);
-    if (!decision.success || decision.data.routeDecisionId !== decisions[0]!.route_decision_id ||
-        decision.data.gatewayFallback !== "disabled" ||
-        (record && (
-          decision.data.provider !== record.plan.candidates.find(item => item.candidateId === candidateId)?.provider ||
-          decision.data.operationId !== record.plan.candidates.find(item => item.candidateId === candidateId)?.operationId ||
-          decision.data.driverId !== record.plan.candidates.find(item => item.candidateId === candidateId)?.driverId ||
-          JSON.stringify(decision.data.revisions) !== JSON.stringify(record.plan.revisions)
-        ))) throw legacyAmbiguous(`${routePlanId}: non-canonical decision`);
-    const jobs = database.prepare(
-      "SELECT job_id, request_hash, created_at FROM jobs WHERE route_decision_id = ?"
-    ).all(decision.data.routeDecisionId) as Array<{ job_id: string; request_hash: string; created_at: string }>;
-    if (jobs.length !== 1 || jobs[0]!.request_hash !== requestHash) throw legacyAmbiguous(`${routePlanId}: expected one matching job`);
-    const keyColumns = columns(database, "idempotency_keys");
-    const keys = database.prepare(`
-      SELECT key, request_hash${keyColumns.has("route_decision_id")
-        ? ", route_decision_id, candidate_id, binding_hash"
-        : ""}
-      FROM idempotency_keys WHERE job_id = ?
-    `).all(jobs[0]!.job_id) as Array<Record<string, unknown>>;
-    const key = keys[0];
-    const existingBinding = keyColumns.has("route_decision_id") && key
-      ? [key.route_decision_id, key.candidate_id, key.binding_hash]
-      : [];
-    if (keys.length > 1 || (key && key.request_hash !== requestHash) ||
-        (existingBinding.length > 0 && !(
-          existingBinding.every(value => value === null) ||
-          (key!.route_decision_id === decision.data.routeDecisionId && key!.candidate_id === candidateId &&
-            key!.binding_hash === bindingHash)
-        ))) {
-      throw legacyAmbiguous(`${routePlanId}: inconsistent optional idempotency key`);
-    }
-    return {
-      routePlanId,
-      routeDecisionId: decision.data.routeDecisionId,
-      jobId: jobs[0]!.job_id,
-      ...(typeof key?.key === "string" ? { idempotencyKey: key.key } : {}),
-      candidateId,
-      bindingHash,
-      requestHash,
-      claimType,
-      consumedAtMs: canonicalEpoch(marker.consumed_at, `${routePlanId}: consumed_at`),
-      expiresAtMs,
-      createdAtMs: canonicalEpoch(jobs[0]!.created_at, `${routePlanId}: job created_at`)
-    };
-  });
-}
-
 function analyzeLegacyIdempotencyRetention(database: DatabaseSync, current: number): LegacyIdempotencyRetention[] {
   if (current === 0 || !tableExists(database, "idempotency_keys")) return [];
   return (database.prepare(`
@@ -274,37 +140,6 @@ function analyzeLegacyIdempotencyRetention(database: DatabaseSync, current: numb
   });
 }
 
-function backfillLegacyBindings(database: DatabaseSync, bindings: readonly LegacyBinding[]): void {
-  for (const binding of bindings) {
-    const retainUntilMs = binding.createdAtMs + IDEMPOTENCY_RETENTION_MS;
-    database.prepare(`
-      UPDATE route_plan_consumptions
-      SET claim_type = ?, request_hash = ?, consumed_at_ms = ?, expires_at_ms = ?, retain_until_ms = ?
-      WHERE route_plan_id = ?
-    `).run(
-      binding.claimType, binding.requestHash, binding.consumedAtMs, binding.expiresAtMs,
-      Math.max(binding.expiresAtMs, retainUntilMs), binding.routePlanId
-    );
-    database.prepare(`
-      UPDATE route_decisions SET candidate_id = ?, binding_hash = ?, request_hash = ?
-      WHERE route_decision_id = ?
-    `).run(binding.candidateId, binding.bindingHash, binding.requestHash, binding.routeDecisionId);
-    database.prepare(`
-      UPDATE jobs SET candidate_id = ?, binding_hash = ? WHERE job_id = ?
-    `).run(binding.candidateId, binding.bindingHash, binding.jobId);
-    if (binding.idempotencyKey) {
-      database.prepare(`
-        UPDATE idempotency_keys
-        SET route_decision_id = ?, candidate_id = ?, binding_hash = ?, created_at_ms = ?, retain_until_ms = ?
-        WHERE key = ?
-      `).run(
-        binding.routeDecisionId, binding.candidateId, binding.bindingHash,
-        binding.createdAtMs, Math.max(binding.expiresAtMs, retainUntilMs), binding.idempotencyKey
-      );
-    }
-  }
-}
-
 function backfillLegacyIdempotencyRetention(
   database: DatabaseSync,
   rows: readonly LegacyIdempotencyRetention[]
@@ -319,17 +154,12 @@ function backfillLegacyIdempotencyRetention(
   }
 }
 
-function backfillLegacyPlanProvenance(database: DatabaseSync, bindings: readonly LegacyBinding[]): void {
-  for (const binding of bindings) {
-    if (binding.claimType === "durable") {
-      database.prepare(
-        "UPDATE route_plans SET provenance = 'legacy_verified_v1' WHERE route_plan_id = ?"
-      ).run(binding.routePlanId);
-    }
-  }
-}
-
-function upgradeV8OperationSpecs(database: DatabaseSync): void {
+/**
+ * A queued job's spec is stamped with the schema it was written under. Schema
+ * upgrades that leave the spec shape intact re-stamp it so the job stays
+ * dispatchable instead of falling out as incompatible.
+ */
+function upgradeQueuedOperationSpecs(database: DatabaseSync): void {
   const candidates = database.prepare(
     "SELECT job_id, operation_spec_json FROM jobs"
   ).all() as Array<{ job_id: string; operation_spec_json: string }>;
@@ -343,8 +173,9 @@ function upgradeV8OperationSpecs(database: DatabaseSync): void {
     } catch {
       continue;
     }
+    const stamped = (value as Record<string, unknown> | null)?.stateSchemaVersion;
     if (!value || Array.isArray(value) || typeof value !== "object" ||
-        (value as Record<string, unknown>).stateSchemaVersion !== 8) {
+        typeof stamped !== "number" || stamped >= CURRENT_SCHEMA_VERSION) {
       continue;
     }
     const upgraded = { ...(value as Record<string, unknown>), stateSchemaVersion: CURRENT_SCHEMA_VERSION };
@@ -388,10 +219,6 @@ export function migrate<TBackup = unknown>(
     }
     const pending = migrations.filter(migration => migration.version > current);
     if (pending.some(migration => !migration.activeWorkerCompatible)) refuseActiveWorkers(database, nowMs, now);
-    // Initial-v1 migrations and public/internal durable execution are independent
-    // of the unpromoted strict-purge prototype. A future promotion may restore a
-    // version-scoped purge gate; Task 10 must preserve legacy rows without waiting.
-    const legacyBindings = current >= 1 && current <= 3 ? analyzeLegacyBindings(database, current) : [];
     const legacyIdempotency = current === 1 || current === 2
       ? analyzeLegacyIdempotencyRetention(database, current)
       : [];
@@ -400,12 +227,8 @@ export function migrate<TBackup = unknown>(
       database.exec(migration.sql);
       database.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
         .run(migration.version, now);
-      if (migration.version === 3) {
-        backfillLegacyBindings(database, legacyBindings);
-        backfillLegacyIdempotencyRetention(database, legacyIdempotency);
-      }
-      if (migration.version === 4) backfillLegacyPlanProvenance(database, legacyBindings);
-      if (current === 8 && migration.version === 9) upgradeV8OperationSpecs(database);
+      if (migration.version === 3) backfillLegacyIdempotencyRetention(database, legacyIdempotency);
+      if (migration.version === CURRENT_SCHEMA_VERSION) upgradeQueuedOperationSpecs(database);
     }
     options.validateState?.(CURRENT_SCHEMA_VERSION);
     const integrity = database.prepare("PRAGMA integrity_check").get() as { integrity_check?: string } | undefined;

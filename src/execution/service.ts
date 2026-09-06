@@ -32,11 +32,7 @@ import {
   type PolicyDenialSink
 } from "../policy/denials.js";
 import type { NormalizedExecutionPolicy } from "../policy/types.js";
-import type { Router } from "../routing/router.js";
-import { candidateBindingIdentity, candidateFactsHash } from "../routing/scoring.js";
-import type { InMemoryRoutePlanStore } from "../routing/planStore.js";
-import type { RouteCandidate } from "../contracts/index.js";
-import type { RouterCandidateInput, RouterPlanInput } from "../routing/types.js";
+import { checkEligibility, type EligibilityInput, type ExecutionCandidate } from "./eligibility.js";
 import { CURRENT_SCHEMA_VERSION } from "../state/schema.js";
 import { knownSecrets } from "../security/redact.js";
 import { assertDurableExternalProcessExecution, EphemeralContainmentError } from "./ephemeral.js";
@@ -45,10 +41,11 @@ import { sanitizeOutputReferences, sanitizeStructuredOutput } from "./resultProj
 
 export type ExecutionResponseMode = "sync" | "async";
 
-export type ExecutionRoute =
-  | { mode: "manual"; provider: ProviderId; operationId: string }
-  | { mode: "agent"; routePlanId: string; candidateId: string; requestHash: string }
-  | { mode: "auto" };
+/** Every dispatch names its CLI: the caller chooses, the Gateway binds it. */
+export interface ExecutionRoute {
+  provider: ProviderId;
+  operationId: string;
+}
 
 export interface ExecutionCreateRequest {
   requestId: string;
@@ -71,7 +68,6 @@ export interface ExecutionJobBinding {
   job: DurableJobRecord;
   provider: ProviderId;
   operationId: string;
-  alternatives: RouteCandidate[];
 }
 
 export interface ExecutionDriverBinding {
@@ -137,18 +133,25 @@ export class ExecutionServiceError extends Error {
   }
 }
 
+export interface BindingFacts {
+  catalogRevision: string;
+  policyRevision: string;
+  candidates: readonly ExecutionCandidate[];
+  enabledProviders: readonly ProviderId[];
+  experimentalOperationOptIns: readonly string[];
+}
+
 export interface ExecutionServiceOptions {
   repository: JobRepository;
-  router: Router;
-  routePlanStore: InMemoryRoutePlanStore;
-  /** A production request receives one generation before route/bind. */
+  bindingRevision: string;
+  /** A production request receives one generation before binding. */
   acquireFreshness?: (input: ExecutionCreateRequest) => Promise<DiscoveryDriverGeneration>;
-  routing(
+  /** Verified facts for the named operation, from the current generation. */
+  bindingFacts(
     input: ExecutionCreateRequest,
-    requestHash: string,
     generation?: DiscoveryDriverGeneration
-  ): RouterPlanInput;
-  driverBinding(candidate: RouteCandidate, generation?: DiscoveryDriverGeneration): ExecutionDriverBinding;
+  ): BindingFacts;
+  driverBinding(candidate: ExecutionCandidate, generation?: DiscoveryDriverGeneration): ExecutionDriverBinding;
   config?: NormalizedGatewayConfig;
   /** Production detached assembly uses this to reach the OS spawn barrier. */
   handoffJob?: (jobId: string) => Promise<void>;
@@ -244,18 +247,11 @@ const OPERATION_TO_TOOL = Object.freeze({
 
 type ExecutableOperationId = keyof typeof OPERATION_TO_TOOL;
 
-function routeHashProjection(route: ExecutionRoute): Record<string, unknown> {
-  if (route.mode === "manual") {
-    return { mode: route.mode, provider: route.provider, operationId: route.operationId };
-  }
-  return { mode: route.mode };
-}
-
 export function executionRequestHash(input: ExecutionCreateRequest): string {
   return immutableRequestHash({
     version: 1,
     publicOperation: input.publicOperation,
-    route: routeHashProjection(input.route),
+    route: { provider: input.route.provider, operationId: input.route.operationId },
     arguments: input.arguments,
     policy: input.policy,
     modelPolicy: input.modelPolicy,
@@ -324,16 +320,6 @@ function assertExactSessionBinding(
       provider
     );
   }
-}
-
-function sourceCandidate(routing: RouterPlanInput, selected: RouteCandidate): RouterCandidateInput {
-  const source = routing.candidates.find(candidate =>
-    candidate.provider === selected.provider &&
-    candidate.operationId === selected.operationId &&
-    candidate.driverId === selected.driverId
-  );
-  if (!source) throw new ExecutionServiceError("route_stale", "routing", "The selected route facts are stale.");
-  return source;
 }
 
 function executableTool(operationId: string): typeof OPERATION_TO_TOOL[ExecutableOperationId] {
@@ -406,7 +392,6 @@ function policyDenialInput(
     phase: diagnosticToken(failure.phase, "unknown"),
     code: diagnosticToken(failure.code, "provider_failure"),
     reason: diagnosticToken(failure.details?.reason, diagnosticToken(failure.code, "provider_failure")),
-    routeMode: input.route.mode,
     responseMode: input.responseMode
   };
 }
@@ -491,7 +476,7 @@ export class ExecutionService {
   }
 
   createJob(input: ExecutionCreateRequest, generation?: DiscoveryDriverGeneration): ExecutionJobBinding {
-    let provider: ProviderId | undefined = input.route.mode === "manual" ? input.route.provider : undefined;
+    let provider: ProviderId | undefined = input.route.provider;
     let trustedProvider: ProviderId | undefined;
     let trustedOperationId: string | undefined;
     try {
@@ -511,61 +496,43 @@ export class ExecutionService {
       }
       const executionTimeoutMs = resolvedExecutionTimeoutMs(input, this.config);
       const requestHash = executionRequestHash(input);
-      if (input.route.mode === "agent" && input.route.requestHash !== requestHash) {
-        throw new ExecutionServiceError("route_stale", "routing", "The Agent route request hash does not match the execution request.");
-      }
       const key = input.idempotencyKey ?? `request-${randomUUID()}`;
 
-      const routing = this.options.routing(input, requestHash, generation);
-      if (routing.requestHash !== requestHash || JSON.stringify(routing.policy) !== JSON.stringify(input.policy) ||
-          routing.modelPolicy !== input.modelPolicy || routing.requestedModel !== input.requestedModel) {
-        throw new ExecutionServiceError("route_stale", "routing", "Trusted routing facts do not match the execution request.", provider);
+      const facts = this.options.bindingFacts(input, generation);
+      const eligibility: EligibilityInput = {
+        policy: input.policy,
+        requiredInputModalities: ["text"],
+        modelPolicy: input.modelPolicy,
+        ...(input.requestedModel ? { requestedModel: input.requestedModel } : {}),
+        enabledProviders: facts.enabledProviders,
+        experimentalOperationOptIns: facts.experimentalOperationOptIns
+      };
+      const named = facts.candidates.filter(candidate =>
+        candidate.provider === input.route.provider && candidate.operationId === input.route.operationId
+      );
+      let selected: ExecutionCandidate | undefined;
+      let rejection: ReturnType<typeof checkEligibility>;
+      for (const candidate of named) {
+        const denial = checkEligibility(candidate, eligibility);
+        if (!denial) {
+          selected = candidate;
+          break;
+        }
+        rejection ??= denial;
       }
-      const ranked = this.options.router.rank(routing);
-      let selected: RouteCandidate | undefined;
-      let routePlanId: string | undefined;
-      let toolName: string;
-      if (input.route.mode === "manual") {
-        const manualRoute = input.route;
-        selected = ranked.candidates.find(candidate =>
-          candidate.provider === manualRoute.provider && candidate.operationId === manualRoute.operationId
+      if (!selected) {
+        throw new ExecutionServiceError(
+          (rejection?.code as GatewayErrorCode | undefined) ?? "capability_unavailable",
+          "binding",
+          rejection?.message ?? "The selected provider has no verified driver for this operation.",
+          input.route.provider,
+          { reason: rejection?.reason ?? "route_unavailable" }
         );
-        if (!selected) {
-          const rejection = ranked.rejected.find(item =>
-            item.provider === manualRoute.provider && item.operationId === manualRoute.operationId
-          );
-          throw new ExecutionServiceError(
-            (rejection?.code as GatewayErrorCode | undefined) ?? "capability_unavailable",
-            "routing",
-            rejection?.message ?? "The manual route is unavailable.",
-            manualRoute.provider,
-            { reason: rejection?.reason ?? "route_unavailable" }
-          );
-        }
-        toolName = executableTool(selected.operationId);
-      } else if (input.route.mode === "auto") {
-        selected = ranked.candidates[0];
-        if (!selected) {
-          throw new ExecutionServiceError(
-            (ranked.rejected[0]?.code as GatewayErrorCode | undefined) ?? "capability_unavailable",
-            "routing",
-            ranked.rejected[0]?.message ?? "No eligible route is available.",
-            undefined,
-            { reason: ranked.rejected[0]?.reason ?? "route_unavailable" }
-          );
-        }
-        toolName = executableTool(selected.operationId);
-      } else {
-        const agentRoute = input.route;
-        selected = ranked.candidates.find(candidate => candidate.candidateId === agentRoute.candidateId);
-        if (!selected) throw new ExecutionServiceError("route_stale", "routing", "The Agent-selected candidate is stale.");
-        toolName = executableTool(selected.operationId);
-        routePlanId = agentRoute.routePlanId;
       }
+      const toolName = executableTool(selected.operationId);
       provider = selected.provider;
       trustedProvider = selected.provider;
       trustedOperationId = selected.operationId;
-      const source = sourceCandidate(routing, selected);
       if (selected.provider === "agy") {
         const argumentModel = typeof input.arguments.model === "string" ? input.arguments.model : undefined;
         if (argumentModel !== undefined && input.requestedModel !== argumentModel) {
@@ -606,32 +573,26 @@ export class ExecutionService {
         driverBinding
       );
       const argumentDigest = boundOperationDigest(selected.provider, boundArguments, executionCwd, cwdIdentity, input.sessionBinding);
-      if (input.route.mode !== "agent") {
-        const replay = this.options.repository.findIdempotent(key, requestHash);
-        if (replay) {
-          const replaySpec = replay.operationSpec as Partial<OperationSpec>;
-          if (replaySpec.provider !== selected.provider || replaySpec.operationId !== selected.operationId ||
-              replaySpec.driverId !== selected.driverId || replaySpec.driverRevision !== runtime.driverRevision ||
-              replaySpec.catalogRevision !== routing.catalogRevision ||
-              replaySpec.routerRevision !== this.options.router.routerRevision ||
-              replaySpec.policyRevision !== routing.policyRevision ||
-              replaySpec.executionConfigRevision !== executionConfigRevision ||
-              replaySpec.contextManifestId !== contextManifestId || replaySpec.argumentDigest !== argumentDigest ||
-              this.persistedExecutionTimeoutMs(replay) !== executionTimeoutMs) {
-            throw new ExecutionServiceError(
-              "idempotency_conflict", "job", "The idempotency key is bound to a different exact runtime."
-            );
-          }
-          return {
-            job: replay,
-            provider: selected.provider,
-            operationId: selected.operationId,
-            alternatives: []
-          };
+      const sameRuntime = (record: DurableJobRecord): boolean => {
+        const replaySpec = record.operationSpec as Partial<OperationSpec>;
+        return replaySpec.provider === selected!.provider && replaySpec.operationId === selected!.operationId &&
+          replaySpec.driverId === selected!.driverId && replaySpec.driverRevision === runtime.driverRevision &&
+          replaySpec.catalogRevision === facts.catalogRevision &&
+          replaySpec.routerRevision === this.options.bindingRevision &&
+          replaySpec.policyRevision === facts.policyRevision &&
+          replaySpec.executionConfigRevision === executionConfigRevision &&
+          replaySpec.contextManifestId === contextManifestId && replaySpec.argumentDigest === argumentDigest &&
+          this.persistedExecutionTimeoutMs(record) === executionTimeoutMs;
+      };
+      const replay = this.options.repository.findIdempotent(key, requestHash);
+      if (replay) {
+        if (!sameRuntime(replay)) {
+          throw new ExecutionServiceError(
+            "idempotency_conflict", "job", "The idempotency key is bound to a different exact runtime."
+          );
         }
-        routePlanId = this.options.router.plan(routing).routePlanId;
+        return { job: replay, provider: selected.provider, operationId: selected.operationId };
       }
-      if (!routePlanId) throw new ExecutionServiceError("route_stale", "routing", "The exact route plan is unavailable.");
       const spec: OperationSpec = {
         contractVersion: CONTRACT_VERSION,
         stateSchemaVersion: CURRENT_SCHEMA_VERSION,
@@ -640,35 +601,26 @@ export class ExecutionService {
         operationId: selected.operationId,
         provider: selected.provider,
         driverId: selected.driverId,
-        catalogRevision: routing.catalogRevision,
-        routerRevision: this.options.router.routerRevision,
+        catalogRevision: facts.catalogRevision,
+        routerRevision: this.options.bindingRevision,
         routeDecisionId,
         contextManifestId,
-        policyRevision: routing.policyRevision,
+        policyRevision: facts.policyRevision,
         executionConfigRevision,
         executionCwd,
         cwdIdentity,
         payloadId,
         argumentDigest
       };
-      const command = {
-        routePlanId,
-        candidateId: selected.candidateId,
-        requestHash,
-        expectedRevisions: {
-          catalog: routing.catalogRevision,
-          router: this.options.router.routerRevision,
-          policy: routing.policyRevision
-        },
-        currentCandidateFactsHash: candidateFactsHash(source)
-      };
       let job: DurableJobRecord;
       try {
         job = this.options.repository.createBound({
-          routePlanStore: this.options.routePlanStore,
-          command,
+          requestHash,
           decision: {
             routeDecisionId,
+            provider: selected.provider,
+            operationId: selected.operationId,
+            driverId: selected.driverId,
             modelPolicy: input.modelPolicy,
             requestedModel: input.requestedModel ?? null,
             actualModel: null,
@@ -677,8 +629,13 @@ export class ExecutionService {
             executionAccessProfile: JSON.parse(JSON.stringify(input.policy)) as Record<string, unknown>,
             gatewayPersistence: "durable",
             sideEffect: input.policy.sideEffect,
-            nativeFallbackControl: source.nativeFallbackControl,
-            maturity: source.maturity
+            revisions: {
+              catalog: facts.catalogRevision,
+              router: this.options.bindingRevision,
+              policy: facts.policyRevision
+            },
+            nativeFallbackControl: selected.nativeFallbackControl,
+            maturity: selected.maturity
           },
           job: {
             operationSpec: spec,
@@ -695,35 +652,20 @@ export class ExecutionService {
           }
         });
       } catch (error) {
-        if (input.route.mode !== "agent" && error instanceof JobError && error.code === "idempotency_conflict") {
+        if (error instanceof JobError && error.code === "idempotency_conflict") {
           const concurrentReplay = this.options.repository.findIdempotent(key, requestHash);
           if (concurrentReplay) {
-            const replaySpec = concurrentReplay.operationSpec as Partial<OperationSpec>;
-            if (replaySpec.provider !== selected.provider || replaySpec.operationId !== selected.operationId ||
-                replaySpec.driverId !== selected.driverId || replaySpec.driverRevision !== runtime.driverRevision ||
-                replaySpec.catalogRevision !== routing.catalogRevision ||
-                replaySpec.routerRevision !== this.options.router.routerRevision ||
-                replaySpec.policyRevision !== routing.policyRevision ||
-                replaySpec.contextManifestId !== contextManifestId ||
-                replaySpec.argumentDigest !== argumentDigest ||
-                replaySpec.executionConfigRevision !== executionConfigRevision ||
-                this.persistedExecutionTimeoutMs(concurrentReplay) !== executionTimeoutMs) throw error;
+            if (!sameRuntime(concurrentReplay)) throw error;
             return {
               job: concurrentReplay,
               provider: selected.provider,
-              operationId: selected.operationId,
-              alternatives: []
+              operationId: selected.operationId
             };
           }
         }
         throw error;
       }
-      return {
-        job,
-        provider: selected.provider,
-        operationId: selected.operationId,
-        alternatives: ranked.candidates.filter(candidate => candidate.candidateId !== selected!.candidateId)
-      };
+      return { job, provider: selected.provider, operationId: selected.operationId };
     } catch (error) {
       const failure = serviceError(error, provider);
       if (input.policy.sensitivity !== "sensitive" && input.policy.sensitivity !== "restricted") {
@@ -743,9 +685,8 @@ export class ExecutionService {
   }
 
   private withProviderDefaults(input: ExecutionCreateRequest): ExecutionCreateRequest {
-    if (input.route.mode !== "manual") return input;
     const freshSession = !input.sessionBinding && [
-      "claude.request", "claude.structured_request", "codex.request", "grok.request", "agy.request"
+      "claude.request", "codex.request", "grok.request", "agy.request"
     ].includes(input.route.operationId);
     const configured = freshSession ? this.config.providers[input.route.provider] : undefined;
     const argumentModel = typeof input.arguments.model === "string" ? input.arguments.model : undefined;
@@ -919,12 +860,7 @@ export class ExecutionService {
         jobId: terminal.jobId,
         state: terminal.state,
         ...(publicFailureReason ? { reason: publicFailureReason } : {}),
-        ...(runtimeIdentity ? { identity: runtimeIdentity } : {}),
-        alternatives: binding.alternatives.map(candidate => ({
-          provider: candidate.provider,
-          operationId: candidate.operationId,
-          driverId: candidate.driverId
-        }))
+        ...(runtimeIdentity ? { identity: runtimeIdentity } : {})
       },
       artifact: null
     };
@@ -974,10 +910,3 @@ export function isExecutableOperation(operationId: string): operationId is Execu
   return Object.hasOwn(OPERATION_TO_TOOL, operationId);
 }
 
-export function compatibilityToolForOperation(operationId: ExecutableOperationId): string {
-  return OPERATION_TO_TOOL[operationId];
-}
-
-export function candidateIdentity(candidate: RouterCandidateInput): string {
-  return candidateBindingIdentity(candidate);
-}

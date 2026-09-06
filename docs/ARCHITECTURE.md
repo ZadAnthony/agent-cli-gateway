@@ -211,9 +211,8 @@ Return typed errors:
   network boundary. It is cataloged as Gated, rejected as request input, and
   never emitted by the Gateway pending proof.
 - Sensitive/restricted and external-process ephemeral execution remain Gated.
-- Antigravity is host-privileged. Trusted-workspace policy may accept this;
-  disabled host-privileged routing requires the exact native-memory risk
-  acknowledgement.
+- Antigravity is host-privileged. The default `trusted_workspace` host-privilege
+  setting accepts this; setting it to `disabled` makes Antigravity unavailable.
 
 ## Version Drift Strategy
 

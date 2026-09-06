@@ -201,7 +201,11 @@ describe("release package metadata", () => {
       "grok_x_search", "grok_generate_image", "grok_edit_image", "grok_generate_video",
       "codex_exec", "claude_request", "agy_request", "agy_resume_conversation",
       "route_plan", "capability_catalog", "provider_native_invoke", "discovery_refresh",
-      "job_start", "job_events", "agent_fork"
+      "job_start", "job_events", "agent_fork",
+      // Retired request inputs: the public tool schemas are closed, so a doc
+      // that still names one would document something a client cannot send.
+      "jsonSchema", "disableWebSearch", "nativePermissions", "policy.writableRoots",
+      "routing.primaryProvider is unsupported"
     ]) {
       for (const doc of [readme, clientIntegration, troubleshooting, configuration, compatibility]) {
         expect({ removed, present: doc.includes(removed) }).toEqual({ removed, present: false });

@@ -228,7 +228,7 @@ describe("resident provider CLI hot refresh", () => {
       requestId,
       publicOperation: "claude_request",
       responseMode,
-      route: { mode: "manual", provider: "claude", operationId: "claude.request" },
+      route: { provider: "claude", operationId: "claude.request" },
       arguments: { prompt: requestId, cwd: process.cwd() },
       policy,
       modelPolicy: "provider_default",
@@ -316,7 +316,7 @@ describe("resident provider CLI hot refresh", () => {
       requestId,
       publicOperation: "claude_request",
       responseMode: "async",
-      route: { mode: "manual", provider: "claude", operationId: "claude.request" },
+      route: { provider: "claude", operationId: "claude.request" },
       arguments: { prompt: requestId, cwd: process.cwd() },
       policy,
       modelPolicy: "provider_default",
@@ -394,7 +394,6 @@ describe("resident provider CLI hot refresh", () => {
       publicOperation: provider === "claude" ? "claude_request" : "codex_exec",
       responseMode: "async",
       route: {
-        mode: "manual",
         provider,
         operationId: provider === "claude" ? "claude.request" : "codex.request"
       },
@@ -466,7 +465,7 @@ describe("resident provider CLI hot refresh", () => {
       requestId,
       publicOperation: "claude_request",
       responseMode: "async",
-      route: { mode: "manual", provider: "claude", operationId: "claude.request" },
+      route: { provider: "claude", operationId: "claude.request" },
       arguments: { prompt: requestId, cwd: process.cwd() },
       policy: normalizeExecutionPolicy({
         gatewayPersistenceMode: "durable",
@@ -543,7 +542,7 @@ describe("resident provider CLI hot refresh", () => {
       requestId,
       publicOperation: "claude_request",
       responseMode: "async",
-      route: { mode: "manual", provider: "claude", operationId: "claude.request" },
+      route: { provider: "claude", operationId: "claude.request" },
       arguments: { prompt: requestId, cwd: process.cwd() },
       policy: normalizeExecutionPolicy({
         gatewayPersistenceMode: "durable",
@@ -680,7 +679,7 @@ describe("resident provider CLI hot refresh", () => {
       requestId,
       publicOperation: "claude_request",
       responseMode: "async",
-      route: { mode: "manual", provider: "claude", operationId: "claude.request" },
+      route: { provider: "claude", operationId: "claude.request" },
       arguments: { prompt: requestId, cwd: process.cwd() },
       policy: normalizeExecutionPolicy({
         gatewayPersistenceMode: "durable",

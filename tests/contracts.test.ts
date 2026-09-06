@@ -3,9 +3,29 @@ import { describe, expect, it } from "vitest";
 import {
   CONTRACT_VERSION,
   OperationDescriptorSchema,
-  RoutePlanSchema,
+  RouteDecisionSchema,
   toMcpToolResult
 } from "../src/contracts/index.js";
+
+const BOUND_DECISION = {
+  contractVersion: "1.0",
+  routeDecisionId: "decision-1",
+  provider: "codex",
+  operationId: "codex.request",
+  driverId: "codex.exec_review",
+  modelPolicy: "provider_default",
+  requestedModel: null,
+  actualModel: null,
+  effort: null,
+  contextTransferMode: "task_only",
+  executionAccessProfile: {},
+  gatewayPersistence: "durable",
+  sideEffect: "read_only",
+  revisions: { catalog: "c1", router: "r1", policy: "p1" },
+  gatewayFallback: "disabled",
+  nativeFallbackControl: "suppressed",
+  maturity: "stable"
+} as const;
 
 describe("v1 contracts", () => {
   it("keeps maturity and disposition independent", () => {
@@ -26,54 +46,23 @@ describe("v1 contracts", () => {
     expect(value.disposition).toBe("catalog_only");
   });
 
-  it("does not put a bound decision in a route plan", () => {
-    const parsed = RoutePlanSchema.parse({
-      contractVersion: "1.0",
-      routePlanId: "plan-1",
-      gatewayPersistenceMode: "auto",
-      planStorage: "process_local",
-      createdAt: "2026-07-10T00:00:00.000Z",
-      expiresAt: "2026-07-10T00:05:00.000Z",
-      revisions: { catalog: "c1", router: "r1", policy: "p1" },
-      candidates: [],
-      rejected: []
+  it("binds a decision to exactly one provider, operation, and driver", () => {
+    const parsed = RouteDecisionSchema.parse(BOUND_DECISION);
+
+    expect(parsed).toMatchObject({
+      provider: "codex",
+      operationId: "codex.request",
+      driverId: "codex.exec_review",
+      gatewayFallback: "disabled"
     });
-
-    expect(parsed).not.toHaveProperty("routeDecisionId");
+    // A decision names one binding; there is no candidate set to fall back to.
+    expect(parsed).not.toHaveProperty("candidates");
+    expect(parsed).not.toHaveProperty("routePlanId");
   });
 
-  it("rejects a bound decision supplied to a route plan", () => {
-    expect(() =>
-      RoutePlanSchema.parse({
-        contractVersion: "1.0",
-        routePlanId: "plan-1",
-        gatewayPersistenceMode: "auto",
-        planStorage: "process_local",
-        createdAt: "2026-07-10T00:00:00.000Z",
-        expiresAt: "2026-07-10T00:05:00.000Z",
-        revisions: { catalog: "c1", router: "r1", policy: "p1" },
-        candidates: [],
-        rejected: [],
-        routeDecisionId: "decision-1"
-      })
-    ).toThrow();
-  });
-
-  it("rejects the legacy ambiguous storage field on a route plan", () => {
-    expect(() =>
-      RoutePlanSchema.parse({
-        contractVersion: "1.0",
-        routePlanId: "plan-1",
-        gatewayPersistenceMode: "auto",
-        planStorage: "process_local",
-        storage: "process_local",
-        createdAt: "2026-07-10T00:00:00.000Z",
-        expiresAt: "2026-07-10T00:05:00.000Z",
-        revisions: { catalog: "c1", router: "r1", policy: "p1" },
-        candidates: [],
-        rejected: []
-      })
-    ).toThrow();
+  it("rejects a decision that leaves the Gateway free to substitute a provider", () => {
+    expect(() => RouteDecisionSchema.parse({ ...BOUND_DECISION, gatewayFallback: "enabled" })).toThrow();
+    expect(() => RouteDecisionSchema.parse({ ...BOUND_DECISION, provider: "not-a-provider" })).toThrow();
   });
 
   it("returns identical compact JSON in text and structuredContent", () => {

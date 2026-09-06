@@ -56,7 +56,6 @@ export interface PolicyDenialInput {
   phase: string;
   code: string;
   reason: string;
-  routeMode: "manual" | "agent" | "auto";
   responseMode: "sync" | "async";
 }
 
@@ -67,7 +66,6 @@ export interface PolicyDenialAggregate {
   phase: string;
   code: string;
   reason: string;
-  routeMode: PolicyDenialInput["routeMode"];
   responseMode: PolicyDenialInput["responseMode"];
   count: number;
   firstSeenAt: string;
@@ -132,7 +130,6 @@ export class PolicyDenialRepository implements PolicyDenialSink {
     const phase = token(input.phase, "phase");
     const code = token(input.code, "code");
     const reason = token(input.reason, "reason");
-    const routeMode = token(input.routeMode, "route mode");
     const responseMode = token(input.responseMode, "response mode");
 
     this.store[POLICY_DENIAL_STATE_ACCESS](({ database, nowIso, nowMs }) => {
@@ -142,16 +139,16 @@ export class PolicyDenialRepository implements PolicyDenialSink {
       database.prepare(`
         INSERT INTO policy_denial_daily(
           day, public_operation, operation_id, provider, phase, code, reason,
-          route_mode, response_mode, count, first_seen_at, last_seen_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+          response_mode, count, first_seen_at, last_seen_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
         ON CONFLICT(
-          day, public_operation, operation_id, provider, phase, code, reason, route_mode, response_mode
+          day, public_operation, operation_id, provider, phase, code, reason, response_mode
         ) DO UPDATE SET
           count = policy_denial_daily.count + 1,
           last_seen_at = excluded.last_seen_at
       `).run(
         day, publicOperation, operationId, provider, phase, code, reason,
-        routeMode, responseMode, nowIso, nowIso
+        responseMode, nowIso, nowIso
       );
     });
   }
@@ -163,11 +160,11 @@ export class PolicyDenialRepository implements PolicyDenialSink {
       const since = dayAt(nowMs, boundedWindow - 1);
       const rows = database.prepare(`
         SELECT
-          public_operation, operation_id, provider, phase, code, reason, route_mode, response_mode,
+          public_operation, operation_id, provider, phase, code, reason, response_mode,
           SUM(count) AS count, MIN(first_seen_at) AS first_seen_at, MAX(last_seen_at) AS last_seen_at
         FROM policy_denial_daily
         WHERE day >= ?
-        GROUP BY public_operation, operation_id, provider, phase, code, reason, route_mode, response_mode
+        GROUP BY public_operation, operation_id, provider, phase, code, reason, response_mode
         ORDER BY count DESC, last_seen_at DESC
         LIMIT ?
       `).all(since, boundedLimit) as Array<{
@@ -177,7 +174,6 @@ export class PolicyDenialRepository implements PolicyDenialSink {
         phase: string;
         code: string;
         reason: string;
-        route_mode: PolicyDenialInput["routeMode"];
         response_mode: PolicyDenialInput["responseMode"];
         count: number;
         first_seen_at: string;
@@ -196,7 +192,6 @@ export class PolicyDenialRepository implements PolicyDenialSink {
           phase: row.phase,
           code: row.code,
           reason: row.reason,
-          routeMode: row.route_mode,
           responseMode: row.response_mode,
           count: Number(row.count),
           firstSeenAt: row.first_seen_at,

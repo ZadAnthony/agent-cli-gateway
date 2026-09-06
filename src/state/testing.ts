@@ -3,15 +3,8 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { RoutePlan } from "../contracts/index.js";
-
-import type { StoredRoutePlan } from "../routing/planStore.js";
-import { createGatewayRouterAuthority } from "../routing/planStore.js";
-import { candidateFactsHash } from "../routing/scoring.js";
-import type { RoutePlanConsumptionInput } from "../routing/types.js";
-import type { RouterCandidateInput, RouterPlanInput } from "../routing/types.js";
-import { normalizeExecutionPolicy } from "../policy/normalize.js";
-import type { CreateJobInput } from "./store.js";
+import type { RouteDecision } from "../contracts/index.js";
+import type { CreateBoundJobInput, CreateJobInput } from "./store.js";
 import { StateStore } from "./store.js";
 
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
@@ -46,7 +39,7 @@ export function openFixtureStateStore() {
 }
 
 const STATE_TABLES = new Set([
-  "route_plans", "route_plan_consumptions", "route_decisions", "jobs", "job_payloads",
+  "route_decisions", "jobs", "job_payloads",
   "idempotency_keys", "job_events", "job_event_receipts", "resource_locks", "sessions", "artifacts",
   "purge_audit", "leases", "policy_denial_daily"
 ]);
@@ -60,15 +53,6 @@ export function inspectStateRows(databasePath: string, table: string): Array<Rec
   const database = stateDatabase(databasePath);
   try {
     return database.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all() as Array<Record<string, unknown>>;
-  } finally {
-    database.close();
-  }
-}
-
-export function corruptRoutePlanPayload(databasePath: string, routePlanId: string, payload: string): void {
-  const database = stateDatabase(databasePath);
-  try {
-    database.prepare("UPDATE route_plans SET payload_json = ? WHERE route_plan_id = ?").run(payload, routePlanId);
   } finally {
     database.close();
   }
@@ -122,134 +106,44 @@ export function seedBackupCanaries(databasePath: string): void {
   }
 }
 
-function routingCandidate(): RouterCandidateInput {
+/** A complete binding for one fixture dispatch: the store owns nothing else. */
+export function fixtureRouteDecision(
+  suffix: string,
+  overrides: Partial<RouteDecision> = {}
+): CreateBoundJobInput["decision"] {
   return {
+    routeDecisionId: `route-decision-${suffix}`,
     provider: "codex",
     operationId: "codex.request",
     driverId: "codex.fixture",
-    availability: "available",
-    maturity: "stable",
-    driverMaturity: "stable",
-    disposition: "exposed",
-    registered: true,
-    authentication: "ready",
-    requestedModelEligibility: "eligible",
-    inputModalities: ["text"],
-    operationRequirements: { sideEffect: "read_only", workspaceScope: "workspace", networkDomains: [], tools: ["request"] },
-    policyDescriptor: {
-      provider: "codex",
-      driverId: "codex.fixture",
-      supports: {
-        workspaceScope: ["workspace"], ambientConfig: ["native"], memory: ["disabled"], sandboxStrength: ["none"],
-        providerLocalPersistence: "supported", providerServiceNoRetention: true, networkDenial: [],
-        networkEnforcement: {}, toolPolicy: "provider_policy", knownTools: ["request"], writableRoots: "provider_policy"
-      }
-    },
-    nativeFallbackControl: "suppressed",
-    actualModelVerification: true,
-    uniqueCapabilityFit: 1,
-    taskAffinity: 1,
-    quality: 1,
-    speed: 1
-  };
-}
-
-function routingInput(suffix: string, storage: "process_local" | "durable"): RouterPlanInput {
-  return {
-    requestHash: `request-${suffix}`,
-    catalogRevision: "catalog-1",
-    policyRevision: "policy-1",
-    requestedPlanStorage: storage,
-    candidates: [routingCandidate()],
-    policy: normalizeExecutionPolicy({ gatewayPersistenceMode: "durable" }, { provider: "codex" }),
-    requiredInputModalities: ["text"],
     modelPolicy: "provider_default",
-    preference: "balanced",
-    originProvider: "codex",
-    offloadPolicy: "allow_primary",
-    allowedProviders: ["codex"],
-    deniedProviders: [],
-    experimentalOperationOptIns: []
+    requestedModel: null,
+    actualModel: null,
+    effort: null,
+    contextTransferMode: "task_only",
+    executionAccessProfile: {},
+    gatewayPersistence: "durable",
+    sideEffect: "read_only",
+    revisions: { catalog: "catalog-1", router: "router-1", policy: "policy-1" },
+    nativeFallbackControl: "suppressed",
+    maturity: "stable",
+    ...overrides
   };
 }
 
-function commandFor(plan: RoutePlan, suffix: string): RoutePlanConsumptionInput {
-  const candidate = routingCandidate();
+export function fixtureBoundJob(
+  suffix: string,
+  requestHash: string,
+  overrides: Partial<CreateBoundJobInput> = {}
+): CreateBoundJobInput {
   return {
-    routePlanId: plan.routePlanId,
-    candidateId: plan.candidates[0]!.candidateId,
-    requestHash: `request-${suffix}`,
-    expectedRevisions: plan.revisions,
-    currentCandidateFactsHash: candidateFactsHash(candidate)
-  };
-}
-
-export function durableRouteFixture(store: StateStore, suffix = "1") {
-  const authority = store.createRoutePlanAuthority({
-    routerRevision: "router-1",
-    providerOrder: ["codex", "claude", "grok", "agy"],
-    costClasses: { codex: "standard", claude: "standard", grok: "standard", agy: "standard" },
-    clock: () => new Date(NOW),
-    idFactory: () => `route-plan-${suffix}`
-  });
-  const plan = authority.router.plan(routingInput(suffix, "durable"));
-  return { router: authority.router, planStore: authority.routePlanStore, command: commandFor(plan, suffix) };
-}
-
-export function processRouteFixture(suffix = "process") {
-  const authority = createGatewayRouterAuthority({
-    routerRevision: "router-1",
-    providerOrder: ["codex", "claude", "grok", "agy"],
-    costClasses: { codex: "standard", claude: "standard", grok: "standard", agy: "standard" },
-    clock: () => new Date(NOW),
-    idFactory: () => `route-plan-${suffix}`
-  });
-  const plan = authority.router.plan(routingInput(suffix, "process_local"));
-  return { router: authority.router, planStore: authority.routePlanStore, command: commandFor(plan, suffix) };
-}
-
-export function untrustedDurableRouteFixture(store: StateStore, suffix = "untrusted") {
-  const candidate = {
-    candidateId: `candidate-${suffix}`, provider: "codex" as const, operationId: "codex.request",
-    driverId: "codex.fixture", score: 1, explanation: ["fixture"]
-  };
-  const record: StoredRoutePlan = {
-    plan: {
-      contractVersion: "1.0",
-      routePlanId: `route-plan-${suffix}`,
-      gatewayPersistenceMode: "durable",
-      planStorage: "durable",
-      createdAt: NOW,
-      expiresAt: "2026-07-11T00:05:00.000Z",
-      revisions: { catalog: "catalog-1", router: "router-1", policy: "policy-1" },
-      candidates: [candidate],
-      rejected: []
+    requestHash,
+    decision: fixtureRouteDecision(suffix),
+    job: {
+      jobId: `job-${suffix}`,
+      operationSpec: { version: 1, payloadRef: `payload-${suffix}` },
+      idempotencyKey: `idempotency-${suffix}`
     },
-    requestHash: `request-${suffix}`,
-    candidateFactsHashes: { [`candidate-${suffix}`]: `facts-${suffix}` },
-    candidateSecurityFacts: {
-      [`candidate-${suffix}`]: {
-        gatewayPersistence: "durable",
-        sideEffect: "read_only",
-        nativeFallbackControl: "suppressed",
-        maturity: "stable"
-      }
-    }
+    ...overrides
   };
-  store.create(record);
-  const planStore = store.createRoutePlanAuthority({
-    routerRevision: "router-1",
-    providerOrder: ["codex", "claude", "grok", "agy"],
-    costClasses: { codex: "standard", claude: "standard", grok: "standard", agy: "standard" },
-    clock: () => new Date(NOW),
-    idFactory: () => `unused-authority-${suffix}`
-  }).routePlanStore;
-  const command: RoutePlanConsumptionInput = {
-    routePlanId: record.plan.routePlanId,
-    candidateId: candidate.candidateId,
-    requestHash: record.requestHash,
-    expectedRevisions: record.plan.revisions,
-    currentCandidateFactsHash: `facts-${suffix}`
-  };
-  return { planStore, command };
 }

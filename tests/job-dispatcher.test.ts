@@ -574,8 +574,7 @@ if (argv[0] === "--version") {
         responseMode: "async",
         provider: "agy",
         cwd: process.cwd(),
-        idempotencyKey: "delayed-detached-discovery",
-        policy: { riskAcknowledgement: "host_privileged_native_memory" }
+        idempotencyKey: "delayed-detached-discovery"
       }, {
         resolveExecutionService: () => runtime!.executionService,
         hostPrivilegedRouting: config.sideEffects.hostPrivilegedRouting
@@ -710,8 +709,7 @@ if (argv[0] === "--version") {
         responseMode: "async",
         provider: "grok",
         cwd: directory,
-        idempotencyKey: "detached-close-seed",
-        policy: { riskAcknowledgement: "host_privileged_native_memory" }
+        idempotencyKey: "detached-close-seed"
       }, options);
       if (seed.structuredContent?.ok !== true) {
         throw new Error(`detached_close_seed_failed:${JSON.stringify(seed.structuredContent)}`);
@@ -809,8 +807,7 @@ if (argv[0] === "--version") {
         responseMode: "async",
         provider: "grok",
         cwd: directory,
-        idempotencyKey: "detached-spawn-failure",
-        policy: { riskAcknowledgement: "host_privileged_native_memory" }
+        idempotencyKey: "detached-spawn-failure"
       }, {
         resolveExecutionService: () => runtime!.executionService,
         hostPrivilegedRouting: config.sideEffects.hostPrivilegedRouting

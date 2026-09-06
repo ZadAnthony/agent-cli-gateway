@@ -23,10 +23,10 @@ const capabilities: ProviderCapabilities = {
   fields: [
     { name: "prompt", supported: true },
     { name: "outputFormat", supported: true },
-    { name: "jsonSchema", supported: true },
+    { name: "jsonSchema", supported: false, reason: "Structured-output contracts retired with the legacy provider facades." },
     { name: "sessionId", supported: true },
     { name: "tools", supported: true },
-    { name: "disableWebSearch", supported: true },
+    { name: "disableWebSearch", supported: false, reason: "Native search control retired with the legacy provider facades." },
     { name: "xSearch", supported: false, reason: "The dedicated X-search operation retired with the legacy provider facades." },
     { name: "imageGeneration", supported: false, reason: "Media operations retired with the legacy provider facades." },
     { name: "videoGeneration", supported: false, reason: "Media operations retired with the legacy provider facades." }

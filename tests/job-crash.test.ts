@@ -10,8 +10,7 @@ import { JobRepository } from "../src/jobs/repository.js";
 import type { JobLockRequest, OperationSpec } from "../src/jobs/types.js";
 import { JobWorker, type JobCrashPoint } from "../src/jobs/worker.js";
 import { driverEnforcementMatrix } from "../src/policy/enforcementMatrix.js";
-import { createGatewayRouterAuthority } from "../src/routing/planStore.js";
-import type { RouterPlanInput } from "../src/routing/types.js";
+import type { BindingFacts } from "../src/execution/service.js";
 import { openFixtureStateStore } from "../src/state/testing.js";
 
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
@@ -83,12 +82,10 @@ const durablePolicy = normalizeExecutionPolicy({
   memory: "disabled"
 }, { provider: "codex" });
 
-function durableRouting(input: ExecutionCreateRequest, requestHash: string): RouterPlanInput {
+function durableRouting(): BindingFacts {
   return {
-    requestHash,
     catalogRevision: "crash-catalog",
     policyRevision: "crash-policy",
-    requestedPlanStorage: "process_local",
     candidates: [{
       provider: "codex",
       operationId: "codex.request",
@@ -104,35 +101,19 @@ function durableRouting(input: ExecutionCreateRequest, requestHash: string): Rou
       operationRequirements: { sideEffect: "read_only", workspaceScope: "workspace", networkDomains: [], tools: [] },
       policyDescriptor: driverEnforcementMatrix["codex.exec_review"].descriptor,
       nativeFallbackControl: "verified_absent",
-      actualModelVerification: true,
-      uniqueCapabilityFit: 1,
-      taskAffinity: 1,
-      quality: 1,
-      speed: 1
+      actualModelVerification: true
     }],
-    policy: input.policy,
-    requiredInputModalities: ["text"],
-    modelPolicy: input.modelPolicy,
-    preference: "balanced",
-    originProvider: "codex",
-    offloadPolicy: "allow_primary",
-    allowedProviders: ["codex"],
-    deniedProviders: [],
+    enabledProviders: ["codex"],
     experimentalOperationOptIns: []
   };
 }
 
 function canonicalJob(repository: JobRepository, suffix: string) {
-  const authority = createGatewayRouterAuthority({
-    routerRevision: "crash-router",
-    providerOrder: durableConfig.routing.providerOrder,
-    costClasses: durableConfig.routing.costClasses
-  });
   const service = new ExecutionService({
     repository,
     config: durableConfig,
-    ...authority,
-    routing: durableRouting,
+    bindingRevision: "crash-router",
+    bindingFacts: durableRouting,
     driverBinding: () => ({
       descriptorHash: "crash-descriptor",
       discoveryRevision: "crash-discovery",
@@ -143,7 +124,7 @@ function canonicalJob(repository: JobRepository, suffix: string) {
     requestId: `crash-${suffix}`,
     publicOperation: "agent_run",
     responseMode: "async",
-    route: { mode: "manual", provider: "codex", operationId: "codex.request" },
+    route: { provider: "codex", operationId: "codex.request" },
     arguments: { prompt: suffix, cwd: process.cwd() },
     policy: durablePolicy,
     modelPolicy: "provider_default",

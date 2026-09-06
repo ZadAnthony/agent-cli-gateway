@@ -5,7 +5,7 @@ import {
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 
-import { CONTRACT_VERSION, RouteDecisionSchema, RoutePlanSchema } from "../contracts/index.js";
+import { CONTRACT_VERSION, RouteDecisionSchema } from "../contracts/index.js";
 import { OPERATION_SPEC_VERSION } from "../jobs/runtimeRevisions.js";
 import { CURRENT_SCHEMA_VERSION } from "./schema.js";
 
@@ -80,6 +80,20 @@ const TABLE_COLUMNS_V9: Record<string, readonly string[]> = {
   ]
 };
 
+/** Two-phase routing left the schema: only the bound decision survives. */
+const TABLE_COLUMNS_V10: Record<string, readonly string[]> = (() => {
+  const { route_plans: _plans, route_plan_consumptions: _consumptions, ...rest } = TABLE_COLUMNS_V9;
+  return {
+    ...rest,
+    route_decisions: ["route_decision_id", "payload_json", "created_at", "request_hash"],
+    jobs: TABLE_COLUMNS_V9.jobs!.filter(column => column !== "candidate_id" && column !== "binding_hash"),
+    idempotency_keys: TABLE_COLUMNS_V9.idempotency_keys!.filter(
+      column => column !== "candidate_id" && column !== "binding_hash"
+    ),
+    policy_denial_daily: TABLE_COLUMNS_V9.policy_denial_daily!.filter(column => column !== "route_mode")
+  };
+})();
+
 export type BackupErrorCode =
   | "backup_schema_mismatch"
   | "backup_invalid_metadata"
@@ -104,7 +118,8 @@ function actualColumns(database: DatabaseSync, table: string): string[] {
 
 function validateCoreConstraints(database: DatabaseSync, version: number): void {
   const requiredPrimaryKeys: Record<string, readonly string[]> = {
-    schema_migrations: ["version"], route_plans: ["route_plan_id"], route_plan_consumptions: ["route_plan_id"],
+    schema_migrations: ["version"],
+    ...(version >= 10 ? {} : { route_plans: ["route_plan_id"], route_plan_consumptions: ["route_plan_id"] }),
     route_decisions: ["route_decision_id"], jobs: ["job_id"], job_payloads: ["payload_id"],
     idempotency_keys: ["key"], resource_locks: ["resource_type", "resource_key"],
     sessions: ["gateway_session_id"], artifacts: ["manifest_id"], purge_audit: ["job_id"], leases: ["name"],
@@ -112,7 +127,7 @@ function validateCoreConstraints(database: DatabaseSync, version: number): void 
     ...(version >= 9 ? {
       policy_denial_daily: [
         "day", "public_operation", "operation_id", "provider", "phase", "code", "reason",
-        "route_mode", "response_mode"
+        ...(version >= 10 ? [] : ["route_mode"]), "response_mode"
       ]
     } : {})
   };
@@ -152,7 +167,7 @@ function validateCoreConstraints(database: DatabaseSync, version: number): void 
 
   if (version >= 2) {
     const expectedIndexes = [
-      ["route_decisions", "route_decisions_one_per_plan", "route_plan_id"],
+      ...(version >= 10 ? [] : [["route_decisions", "route_decisions_one_per_plan", "route_plan_id"]] as const),
       ["jobs", "jobs_one_per_route_decision", "route_decision_id"],
       ["idempotency_keys", "idempotency_one_per_job", "job_id"]
     ] as const;
@@ -231,7 +246,9 @@ function validateSchema(database: DatabaseSync, version: number): void {
                   ? TABLE_COLUMNS_V8
                   : version === 9
                     ? TABLE_COLUMNS_V9
-                    : undefined;
+                    : version === 10
+                      ? TABLE_COLUMNS_V10
+                      : undefined;
   if (!expected) throw new BackupError("backup_schema_mismatch", `unsupported backup schema version: ${version}`);
   for (const [table, columns] of Object.entries(expected)) {
     const actual = actualColumns(database, table);
@@ -320,7 +337,7 @@ function validateRows(exportValue: Record<string, unknown>): void {
   }
   for (const row of exportValue.routeDecisions as Array<Record<string, unknown>>) {
     token(row.routeDecisionId, "routeDecisionId");
-    token(row.routePlanId, "routePlanId", true);
+    if ("routePlanId" in row) token(row.routePlanId, "routePlanId", true);
     if ("candidateId" in row) token(row.candidateId, "candidateId", true);
     if ("requestHash" in row) token(row.requestHash, "decision requestHash");
     if ("bindingHash" in row) token(row.bindingHash, "decision bindingHash");
@@ -405,8 +422,9 @@ function validateRows(exportValue: Record<string, unknown>): void {
       throw new BackupError("backup_invalid_metadata", "invalid policy denial day");
     }
     for (const field of [
-      "publicOperation", "operationId", "provider", "phase", "code", "reason", "routeMode", "responseMode"
+      "publicOperation", "operationId", "provider", "phase", "code", "reason", "responseMode"
     ] as const) token(row[field], `policy denial ${field}`);
+    if ("routeMode" in row) token(row.routeMode, "policy denial routeMode");
     integer(row.count, "policy denial count");
     if ((row.count as number) < 1) throw new BackupError("backup_invalid_metadata", "invalid policy denial count");
     iso(row.firstSeenAt, "policy denial firstSeenAt");
@@ -416,13 +434,14 @@ function validateRows(exportValue: Record<string, unknown>): void {
 
 function exportForVersion(database: DatabaseSync, version: number, now: Date): Record<string, unknown> {
   const isV2 = version >= 2;
+  const bound = version >= 10;
   const exportValue: Record<string, unknown> = {
     format: "agent-cli-gateway-sanitized-state-v1",
     schemaVersion: version,
     exportedAt: now.toISOString(),
     schemaMigrations: version === 0 ? [] : rows(database,
       "SELECT version, applied_at AS appliedAt FROM schema_migrations ORDER BY version"),
-    routePlans: version === 0 ? [] : rows(database, version >= 4 ? `
+    routePlans: version === 0 || bound ? [] : rows(database, version >= 4 ? `
       SELECT route_plan_id AS routePlanId, expires_at AS expiresAt, consumed_at AS consumedAt,
              consumed_candidate_id AS consumedCandidateId, provenance
       FROM route_plans ORDER BY route_plan_id
@@ -431,7 +450,7 @@ function exportForVersion(database: DatabaseSync, version: number, now: Date): R
              consumed_candidate_id AS consumedCandidateId
       FROM route_plans ORDER BY route_plan_id
     `),
-    routeConsumptions: version === 0 ? [] : rows(database, isV2 ? `
+    routeConsumptions: version === 0 || bound ? [] : rows(database, isV2 ? `
       SELECT route_plan_id AS routePlanId, claim_type AS claimType, candidate_id AS candidateId,
              binding_hash AS bindingHash, request_hash AS requestHash, consumed_at_ms AS consumedAtMs,
              expires_at_ms AS expiresAtMs, retain_until_ms AS retainUntilMs
@@ -441,7 +460,10 @@ function exportForVersion(database: DatabaseSync, version: number, now: Date): R
              consumed_at AS consumedAt
       FROM route_plan_consumptions ORDER BY route_plan_id
     `),
-    routeDecisions: version === 0 ? [] : rows(database, isV2 ? `
+    routeDecisions: version === 0 ? [] : rows(database, bound ? `
+      SELECT route_decision_id AS routeDecisionId, request_hash AS requestHash, created_at AS createdAt
+      FROM route_decisions ORDER BY route_decision_id
+    ` : isV2 ? `
       SELECT route_decision_id AS routeDecisionId, route_plan_id AS routePlanId,
              candidate_id AS candidateId, binding_hash AS bindingHash,
              request_hash AS requestHash, created_at AS createdAt
@@ -482,7 +504,7 @@ function exportForVersion(database: DatabaseSync, version: number, now: Date): R
         FROM jobs
       )
       SELECT job_id AS jobId, state, request_hash AS requestHash, route_decision_id AS routeDecisionId,
-             candidate_id AS candidateId, binding_hash AS bindingHash, fence,
+             ${bound ? "" : "candidate_id AS candidateId, binding_hash AS bindingHash,"} fence,
              ${version >= 6 ? "event_cursor AS eventCursor," : ""}
              CASE WHEN valid_operation THEN json_extract(operation_spec_json, '$.contractVersion') END AS operationContractVersion,
              CASE WHEN valid_operation THEN json_extract(operation_spec_json, '$.stateSchemaVersion') END AS operationStateSchemaVersion,
@@ -533,10 +555,11 @@ function exportForVersion(database: DatabaseSync, version: number, now: Date): R
     `),
     policyDenials: version < 9 ? [] : rows(database, `
       SELECT day, public_operation AS publicOperation, operation_id AS operationId,
-             provider, phase, code, reason, route_mode AS routeMode, response_mode AS responseMode,
+             provider, phase, code, reason, ${bound ? "" : "route_mode AS routeMode,"} response_mode AS responseMode,
              count, first_seen_at AS firstSeenAt, last_seen_at AS lastSeenAt
       FROM policy_denial_daily
-      ORDER BY day, public_operation, operation_id, provider, phase, code, reason, route_mode, response_mode
+      ORDER BY day, public_operation, operation_id, provider, phase, code, reason,
+               ${bound ? "" : "route_mode,"} response_mode
     `)
   };
   validateRows(exportValue);
@@ -562,17 +585,44 @@ function parseObject(text: unknown, field: string): Record<string, unknown> {
   }
 }
 
+interface LegacyRoutePlan {
+  routePlanId: string;
+  expiresAt: string;
+  revisions: unknown;
+  candidates: Array<{ candidateId: string; provider: string; operationId: string; driverId: string }>;
+}
+
+/** Structural reader for the pre-v10 stored route plan. */
+function legacyRoutePlan(value: unknown): LegacyRoutePlan | undefined {
+  if (!value || Array.isArray(value) || typeof value !== "object") return undefined;
+  const plan = value as Record<string, unknown>;
+  if (typeof plan.routePlanId !== "string" || typeof plan.expiresAt !== "string" ||
+      !plan.revisions || !Array.isArray(plan.candidates)) return undefined;
+  const candidates: LegacyRoutePlan["candidates"] = [];
+  for (const entry of plan.candidates) {
+    if (!entry || Array.isArray(entry) || typeof entry !== "object") return undefined;
+    const candidate = entry as Record<string, unknown>;
+    if (["candidateId", "provider", "operationId", "driverId"].some(field => typeof candidate[field] !== "string")) {
+      return undefined;
+    }
+    candidates.push(candidate as unknown as LegacyRoutePlan["candidates"][number]);
+  }
+  return { routePlanId: plan.routePlanId, expiresAt: plan.expiresAt, revisions: plan.revisions, candidates };
+}
+
 function validateSemanticState(database: DatabaseSync, version: number): void {
   const foreignKeyViolations = database.prepare("PRAGMA foreign_key_check").all();
   if (foreignKeyViolations.length > 0) throw new BackupError("backup_schema_mismatch", "foreign key violation");
   if (version === 0) return;
 
-  for (const row of rows(database, version >= 4
+  for (const row of version >= 10 ? [] : rows(database, version >= 4
     ? "SELECT route_plan_id, payload_json, expires_at, consumed_at, provenance FROM route_plans"
     : "SELECT route_plan_id, payload_json, expires_at, consumed_at, NULL AS provenance FROM route_plans")) {
     const payload = parseObject(row.payload_json, "route plan payload");
-    const parsed = RoutePlanSchema.safeParse(payload.plan);
-    if (!parsed.success || parsed.data.routePlanId !== row.route_plan_id || parsed.data.expiresAt !== row.expires_at ||
+    // Route plans are a pre-v10 shape that migration 010 drops. Validate the
+    // stored record structurally; the Gateway no longer owns a plan contract.
+    const parsed = legacyRoutePlan(payload.plan);
+    if (!parsed || parsed.routePlanId !== row.route_plan_id || parsed.expiresAt !== row.expires_at ||
         typeof payload.requestHash !== "string" || !payload.candidateFactsHashes ||
         Array.isArray(payload.candidateFactsHashes) || typeof payload.candidateFactsHashes !== "object") {
       throw new BackupError("backup_invalid_metadata", "invalid route plan record");
@@ -580,10 +630,10 @@ function validateSemanticState(database: DatabaseSync, version: number): void {
     if (payload.candidateSecurityFacts !== undefined) {
       const factsMap = payload.candidateSecurityFacts;
       if (!factsMap || Array.isArray(factsMap) || typeof factsMap !== "object" ||
-          Object.keys(factsMap).length !== parsed.data.candidates.length) {
+          Object.keys(factsMap).length !== parsed.candidates.length) {
         throw new BackupError("backup_invalid_metadata", "invalid candidate security facts map");
       }
-      for (const candidate of parsed.data.candidates) {
+      for (const candidate of parsed.candidates) {
         const facts = (factsMap as Record<string, unknown>)[candidate.candidateId];
         if (!facts || Array.isArray(facts) || typeof facts !== "object") {
           throw new BackupError("backup_invalid_metadata", "missing candidate security facts");
@@ -622,15 +672,16 @@ function validateSemanticState(database: DatabaseSync, version: number): void {
   if (version >= 9) {
     for (const row of rows(database, `
       SELECT day, public_operation, operation_id, provider, phase, code, reason,
-             route_mode, response_mode, count, first_seen_at, last_seen_at
+             ${version >= 10 ? "" : "route_mode,"} response_mode, count, first_seen_at, last_seen_at
       FROM policy_denial_daily
     `)) {
       if (typeof row.day !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(row.day)) {
         throw new BackupError("backup_invalid_metadata", "invalid policy denial day");
       }
       for (const field of [
-        "public_operation", "operation_id", "provider", "phase", "code", "reason", "route_mode", "response_mode"
+        "public_operation", "operation_id", "provider", "phase", "code", "reason", "response_mode"
       ] as const) token(row[field], `policy denial ${field}`);
+      if (version < 10) token(row.route_mode, "policy denial route_mode");
       if (!Number.isSafeInteger(row.count) || Number(row.count) < 1) {
         throw new BackupError("backup_invalid_metadata", "invalid policy denial count");
       }
@@ -666,7 +717,8 @@ function validateSemanticState(database: DatabaseSync, version: number): void {
   if (version < 3) return;
 
   for (const row of rows(database, `
-    SELECT i.key, i.request_hash, i.route_decision_id, i.candidate_id, i.binding_hash,
+    SELECT i.key, i.request_hash, i.route_decision_id,
+           ${version >= 10 ? "" : "i.candidate_id, i.binding_hash,"}
            i.created_at_ms, i.retain_until_ms, j.created_at AS job_created_at,
            j.request_hash AS job_request_hash
     FROM idempotency_keys i
@@ -674,7 +726,9 @@ function validateSemanticState(database: DatabaseSync, version: number): void {
   `)) {
     token(row.key, "idempotency key");
     token(row.request_hash, "idempotency requestHash");
-    const bindingValues = [row.route_decision_id, row.candidate_id, row.binding_hash];
+    const bindingValues = version >= 10
+      ? [row.route_decision_id]
+      : [row.route_decision_id, row.candidate_id, row.binding_hash];
     const allNull = bindingValues.every(value => value === null);
     const allStrings = bindingValues.every(value => typeof value === "string");
     const jobCreatedAt = typeof row.job_created_at === "string" ? Date.parse(row.job_created_at) : Number.NaN;
@@ -684,6 +738,37 @@ function validateSemanticState(database: DatabaseSync, version: number): void {
         row.created_at_ms !== jobCreatedAt || row.retain_until_ms <= row.created_at_ms) {
       throw new BackupError("backup_invalid_metadata", "invalid idempotency retention or binding");
     }
+  }
+
+  if (version >= 10) {
+    // A bound job is one durable triple. Every decision must own exactly one
+    // job and one idempotency key, all three carrying the same request hash.
+    for (const row of rows(database, `
+      SELECT d.route_decision_id, d.request_hash AS decision_request, d.payload_json AS decision_payload,
+             j.job_id, j.request_hash AS job_request,
+             i.job_id AS idem_job, i.request_hash AS idem_request, i.route_decision_id AS idem_decision
+      FROM route_decisions d
+      LEFT JOIN jobs j ON j.route_decision_id = d.route_decision_id
+      LEFT JOIN idempotency_keys i ON i.job_id = j.job_id
+    `)) {
+      // A key is written with every new binding, but a job migrated from a
+      // pre-v10 database may predate one; the decision/job pair still must agree.
+      const hasIdempotency = row.idem_job !== null;
+      const identity = hasIdempotency
+        ? [row.decision_request, row.job_request, row.idem_request]
+        : [row.decision_request, row.job_request];
+      if (identity.some(value => typeof value !== "string") || new Set(identity).size !== 1 ||
+          row.job_id === null ||
+          (hasIdempotency && (row.job_id !== row.idem_job || row.idem_decision !== row.route_decision_id))) {
+        throw new BackupError("backup_invalid_metadata", "inconsistent binding graph");
+      }
+      const decision = RouteDecisionSchema.safeParse(parseObject(row.decision_payload, "route decision payload"));
+      if (!decision.success || decision.data.routeDecisionId !== row.route_decision_id ||
+          decision.data.gatewayFallback !== "disabled") {
+        throw new BackupError("backup_invalid_metadata", "invalid canonical route decision");
+      }
+    }
+    return;
   }
 
   const markers = rows(database, `
@@ -741,11 +826,11 @@ function validateSemanticState(database: DatabaseSync, version: number): void {
     }
     if (row.claim_type === "durable") {
       const planPayload = parseObject(row.plan_payload, "bound route plan payload");
-      const plan = RoutePlanSchema.safeParse(planPayload.plan);
-      const candidate = plan.success ? plan.data.candidates.find(item => item.candidateId === row.claim_candidate) : undefined;
-      if (!plan.success || !candidate || decision.data.provider !== candidate.provider ||
+      const plan = legacyRoutePlan(planPayload.plan);
+      const candidate = plan?.candidates.find(item => item.candidateId === row.claim_candidate);
+      if (!plan || !candidate || decision.data.provider !== candidate.provider ||
           decision.data.operationId !== candidate.operationId || decision.data.driverId !== candidate.driverId ||
-          JSON.stringify(decision.data.revisions) !== JSON.stringify(plan.data.revisions)) {
+          JSON.stringify(decision.data.revisions) !== JSON.stringify(plan.revisions)) {
         throw new BackupError("backup_invalid_metadata", "invalid canonical durable route decision");
       }
       const securityFacts = planPayload.candidateSecurityFacts;

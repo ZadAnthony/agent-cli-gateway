@@ -35,8 +35,6 @@ import {
   type CodexAppServerTurnExecutor
 } from "./codex/appServer.js";
 import {
-  compileGrokStructuredSchema,
-  type GrokValidatedSchema
 } from "./grok/normalize.js";
 import {
   compatibilityEvidenceHashes,
@@ -578,10 +576,6 @@ function discoverCompat(
 export interface CompatArgvOptions {
   requestedModel?: string | null;
   effort?: string | null;
-  /** Grok-only: a compiled public JSON schema for native structured output. */
-  jsonSchema?: string | null;
-  /** Grok-only: disable the native web-search capability for this request. */
-  disableWebSearch?: boolean;
   /** Fresh gateway-issued session id (Claude --session-id). */
   sessionId?: string | null;
   /** Resume an existing native session/conversation/thread id. */
@@ -623,10 +617,7 @@ export function argvFor(
       // Enforce the normalized read-only policy by removing native mutation
       // tools while retaining provider-native search. Ambient MCP servers may
       // initialize, but the model cannot call them or spawn subagents/shell edits.
-      // Grok 1.0.13 writes one JSON result envelope whenever --json-schema is
-      // present, even if a caller requests streaming-json. State that native
-      // format explicitly so the frozen command describes the actual result.
-      const argv = ["-p", prompt, "--output-format", options.jsonSchema ? "json" : "streaming-json"];
+      const argv = ["-p", prompt, "--output-format", "streaming-json"];
       if (options.memory !== "native") argv.push("--no-memory");
       if ((options.sideEffect ?? "read_only") === "read_only") {
         argv.push(
@@ -646,10 +637,8 @@ export function argvFor(
       }
       if (model) argv.push("--model", model);
       if (effort) argv.push("--reasoning-effort", effort);
-      if (options.jsonSchema) argv.push("--json-schema", options.jsonSchema);
       if (resumeId) argv.push("--resume", resumeId);
       else if (sessionId) argv.push("--session-id", sessionId);
-      if (options.disableWebSearch === true) argv.push("--disable-web-search");
       return argv;
     }
     case "agy": {
@@ -916,7 +905,6 @@ function compatibilityCodexTurn(
   }
   const ephemeral = !resumed &&
     (persistence === "suppress_if_supported" || persistence === "require_suppressed");
-  const structuredSchema = parseJson(data.arguments.jsonSchema, "jsonSchema");
   const session: CodexAppServerTurnInput["session"] = resumed
     ? {
         action: spec.operationId === "codex.continue_session" ? "continue" : "resume",
@@ -929,7 +917,6 @@ function compatibilityCodexTurn(
     modelPolicy: data.modelPolicy,
     ...(data.requestedModel === null ? {} : { requestedModel: data.requestedModel }),
     ...(data.effort === undefined || data.effort === null ? {} : { effort: data.effort }),
-    ...(structuredSchema === undefined ? {} : { structuredSchema }),
     images: Object.freeze(images),
     sandbox: compatibilityCodexSandbox(spec, context),
     webSearch: spec.operationId === "codex.web_search",
@@ -978,7 +965,6 @@ function createSimpleDriver(
     startedAtMs: number;
     requestedExactModel?: string;
     captureSessionId?: string;
-    grokValidatedSchema?: GrokValidatedSchema;
     agyLogFile?: string;
     codexTurn?: CodexAppServerTurnInput;
   }>();
@@ -1007,11 +993,6 @@ function createSimpleDriver(
         }
       }
       const data = binding(spec);
-      const grokRequest = provider === "grok" && spec.operationId === "grok.request";
-      const grokValidatedSchema = grokRequest && typeof data.arguments.jsonSchema === "string"
-        ? compileGrokStructuredSchema(parseJson(data.arguments.jsonSchema, "jsonSchema"))
-        : undefined;
-      const grokDisableWebSearch = grokRequest && data.arguments.disableWebSearch === true;
       const resume = isResumeOperation(spec.operationId);
       if (resume && context.policy && !context.policy.continuationIntent) {
         throw new Error("policy_denied: multi-turn resume requires continuation intent");
@@ -1035,8 +1016,7 @@ function createSimpleDriver(
         startedAtMs: number;
         requestedExactModel?: string;
         captureSessionId?: string;
-        grokValidatedSchema?: GrokValidatedSchema;
-        agyLogFile?: string;
+            agyLogFile?: string;
         codexTurn?: CodexAppServerTurnInput;
       } = {
         executable,
@@ -1045,8 +1025,6 @@ function createSimpleDriver(
           : argvFor(provider, agentPrompt, data.requestedModel, {
               requestedModel: data.requestedModel,
               effort: data.effort ?? null,
-              jsonSchema: grokValidatedSchema?.serialized ?? null,
-              disableWebSearch: grokDisableWebSearch,
               sessionId: captureSessionId,
               resumeId: resumeId ?? null,
               durableSession: resume || provider === "codex" || provider === "agy",
@@ -1064,7 +1042,7 @@ function createSimpleDriver(
         stdin: codexTurn ? "pipe" : "ignore",
         expectedOutputFormat: codexTurn
           ? "jsonl"
-          : grokValidatedSchema ? "json" : provider === "claude" ? "stream-json" : "text",
+          : provider === "claude" ? "stream-json" : "text",
         operationId: spec.operationId,
         startedAtMs: Date.now(),
         ...((provider === "codex" || provider === "claude") &&
@@ -1073,7 +1051,6 @@ function createSimpleDriver(
           : {}),
         ...(captureSessionId ? { captureSessionId } : {}),
         ...(resumeId ? { captureSessionId: resumeId } : {}),
-        ...(grokValidatedSchema ? { grokValidatedSchema } : {}),
         ...(agyLogFile ? { agyLogFile } : {}),
         ...(codexTurn ? { codexTurn } : {})
       };
@@ -1321,19 +1298,6 @@ function createSimpleDriver(
         text = grokTerminal.text ?? extractCompatText(completed.stdout, completed.stderr);
         extracted = grokTerminal.nativeSessionId;
         reportedActualModel = grokTerminal.actualModel;
-        if (command.grokValidatedSchema) {
-          if (!grokTerminal.hasStructuredOutput) {
-            failClosed("structured_output_invalid: Grok did not return the promised structuredOutput", "output_parse");
-          }
-          try {
-            structured = command.grokValidatedSchema.validate(grokTerminal.structuredOutput);
-          } catch (error) {
-            failClosed(
-              error instanceof Error ? error : new Error("structured_output_invalid: Grok structuredOutput was invalid"),
-              "output_parse"
-            );
-          }
-        }
       } else {
         text = extractCompatText(completed.stdout, completed.stderr);
         extracted = extractCompatSessionId(

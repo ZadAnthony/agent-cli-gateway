@@ -12,8 +12,7 @@ import { ExecutionService, type ExecutionCreateRequest } from "../src/execution/
 import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
 import { driverEnforcementMatrix } from "../src/policy/enforcementMatrix.js";
 import { runOwnedProcess } from "../src/process/runner.js";
-import { createGatewayRouterAuthority } from "../src/routing/planStore.js";
-import type { RouterPlanInput } from "../src/routing/types.js";
+import type { BindingFacts } from "../src/execution/service.js";
 import { openFixtureStateStore } from "../src/state/testing.js";
 
 async function waitForFile(path: string, timeoutMs = 2_000): Promise<string> {
@@ -54,16 +53,13 @@ const lifecyclePolicy = normalizeExecutionPolicy({
   memory: "disabled"
 }, { provider: "codex" });
 
-function lifecycleRouting(input: ExecutionCreateRequest, requestHash: string): RouterPlanInput {
-  const operationId = input.route.mode === "manual" ? input.route.operationId : "codex.request";
+function lifecycleRouting(input: ExecutionCreateRequest): BindingFacts {
   return {
-    requestHash,
     catalogRevision: "lifecycle-catalog",
     policyRevision: "lifecycle-policy",
-    requestedPlanStorage: "process_local",
     candidates: [{
       provider: "codex",
-      operationId,
+      operationId: input.route.operationId,
       driverId: "codex.exec_review",
       availability: "available",
       maturity: "stable",
@@ -76,35 +72,19 @@ function lifecycleRouting(input: ExecutionCreateRequest, requestHash: string): R
       operationRequirements: { sideEffect: "read_only", workspaceScope: "workspace", networkDomains: [], tools: [] },
       policyDescriptor: driverEnforcementMatrix["codex.exec_review"].descriptor,
       nativeFallbackControl: "verified_absent",
-      actualModelVerification: true,
-      uniqueCapabilityFit: 1,
-      taskAffinity: 1,
-      quality: 0.5,
-      speed: 0.5
+      actualModelVerification: true
     }],
-    policy: input.policy,
-    requiredInputModalities: ["text"],
-    modelPolicy: input.modelPolicy,
-    preference: "balanced",
-    originProvider: "codex",
-    offloadPolicy: "allow_primary",
-    allowedProviders: ["codex"],
-    deniedProviders: [],
+    enabledProviders: ["codex"],
     experimentalOperationOptIns: []
   };
 }
 
 function canonicalJob(repository: JobRepository, suffix: string, continuation = false) {
-  const authority = createGatewayRouterAuthority({
-    routerRevision: "lifecycle-router",
-    providerOrder: lifecycleConfig.routing.providerOrder,
-    costClasses: lifecycleConfig.routing.costClasses
-  });
   const service = new ExecutionService({
     repository,
     config: lifecycleConfig,
-    ...authority,
-    routing: lifecycleRouting,
+    bindingRevision: "lifecycle-router",
+    bindingFacts: lifecycleRouting,
     driverBinding: () => ({
       descriptorHash: "lifecycle-descriptor",
       discoveryRevision: "lifecycle-discovery",
@@ -117,7 +97,6 @@ function canonicalJob(repository: JobRepository, suffix: string, continuation = 
     publicOperation: continuation ? "agent_continue" : "job_start",
     responseMode: "async",
     route: {
-      mode: "manual",
       provider: "codex",
       operationId: continuation ? "codex.resume_session" : "codex.request"
     },

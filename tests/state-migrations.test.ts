@@ -8,10 +8,15 @@ import { describe, expect, it } from "vitest";
 import { CONTRACT_VERSION, type RouteDecision } from "../src/contracts/index.js";
 import { immutableRequestHash } from "../src/jobs/idempotency.js";
 import { OPERATION_SPEC_VERSION } from "../src/jobs/runtimeRevisions.js";
-import { routeBindingHash, type StoredRoutePlan } from "../src/routing/planStore.js";
-import type { RoutePlanConsumptionInput } from "../src/routing/types.js";
 import { migrate, schemaVersion } from "../src/state/migrate.js";
 import { migration001 } from "../src/state/migrations/001-v1.js";
+import { migration002 } from "../src/state/migrations/002-harden-state.js";
+import { migration003 } from "../src/state/migrations/003-close-binding-gaps.js";
+import { migration004 } from "../src/state/migrations/004-plan-provenance.js";
+import { migration005 } from "../src/state/migrations/005-durable-jobs.js";
+import { migration006 } from "../src/state/migrations/006-sessions-events.js";
+import { migration007 } from "../src/state/migrations/007-session-projections-event-receipts.js";
+import { migration008 } from "../src/state/migrations/008-job-event-queue-cap.js";
 import { CURRENT_SCHEMA_VERSION } from "../src/state/schema.js";
 import { StateStore } from "../src/state/store.js";
 import { createFixtureDirectory, inspectStateRows } from "../src/state/testing.js";
@@ -24,11 +29,24 @@ function rawDatabase(path: string): DatabaseSyncType {
   return new DatabaseSync(path);
 }
 
-function createV1(path: string): DatabaseSyncType {
+const LEGACY_MIGRATIONS = [
+  migration001, migration002, migration003, migration004,
+  migration005, migration006, migration007, migration008
+] as const;
+
+/** Builds a database at an exact historical schema version from its own migrations. */
+function createAtVersion(path: string, version: number): DatabaseSyncType {
   const database = rawDatabase(path);
-  database.exec(migration001.sql);
-  database.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (1, ?)").run(NOW);
+  for (const migration of LEGACY_MIGRATIONS.filter(item => item.version <= version)) {
+    database.exec(migration.sql);
+    database.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+      .run(migration.version, NOW);
+  }
   return database;
+}
+
+function createV1(path: string): DatabaseSyncType {
+  return createAtVersion(path, 1);
 }
 
 function legacyDecision(routeDecisionId: string): RouteDecision {
@@ -53,60 +71,52 @@ function legacyDecision(routeDecisionId: string): RouteDecision {
   };
 }
 
+/** A v1 database whose bound graph was written by the retired two-phase router. */
 function createPopulatedV1(path: string, suffix = "legacy", withIdempotencyKey = true) {
   const database = createV1(path);
-  const candidate = {
-    candidateId: `candidate-${suffix}`,
-    provider: "codex" as const,
-    operationId: "codex.request",
-    driverId: "codex.fixture",
-    score: 1,
-    explanation: ["legacy fixture"]
-  };
-  const record: StoredRoutePlan = {
+  const candidateId = `candidate-${suffix}`;
+  const bindingHash = `binding-${suffix}`;
+  const requestHash = `request-${suffix}`;
+  const routePlanId = `route-plan-${suffix}`;
+  const routeDecisionId = `legacy-decision-${suffix}`;
+  const jobId = `legacy-job-${suffix}`;
+  const plan = {
     plan: {
       contractVersion: CONTRACT_VERSION,
-      routePlanId: `route-plan-${suffix}`,
+      routePlanId,
       gatewayPersistenceMode: "durable",
       planStorage: "durable",
       createdAt: NOW,
       expiresAt: "2026-07-11T00:05:00.000Z",
       revisions: { catalog: "catalog-1", router: "router-1", policy: "policy-1" },
-      candidates: [candidate],
+      candidates: [{
+        candidateId, provider: "codex", operationId: "codex.request",
+        driverId: "codex.fixture", score: 1, explanation: ["legacy fixture"]
+      }],
       rejected: []
     },
-    requestHash: `request-${suffix}`,
-    candidateFactsHashes: { [candidate.candidateId]: `facts-${suffix}` },
-    consumedCandidateId: candidate.candidateId
+    requestHash,
+    candidateFactsHashes: { [candidateId]: `facts-${suffix}` },
+    consumedCandidateId: candidateId
   };
-  const command: RoutePlanConsumptionInput = {
-    routePlanId: record.plan.routePlanId,
-    candidateId: candidate.candidateId,
-    requestHash: record.requestHash,
-    expectedRevisions: record.plan.revisions,
-    currentCandidateFactsHash: record.candidateFactsHashes[candidate.candidateId]!
-  };
-  const bindingHash = routeBindingHash(command);
-  const routeDecisionId = `legacy-decision-${suffix}`;
-  const jobId = `legacy-job-${suffix}`;
   database.prepare(`
     INSERT INTO route_plans(
       route_plan_id, payload_json, expires_at, consumed_at, consumed_candidate_id, consumed_binding_hash
     ) VALUES (?, ?, ?, ?, ?, ?)
-  `).run(record.plan.routePlanId, JSON.stringify(record), record.plan.expiresAt, NOW, candidate.candidateId, bindingHash);
+  `).run(routePlanId, JSON.stringify(plan), plan.plan.expiresAt, NOW, candidateId, bindingHash);
   database.prepare("INSERT INTO route_plan_consumptions VALUES (?, ?, ?, ?)")
-    .run(record.plan.routePlanId, candidate.candidateId, bindingHash, NOW);
+    .run(routePlanId, candidateId, bindingHash, NOW);
   database.prepare("INSERT INTO route_decisions VALUES (?, ?, ?, ?)")
-    .run(routeDecisionId, record.plan.routePlanId, JSON.stringify(legacyDecision(routeDecisionId)), NOW);
+    .run(routeDecisionId, routePlanId, JSON.stringify(legacyDecision(routeDecisionId)), NOW);
   database.prepare(`
     INSERT INTO jobs(job_id, state, operation_spec_json, request_hash, route_decision_id, created_at, updated_at)
     VALUES (?, 'queued', '{}', ?, ?, ?, ?)
-  `).run(jobId, record.requestHash, routeDecisionId, NOW, NOW);
+  `).run(jobId, requestHash, routeDecisionId, NOW, NOW);
   if (withIdempotencyKey) {
     database.prepare("INSERT INTO idempotency_keys VALUES (?, ?, ?)")
-      .run(`legacy-key-${suffix}`, record.requestHash, jobId);
+      .run(`legacy-key-${suffix}`, requestHash, jobId);
   }
-  return { database, record, command, bindingHash, routeDecisionId, jobId };
+  return { database, requestHash, routeDecisionId, jobId, idempotencyKey: `legacy-key-${suffix}` };
 }
 
 function v8OperationSpec(extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -174,22 +184,7 @@ describe("StateStore migrations", () => {
   it("upgrades both v6 and the previously published-in-branch v7 shape", () => {
     for (const version of [6, 7]) {
       const path = join(createFixtureDirectory(), `state-v${version}.sqlite`);
-      StateStore.open({ path, clock: () => new Date(NOW) }).close();
-      const legacy = rawDatabase(path);
-      legacy.prepare("DELETE FROM schema_migrations WHERE version > ?").run(version);
-      legacy.exec("DROP TABLE policy_denial_daily");
-      legacy.exec("ALTER TABLE jobs DROP COLUMN event_queue_cap");
-      if (version === 6) {
-        legacy.exec(`
-          DROP TABLE job_event_receipts;
-          DROP INDEX sessions_latest_identity;
-          ALTER TABLE sessions DROP COLUMN provider;
-          ALTER TABLE sessions DROP COLUMN workspace_identity;
-          ALTER TABLE sessions DROP COLUMN state;
-          ALTER TABLE sessions DROP COLUMN last_used_at;
-        `);
-      }
-      legacy.close();
+      createAtVersion(path, version).close();
 
       const upgraded = StateStore.open({ path, clock: () => new Date(NOW) });
       try {
@@ -213,10 +208,7 @@ describe("StateStore migrations", () => {
   it("upgrades only compatible populated v8 queued operation specs and preserves their backup projection", () => {
     const directory = createFixtureDirectory();
     const path = join(directory, "state-v8.sqlite");
-    StateStore.open({ path, clock: () => new Date(NOW) }).close();
-    const legacy = rawDatabase(path);
-    legacy.prepare("DELETE FROM schema_migrations WHERE version = 9").run();
-    legacy.exec("DROP TABLE policy_denial_daily");
+    const legacy = createAtVersion(path, 8);
     legacy.prepare(`
       INSERT INTO jobs(job_id, state, operation_spec_json, request_hash, created_at, updated_at)
       VALUES (?, 'queued', ?, ?, ?, ?)
@@ -379,51 +371,33 @@ describe("StateStore migrations", () => {
     }
   });
 
-  it("backfills an unambiguous populated v1 graph and preserves replay and backup", () => {
+  it("drops the retired route-plan graph from a populated v1 database and preserves replay", () => {
     const directory = createFixtureDirectory();
     const path = join(directory, "state.sqlite");
     const legacy = createPopulatedV1(path);
     legacy.database.close();
     const store = StateStore.open({ path, clock: () => new Date(NOW) });
     try {
-      const marker = inspectStateRows(path, "route_plan_consumptions")[0];
+      expect(store.schemaVersion()).toBe(CURRENT_SCHEMA_VERSION);
       const decision = inspectStateRows(path, "route_decisions")[0];
       const job = inspectStateRows(path, "jobs")[0];
       const idempotency = inspectStateRows(path, "idempotency_keys")[0];
-      for (const row of [marker, decision, job, idempotency]) {
-        expect(row).toMatchObject({
-          candidate_id: legacy.command.candidateId,
-          binding_hash: legacy.bindingHash,
-          request_hash: legacy.command.requestHash
-        });
+      for (const row of [decision, job, idempotency]) {
+        expect(row).toMatchObject({ request_hash: legacy.requestHash });
+        expect(row).not.toHaveProperty("candidate_id");
+        expect(row).not.toHaveProperty("binding_hash");
       }
-      expect(marker).toMatchObject({ claim_type: "durable" });
-      expect(inspectStateRows(path, "route_plans")[0]).toMatchObject({ provenance: "legacy_verified_v1" });
-      let planTouched = false;
-      const replay = store.transaction(tx => tx.bindRouteAndCreateJob({
-        routePlanStore: {
-          reserveForBinding: () => {
-            planTouched = true;
-            throw new Error("legacy replay must not consume");
-          }
-        },
-        command: legacy.command,
-        decision: {
-          routeDecisionId: "ignored-replay-decision",
-          modelPolicy: "provider_default",
-          requestedModel: null,
-          actualModel: null,
-          effort: null,
-          contextTransferMode: "task_only",
-          executionAccessProfile: {},
-          gatewayPersistence: "durable",
-          sideEffect: "read_only",
-          nativeFallbackControl: "suppressed",
-          maturity: "stable"
-        },
-        job: { jobId: "ignored-replay-job", operationSpec: {}, idempotencyKey: "legacy-key-legacy" }
+      expect(decision).not.toHaveProperty("route_plan_id");
+      expect(() => inspectStateRows(path, "route_plans")).toThrowError(TypeError);
+
+      // The migrated bound triple must still replay for the same key.
+      const { contractVersion: _contract, gatewayFallback: _fallback, ...replayDecision } =
+        legacyDecision("ignored-replay-decision");
+      const replay = store.transaction(tx => tx.createBoundJob({
+        requestHash: legacy.requestHash,
+        decision: replayDecision,
+        job: { jobId: "ignored-replay-job", operationSpec: {}, idempotencyKey: legacy.idempotencyKey }
       }));
-      expect(planTouched).toBe(false);
       expect(replay).toMatchObject({
         replayed: true,
         decision: { routeDecisionId: legacy.routeDecisionId },
@@ -436,33 +410,13 @@ describe("StateStore migrations", () => {
     }
   });
 
-  it("refuses an ambiguous populated v1 binding graph with a typed error", () => {
-    const path = join(createFixtureDirectory(), "state.sqlite");
-    const legacy = createPopulatedV1(path, "ambiguous");
-    legacy.database.prepare("DELETE FROM idempotency_keys WHERE job_id = ?").run(legacy.jobId);
-    legacy.database.prepare("DELETE FROM jobs WHERE job_id = ?").run(legacy.jobId);
-    legacy.database.prepare("DELETE FROM route_decisions WHERE route_decision_id = ?").run(legacy.routeDecisionId);
-    legacy.database.close();
-    expect(() => StateStore.open({ path, clock: () => new Date(NOW) }))
-      .toThrowError(expect.objectContaining({ code: "legacy_binding_ambiguous" }));
-    const inspected = rawDatabase(path);
-    expect(schemaVersion(inspected)).toBe(1);
-    inspected.close();
-  });
-
-  it("backfills an unambiguous legacy binding graph with no optional idempotency key", () => {
+  it("migrates a legacy bound graph that never had an idempotency key", () => {
     const directory = createFixtureDirectory();
     const path = join(directory, "state.sqlite");
     const legacy = createPopulatedV1(path, "zero-key", false);
     legacy.database.close();
     const store = StateStore.open({ path, clock: () => new Date(NOW) });
     try {
-      expect(inspectStateRows(path, "route_plan_consumptions")[0]).toMatchObject({
-        candidate_id: legacy.command.candidateId,
-        binding_hash: legacy.bindingHash,
-        request_hash: legacy.command.requestHash,
-        claim_type: "durable"
-      });
       expect(inspectStateRows(path, "route_decisions")).toHaveLength(1);
       expect(inspectStateRows(path, "jobs")).toHaveLength(1);
       expect(inspectStateRows(path, "idempotency_keys")).toEqual([]);
@@ -517,8 +471,8 @@ describe("StateStore migrations", () => {
       database => database.exec("DROP INDEX idempotency_one_per_job"),
       database => database.prepare("UPDATE jobs SET state = 'unknown_state'").run(),
       database => database.exec(`
-        DROP INDEX route_decisions_one_per_plan;
-        CREATE UNIQUE INDEX route_decisions_one_per_plan ON route_decisions(request_hash);
+        DROP INDEX jobs_one_per_route_decision;
+        CREATE UNIQUE INDEX jobs_one_per_route_decision ON jobs(request_hash);
       `),
       database => database.exec(`
         DROP TABLE artifacts;

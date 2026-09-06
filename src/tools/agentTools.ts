@@ -31,8 +31,7 @@ const AgentArgsSchema = z.object({
   effort: z.string().min(1).optional(),
   cwd: z.string().min(1).optional(),
   access: z.enum(["read_only", "workspace_write", "full_access"]).optional(),
-  sessionId: z.string().min(1).optional(),
-  policy: z.record(z.unknown()).optional()
+  sessionId: z.string().min(1).optional()
 }).strict();
 
 const AgentSessionsArgsSchema = z.object({
@@ -640,19 +639,12 @@ function applyAccessPolicyPatch(
   return { ...withoutNativePermissions, ...accessPolicyPatch(access) };
 }
 
+/** This turn's access: what the caller asked for, else what the session ran under. */
 function requestedAccess(
   access: ExplicitAccess | undefined,
-  callerPolicy: Record<string, unknown>,
   inheritedAccess?: RequestedAccess
-): { access: RequestedAccess; applyPatch: boolean } {
-  if (access) return { access, applyPatch: true };
-  const legacy = callerPolicy.sideEffect;
-  if (legacy === "read_only" || legacy === "workspace_write" || legacy === "external_write") {
-    return { access: legacy, applyPatch: callerPolicy.sideEffectPolicy === undefined ||
-      (legacy === "workspace_write" && callerPolicy.writableRoots === undefined) };
-  }
-  if (inheritedAccess) return { access: inheritedAccess, applyPatch: true };
-  return { access: "workspace_write", applyPatch: true };
+): RequestedAccess {
+  return access ?? inheritedAccess ?? "workspace_write";
 }
 
 interface ResolvedModel {
@@ -701,13 +693,6 @@ export async function callAgentTool(
   if (name === "agent_read") return callAgentRead(args, options, requestId);
   const parsed = AgentArgsSchema.safeParse(args ?? {});
   if (!parsed.success) return validationError(name, requestId, "Agent input does not match the schema.");
-  if (parsed.data.policy && Object.hasOwn(parsed.data.policy, "nativePermissions")) {
-    return validationError(
-      name,
-      requestId,
-      'policy.nativePermissions is internal. Use access: "full_access" for an explicit Antigravity full-access run.'
-    );
-  }
   if (name === "agent_continue" && !parsed.data.sessionId) {
     return validationError(name, requestId, `${name} requires a verified Gateway session id.`);
   }
@@ -801,38 +786,31 @@ export async function callAgentTool(
   try {
     const policyProvider = provider ?? (name === "agent_continue" ? "claude" : "codex");
     const storedAccess = continuationSession?.executionAccessProfile;
+    // An explicit-paths scope is only usable when its roots were stored with
+    // it; otherwise this turn falls back to the requested access scope.
+    const storedRoots = storedAccess?.writableRoots;
+    const storedScope = storedAccess?.workspaceScope === "explicit_paths" && !storedRoots
+      ? undefined
+      : storedAccess?.workspaceScope;
     const callerPolicy: Record<string, unknown> = {
-      ...(storedAccess?.workspaceScope ? { workspaceScope: storedAccess.workspaceScope } : {}),
+      ...(storedScope ? { workspaceScope: storedScope } : {}),
       ...(storedAccess?.sandboxStrength ? { requiredSandboxStrength: storedAccess.sandboxStrength } : {}),
-      ...(storedAccess?.writableRoots ? { writableRoots: [...storedAccess.writableRoots] } : {}),
-      // Memory describes context use for this turn, not a permanent session
-      // preference. Explicit continuation selects the native continuation
-      // default unless the caller supplies policy.memory for this turn.
-      ...parsed.data.policy
+      ...(storedRoots ? { writableRoots: [...storedRoots] } : {})
     };
-    const access = requestedAccess(parsed.data.access, callerPolicy, inheritedAccess(continuationSession));
-    if (continuationSession && callerPolicy.workspaceScope === "explicit_paths" &&
-        callerPolicy.writableRoots === undefined && access.access !== "read_only" && access.access !== "full_access") {
-      return sessionError(name, requestId,
-        "This session has no stored writable roots. Pass policy.writableRoots with its original allowed paths, or explicitly choose a new workspace scope.");
-    }
+    const access = requestedAccess(parsed.data.access, inheritedAccess(continuationSession));
     const policy = normalizeExecutionPolicy({
-      ...(access.applyPatch ? applyAccessPolicyPatch(callerPolicy, access.access) : callerPolicy),
+      ...applyAccessPolicyPatch(callerPolicy, access),
       continuationIntent: name !== "agent_run",
       gatewayPersistenceMode: parsed.data.responseMode === "async"
         ? (callerPolicy.gatewayPersistenceMode ?? "durable") as "auto" | "ephemeral" | "durable"
         : (callerPolicy.gatewayPersistenceMode ?? "auto") as "auto" | "ephemeral" | "durable",
       requiresDurablePersistence: parsed.data.responseMode === "async",
-      ...hostPrivilegePolicyPatch(
-        policyProvider,
-        options.hostPrivilegedRouting ?? "disabled",
-        callerPolicy.riskAcknowledgement
-      )
+      ...hostPrivilegePolicyPatch(policyProvider, options.hostPrivilegedRouting ?? "disabled", undefined)
     }, { provider: policyProvider, continuation: name !== "agent_run" });
 
     // Every dispatch names its provider: one-shot from the caller, continuation
     // from the session's own binding.
-    const route = { mode: "manual" as const, provider: provider!, operationId };
+    const route = { provider: provider!, operationId };
 
     const nativeId = sessionBinding
       ? (sessionBinding.nativeConversationId ?? sessionBinding.nativeSessionId)

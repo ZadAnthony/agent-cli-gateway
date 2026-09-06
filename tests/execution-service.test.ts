@@ -13,8 +13,7 @@ import {
   executionRequestHash,
   type ExecutionCreateRequest
 } from "../src/execution/service.js";
-import { createGatewayRouterAuthority } from "../src/routing/planStore.js";
-import type { RouterPlanInput } from "../src/routing/types.js";
+import type { BindingFacts } from "../src/execution/service.js";
 import { inspectStateRows, openFixtureStateStore } from "../src/state/testing.js";
 
 const policy = normalizeExecutionPolicy({ gatewayPersistenceMode: "durable" }, { provider: "codex" });
@@ -25,20 +24,16 @@ const driverBinding = () => ({
   evidenceHashes: ["evidence-task17"]
 });
 
-function request(mode: "manual" | "agent" | "auto", overrides: Partial<ExecutionCreateRequest> = {}): ExecutionCreateRequest {
+function request(label: string, overrides: Partial<ExecutionCreateRequest> = {}): ExecutionCreateRequest {
   const { arguments: overriddenArguments, ...rest } = overrides;
   return {
-    requestId: `request-${mode}`,
+    requestId: `request-${label}`,
     publicOperation: "agent_run",
     responseMode: "async",
-    route: mode === "manual"
-      ? { mode, provider: "codex", operationId: "codex.request" }
-      : mode === "auto"
-        ? { mode }
-        : { mode, routePlanId: "pending", candidateId: "pending", requestHash: "pending" },
+    route: { provider: "codex", operationId: "codex.request" },
     policy,
     modelPolicy: "provider_default",
-    idempotencyKey: `key-${mode}`,
+    idempotencyKey: `key-${label}`,
     ...rest,
     // Every execution names its own task directory; the Gateway process
     // directory is no longer a fallback.
@@ -46,12 +41,10 @@ function request(mode: "manual" | "agent" | "auto", overrides: Partial<Execution
   };
 }
 
-function routing(input: ExecutionCreateRequest, requestHash: string): RouterPlanInput {
+function bindingFacts(): BindingFacts {
   return {
-    requestHash,
     catalogRevision: "catalog-task17",
     policyRevision: "policy-task17",
-    requestedPlanStorage: "process_local",
     candidates: [{
       provider: "codex",
       operationId: "codex.request",
@@ -67,21 +60,9 @@ function routing(input: ExecutionCreateRequest, requestHash: string): RouterPlan
       operationRequirements: { sideEffect: "read_only", workspaceScope: "workspace", networkDomains: [], tools: [] },
       policyDescriptor: driverEnforcementMatrix["codex.exec_review"].descriptor,
       nativeFallbackControl: "verified_absent",
-      actualModelVerification: true,
-      uniqueCapabilityFit: 1,
-      taskAffinity: input.publicOperation === "agent_run" ? 1 : 0.5,
-      quality: 0.5,
-      speed: 0.5
+      actualModelVerification: true
     }],
-    policy: input.policy,
-    requiredInputModalities: ["text"],
-    modelPolicy: input.modelPolicy,
-    ...(input.requestedModel ? { requestedModel: input.requestedModel } : {}),
-    preference: "balanced",
-    originProvider: "codex",
-    offloadPolicy: "allow_primary",
-    allowedProviders: ["codex"],
-    deniedProviders: [],
+    enabledProviders: ["codex"],
     experimentalOperationOptIns: []
   };
 }
@@ -91,12 +72,8 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17", providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       const controller = new AbortController();
-      const service = new ExecutionService({ repository, ...authority, routing, driverBinding, signal: controller.signal });
+      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding, signal: controller.signal });
       const other = service.createJob(request("auto", { idempotencyKey: "other-job" })).job;
       if (alreadyAborted) controller.abort();
       const running = service.execute(request("manual", { responseMode: "sync" }));
@@ -115,12 +92,8 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17", providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       const controller = new AbortController();
-      const service = new ExecutionService({ repository, ...authority, routing, driverBinding, signal: controller.signal });
+      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding, signal: controller.signal });
       controller.abort();
       expect(await service.execute(request("manual"))).toMatchObject({ ok: true, job: { state: "queued" } });
       expect(repository.list()[0]?.state).toBe("queued");
@@ -131,14 +104,10 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17", providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       let release!: () => void;
       const barrier = new Promise<void>(resolve => { release = resolve; });
       const handoffJob = vi.fn(async () => { await barrier; });
-      const service = new ExecutionService({ repository, ...authority, routing, driverBinding, handoffJob });
+      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding, handoffJob });
 
       let settled = false;
       const accepted = service.execute(request("manual")).then(result => {
@@ -158,15 +127,11 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17", providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       const order: string[] = [];
       const service = new ExecutionService({
         repository,
-        ...authority,
-        routing,
+        bindingRevision: "router-task17",
+        bindingFacts,
         driverBinding,
         handoffJob: async jobId => {
           order.push("handoff");
@@ -193,12 +158,8 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17", providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       const waitForTerminal = vi.fn(async () => await new Promise<never>(() => undefined));
-      const service = new ExecutionService({ repository, ...authority, routing, driverBinding, waitForTerminal });
+      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding, waitForTerminal });
 
       await expect(service.execute(request("manual"))).resolves.toMatchObject({ ok: true, job: { state: "queued" } });
       expect(waitForTerminal).not.toHaveBeenCalled();
@@ -210,14 +171,10 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17", providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       const service = new ExecutionService({
         repository,
-        ...authority,
-        routing,
+        bindingRevision: "router-task17",
+        bindingFacts,
         driverBinding,
         handoffJob: async jobId => {
           const claim = repository.claimForHandoff(jobId, "dispatcher-service-spawn-failure")!;
@@ -248,12 +205,7 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
-      const service = new ExecutionService({ repository, ...authority, routing, driverBinding });
+      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding });
       const created = service.createJob(request("auto", {
         responseMode: "sync",
         idempotencyKey: undefined
@@ -269,12 +221,7 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
-      const service = new ExecutionService({ repository, ...authority, routing, driverBinding });
+      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding });
       const first = service.createJob(request("auto", {
         responseMode: "async",
         idempotencyKey: undefined
@@ -318,12 +265,8 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17", providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       const config = normalizeGatewayConfig({ timeouts: { requestMs: 180_000 } });
-      const service = new ExecutionService({ repository, ...authority, routing, driverBinding, config });
+      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding, config });
       const defaultBudget = service.createJob(request("manual", { idempotencyKey: "budget-default" }));
       const explicitRequest = request("manual", { idempotencyKey: "budget-explicit", timeoutMs: 900_000 });
       const explicitBudget = service.createJob(explicitRequest);
@@ -380,24 +323,20 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17", providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       const config = normalizeGatewayConfig({
         version: 2, providers: { codex: { model: "delegate-default", effort: "medium" } }
       });
-      const route = (input: ExecutionCreateRequest, hash: string): RouterPlanInput => {
-        const planned = routing(input, hash);
+      const route = (input: ExecutionCreateRequest): BindingFacts => {
+        const planned = bindingFacts();
         return {
           ...planned,
           candidates: planned.candidates.map(candidate => ({
             ...candidate,
-            operationId: input.route.mode === "manual" ? input.route.operationId : candidate.operationId
+            operationId: input.route.operationId
           }))
         };
       };
-      const service = new ExecutionService({ repository, ...authority, routing: route, driverBinding, config });
+      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts: route, driverBinding, config });
       const normal = service.createJob(request("manual"));
       expect(repository.executionEnvelope(normal.job.jobId).routeDecision).toMatchObject({
         requestedModel: "delegate-default", effort: "medium", modelPolicy: "provider_default"
@@ -410,7 +349,7 @@ describe("ExecutionService", () => {
       });
       const continuation = service.createJob(request("manual", {
         idempotencyKey: "continue-native-default", publicOperation: "agent_continue",
-        route: { mode: "manual", provider: "codex", operationId: "codex.resume_session" },
+        route: { provider: "codex", operationId: "codex.resume_session" },
         arguments: { prompt: "continue", sessionId: "native-thread" },
         sessionBinding: {
           gatewaySessionId: "gateway-thread", provider: "codex",
@@ -427,12 +366,7 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
-      const service = new ExecutionService({ repository, ...authority, routing, driverBinding });
+      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding });
       const created = service.createJob(request(mode));
 
       expect(created.job).toMatchObject({ state: "queued" });
@@ -448,12 +382,7 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
-      const service = new ExecutionService({ repository, ...authority, routing, driverBinding });
+      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding });
 
       expect(() => service.createJob(request("manual", {
         arguments: { prompt: "fixture", argv: ["--raw"] }
@@ -468,23 +397,18 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
-      const forkRouting = (input: ExecutionCreateRequest, hash: string): RouterPlanInput => {
-        const planned = routing(input, hash);
+      const forkRouting = (input: ExecutionCreateRequest): BindingFacts => {
+        const planned = bindingFacts();
         return {
           ...planned,
           candidates: planned.candidates.map(candidate => ({
             ...candidate,
-            operationId: "codex.fork_session",
+            operationId: input.route.operationId,
             operationRequirements: { ...candidate.operationRequirements, tools: [] }
           }))
         };
       };
-      const service = new ExecutionService({ repository, ...authority, routing: forkRouting, driverBinding });
+      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts: forkRouting, driverBinding });
       const continuationPolicy = normalizeExecutionPolicy({
         gatewayPersistenceMode: "durable",
         continuationIntent: true,
@@ -492,7 +416,7 @@ describe("ExecutionService", () => {
       }, { provider: "codex", continuation: true });
       const continuation = request("manual", {
         publicOperation: "agent_fork",
-        route: { mode: "manual", provider: "codex", operationId: "codex.fork_session" },
+        route: { provider: "codex", operationId: "codex.fork_session" },
         arguments: { prompt: "fork", sessionId: "native-thread" },
         policy: continuationPolicy,
         sessionBinding: {
@@ -519,72 +443,16 @@ describe("ExecutionService", () => {
     }
   });
 
-  it("consumes an Agent-selected plan exactly once and replays the original idempotent job", () => {
+  it("replays the original idempotent job for a repeated named dispatch", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
-      const service = new ExecutionService({ repository, ...authority, routing, driverBinding });
-      const base = request("agent");
-      const hash = executionRequestHash(base);
-      const plan = authority.router.plan(routing(base, hash));
-      const selected = plan.candidates[0]!;
-      const selectedRequest = request("agent", {
-        route: { mode: "agent", routePlanId: plan.routePlanId, candidateId: selected.candidateId, requestHash: hash }
-      });
-
-      const first = service.createJob(selectedRequest);
-      const replay = service.createJob(selectedRequest);
+      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding });
+      const first = service.createJob(request("named"));
+      const replay = service.createJob(request("named"));
       expect(replay.job.jobId).toBe(first.job.jobId);
-      expect(inspectStateRows(fixture.databasePath, "route_plan_consumptions")).toHaveLength(1);
+      expect(inspectStateRows(fixture.databasePath, "route_decisions")).toHaveLength(1);
       expect(inspectStateRows(fixture.databasePath, "jobs")).toHaveLength(1);
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("binds Agent idempotency to the exact plan and candidate identity", () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
-      const service = new ExecutionService({ repository, ...authority, routing, driverBinding });
-      const base = request("agent");
-      const hash = executionRequestHash(base);
-      const firstPlan = authority.router.plan(routing(base, hash));
-      const secondPlan = authority.router.plan(routing(base, hash));
-      service.createJob(request("agent", {
-        route: {
-          mode: "agent", routePlanId: firstPlan.routePlanId,
-          candidateId: firstPlan.candidates[0]!.candidateId, requestHash: hash
-        }
-      }));
-
-      expect(() => service.createJob(request("agent", {
-        route: {
-          mode: "agent", routePlanId: secondPlan.routePlanId,
-          candidateId: secondPlan.candidates[0]!.candidateId, requestHash: hash
-        }
-      }))).toThrowError(expect.objectContaining({ code: "idempotency_conflict" }));
-      expect(inspectStateRows(fixture.databasePath, "jobs")).toHaveLength(1);
-      expect(inspectStateRows(fixture.databasePath, "route_plan_consumptions")).toHaveLength(1);
-
-      service.createJob(request("agent", {
-        idempotencyKey: "key-agent-second-plan",
-        route: {
-          mode: "agent", routePlanId: secondPlan.routePlanId,
-          candidateId: secondPlan.candidates[0]!.candidateId, requestHash: hash
-        }
-      }));
-      expect(inspectStateRows(fixture.databasePath, "jobs")).toHaveLength(2);
     } finally {
       fixture.close();
     }
@@ -594,16 +462,9 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       let catalogRevision = "catalog-task17";
-      const currentRouting = (input: ExecutionCreateRequest, hash: string): RouterPlanInput => ({
-        ...routing(input, hash), catalogRevision
-      });
-      const service = new ExecutionService({ repository, ...authority, routing: currentRouting, driverBinding });
+      const currentRouting = (): BindingFacts => ({ ...bindingFacts(), catalogRevision });
+      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts: currentRouting, driverBinding });
       service.createJob(request("manual"));
       catalogRevision = "catalog-task17-drifted";
 
@@ -615,19 +476,14 @@ describe("ExecutionService", () => {
     }
   });
 
-  it.each(["sensitive", "restricted"] as const)("gates %s before routing or durable side effects", sensitivity => {
+  it.each(["sensitive", "restricted"] as const)("gates %s before binding or durable side effects", sensitivity => {
     const fixture = openFixtureStateStore();
     try {
-      const routingSpy = vi.fn(routing);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
+      const routingSpy = vi.fn(bindingFacts);
       const service = new ExecutionService({
         repository: new JobRepository(fixture.store),
-        ...authority,
-        routing: routingSpy,
+        bindingRevision: "router-task17",
+        bindingFacts: routingSpy,
         driverBinding
       });
       expect(() => service.createJob(request("auto", {
@@ -651,22 +507,17 @@ describe("ExecutionService", () => {
   it("keeps local denial observability fail-open and free of invocation content", () => {
     const fixture = openFixtureStateStore();
     try {
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       const record = vi.fn(() => { throw new Error("diagnostics unavailable"); });
       const service = new ExecutionService({
         repository: new JobRepository(fixture.store),
-        ...authority,
-        routing,
+        bindingRevision: "router-task17",
+        bindingFacts,
         driverBinding,
         policyDenials: { record }
       });
       const denied = request("manual", {
         publicOperation: "grok_x_search",
-        route: { mode: "manual", provider: "grok", operationId: "grok.x_search" },
+        route: { provider: "grok", operationId: "grok.x_search" },
         arguments: {
           query: "PRIVATE_QUERY_MUST_NOT_BE_OBSERVED",
           cwd: "/PRIVATE/CWD/MUST/NOT/BE/OBSERVED"
@@ -691,18 +542,11 @@ describe("ExecutionService", () => {
     }
   });
 
-  it.each(["manual", "auto"] as const)(
-    "persists the concrete reason from a real %s routing rejection",
-    mode => {
+  it("persists the concrete reason from a real binding rejection", () => {
       const fixture = openFixtureStateStore();
       try {
-        const authority = createGatewayRouterAuthority({
-          routerRevision: "router-task17",
-          providerOrder: ["codex", "claude", "grok", "agy"],
-          costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-        });
-        const experimentalRouting = (input: ExecutionCreateRequest, requestHash: string): RouterPlanInput => {
-          const planned = routing(input, requestHash);
+        const experimentalRouting = (): BindingFacts => {
+          const planned = bindingFacts();
           return {
             ...planned,
             candidates: planned.candidates.map(candidate => ({
@@ -714,21 +558,20 @@ describe("ExecutionService", () => {
         };
         const service = new ExecutionService({
           repository: new JobRepository(fixture.store),
-          ...authority,
-          routing: experimentalRouting,
+          bindingRevision: "router-task17",
+          bindingFacts: experimentalRouting,
           driverBinding
         });
 
-        expect(() => service.createJob(request(mode))).toThrowError(expect.objectContaining({
+        expect(() => service.createJob(request("experimental"))).toThrowError(expect.objectContaining({
           code: "capability_gated",
           details: { reason: "experimental_opt_in_required" }
         }));
         expect(inspectStateRows(fixture.databasePath, "policy_denial_daily")).toEqual([
           expect.objectContaining({
-            phase: "routing",
+            phase: "binding",
             code: "capability_gated",
             reason: "experimental_opt_in_required",
-            route_mode: mode,
             count: 1
           })
         ]);
@@ -736,20 +579,14 @@ describe("ExecutionService", () => {
       } finally {
         fixture.close();
       }
-    }
-  );
+  });
 
-  it("rejects external-process ephemeral work before routing, artifacts, or spawn", () => {
+  it("rejects external-process ephemeral work before binding, artifacts, or spawn", () => {
     const fixture = openFixtureStateStore();
     try {
-      const routingSpy = vi.fn(routing);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
+      const routingSpy = vi.fn(bindingFacts);
       const service = new ExecutionService({
-        repository: new JobRepository(fixture.store), ...authority, routing: routingSpy, driverBinding
+        repository: new JobRepository(fixture.store), bindingRevision: "router-task17", bindingFacts: routingSpy, driverBinding
       });
       expect(() => service.createJob(request("manual", {
         policy: normalizeExecutionPolicy({ gatewayPersistenceMode: "ephemeral" }, { provider: "codex" })
@@ -764,7 +601,6 @@ describe("ExecutionService", () => {
           phase: "persistence",
           code: "ephemeral_containment_unavailable",
           reason: "ephemeral_containment_unavailable",
-          route_mode: "manual",
           response_mode: "async",
           count: 1
         })
@@ -778,16 +614,11 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       let executions = 0;
       const service = new ExecutionService({
         repository,
-        ...authority,
-        routing,
+        bindingRevision: "router-task17",
+        bindingFacts,
         driverBinding,
         waitForTerminal: async job => {
           executions += 1;
@@ -816,15 +647,10 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       const service = new ExecutionService({
         repository,
-        ...authority,
-        routing,
+        bindingRevision: "router-task17",
+        bindingFacts,
         driverBinding,
         waitForTerminal: async job => {
           const claim = repository.claimQueued(job.jobId, "dispatcher-runtime-binding")!;
@@ -868,15 +694,10 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       const service = new ExecutionService({
         repository,
-        ...authority,
-        routing,
+        bindingRevision: "router-task17",
+        bindingFacts,
         driverBinding,
         waitForTerminal: async job => {
           const claim = repository.claimQueued(job.jobId, "dispatcher-compat-runtime")!;
@@ -918,15 +739,10 @@ describe("ExecutionService", () => {
       const fixture = openFixtureStateStore();
       try {
         const repository = new JobRepository(fixture.store);
-        const authority = createGatewayRouterAuthority({
-          routerRevision: "router-task17",
-          providerOrder: ["codex", "claude", "grok", "agy"],
-          costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-        });
         const service = new ExecutionService({
           repository,
-          ...authority,
-          routing,
+          bindingRevision: "router-task17",
+          bindingFacts,
           driverBinding,
           waitForTerminal: async job => {
             const claim = repository.claimQueued(job.jobId, `dispatcher-${reason}`)!;
@@ -983,15 +799,10 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       const service = new ExecutionService({
         repository,
-        ...authority,
-        routing,
+        bindingRevision: "router-task17",
+        bindingFacts,
         driverBinding,
         waitForTerminal: async job => {
           const claim = repository.claimQueued(job.jobId, "dispatcher-output")!;
@@ -1023,75 +834,34 @@ describe("ExecutionService", () => {
     }
   });
 
-  it("uses typed stale errors for invalid Agent plans", () => {
+  it("refuses a dispatch whose named operation has no verified driver", () => {
     const fixture = openFixtureStateStore();
     try {
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       const service = new ExecutionService({
-        repository: new JobRepository(fixture.store), ...authority, routing, driverBinding
+        repository: new JobRepository(fixture.store), bindingRevision: "router-task17", bindingFacts, driverBinding
       });
-      expect(() => service.createJob(request("agent"))).toThrow(ExecutionServiceError);
+      expect(() => service.createJob(request("unbound", {
+        route: { provider: "codex", operationId: "codex.unknown_operation" }
+      }))).toThrowError(expect.objectContaining({
+        code: "capability_unavailable",
+        details: { reason: "route_unavailable" }
+      }));
+      expect(inspectStateRows(fixture.databasePath, "jobs")).toEqual([]);
     } finally {
       fixture.close();
     }
   });
 
-  it("fails a consumed Agent plan atomically without a second job", () => {
+  it("refuses a dispatch to a provider other than the one the caller named", () => {
     const fixture = openFixtureStateStore();
     try {
-      const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
+      const service = new ExecutionService({
+        repository: new JobRepository(fixture.store), bindingRevision: "router-task17", bindingFacts, driverBinding
       });
-      const service = new ExecutionService({ repository, ...authority, routing, driverBinding });
-      const base = request("agent");
-      const hash = executionRequestHash(base);
-      const plan = authority.router.plan(routing(base, hash));
-      const candidate = plan.candidates[0]!;
-      const selected = request("agent", {
-        route: { mode: "agent", routePlanId: plan.routePlanId, candidateId: candidate.candidateId, requestHash: hash }
-      });
-      service.createJob(selected);
-
-      expect(() => service.createJob({ ...selected, idempotencyKey: "second-consumption" }))
-        .toThrowError(expect.objectContaining({ code: "route_plan_consumed" }));
-      expect(repository.list()).toHaveLength(1);
-      expect(inspectStateRows(fixture.databasePath, "route_decisions")).toHaveLength(1);
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("fails an expired Agent plan atomically without durable execution rows", () => {
-    const fixture = openFixtureStateStore();
-    let now = "2026-07-11T00:00:00.000Z";
-    try {
-      const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" },
-        clock: () => new Date(now)
-      });
-      const service = new ExecutionService({ repository, ...authority, routing, driverBinding });
-      const base = request("agent");
-      const hash = executionRequestHash(base);
-      const plan = authority.router.plan(routing(base, hash));
-      const candidate = plan.candidates[0]!;
-      now = "2026-07-11T00:06:00.000Z";
-      fixture.setNow(now);
-
-      expect(() => service.createJob(request("agent", {
-        route: { mode: "agent", routePlanId: plan.routePlanId, candidateId: candidate.candidateId, requestHash: hash }
-      }))).toThrowError(expect.objectContaining({ code: "route_plan_expired" }));
-      expect(repository.list()).toEqual([]);
-      expect(inspectStateRows(fixture.databasePath, "route_decisions")).toEqual([]);
+      expect(() => service.createJob(request("other-provider", {
+        route: { provider: "claude", operationId: "claude.request" }
+      }))).toThrow(ExecutionServiceError);
+      expect(inspectStateRows(fixture.databasePath, "jobs")).toEqual([]);
     } finally {
       fixture.close();
     }
@@ -1101,15 +871,10 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       const service = new ExecutionService({
         repository,
-        ...authority,
-        routing,
+        bindingRevision: "router-task17",
+        bindingFacts,
         driverBinding,
         waitForTerminal: async () => {
           throw new ExecutionServiceError("timeout", "execution", "fixture timeout");
@@ -1139,15 +904,10 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       const service = new ExecutionService({
         repository,
-        ...authority,
-        routing,
+        bindingRevision: "router-task17",
+        bindingFacts,
         driverBinding,
         config: normalizeGatewayConfig({
           version: 1,
@@ -1185,15 +945,10 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const authority = createGatewayRouterAuthority({
-        routerRevision: "router-task17",
-        providerOrder: ["codex", "claude", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      });
       const service = new ExecutionService({
         repository,
-        ...authority,
-        routing,
+        bindingRevision: "router-task17",
+        bindingFacts,
         driverBinding,
         config: normalizeGatewayConfig({
           version: 1,

@@ -11,10 +11,9 @@ describe("v2 gateway configuration and v1 migration", () => {
     expect(config.version).toBe(2);
     expect(config.executionMode).toBe("compatibility");
     expect(config.sideEffects.hostPrivilegedRouting).toBe("trusted_workspace");
-    expect(config.routing).toEqual({
-      providerOrder: ["claude", "codex", "grok", "agy"],
-      costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-    });
+    // Every dispatch names its provider, so a normalized config carries no
+    // routing group at all.
+    expect(config).not.toHaveProperty("routing");
   });
 
   it("accepts a v1 file only when every field maps directly to v2", () => {
@@ -32,7 +31,6 @@ describe("v2 gateway configuration and v1 migration", () => {
       executionMode: "compatibility",
       providers: { codex: { enabled: false, binary: "/opt/codex" } },
       tools: { experimental: [], allowlist: [], disabled: ["job_cancel"] },
-      routing: { providerOrder: ["codex", "claude", "grok", "agy"] },
       timeouts: { requestMs: 4_000 }
     });
   });
@@ -64,7 +62,8 @@ describe("v2 gateway configuration and v1 migration", () => {
       allowlist: ["provider_health", "grok_x_search"],
       disabled: ["grok_generate_image"]
     });
-    expect(config.routing).toEqual({ providerOrder: ["codex", "claude", "grok", "agy"], costClasses: { claude: "standard", codex: "premium", grok: "standard", agy: "standard" } });
+    // A retired routing group still parses, but never reaches the normalized config.
+    expect(config).not.toHaveProperty("routing");
     expect(config.sideEffects.hostPrivilegedRouting).toBe("trusted_workspace");
     expect(config.timeouts).toEqual({ healthMs: 1_000, requestMs: 2_000, idleMs: 3_000 });
     expect(config.output).toEqual({ maxBytes: 4_096 });
@@ -84,10 +83,9 @@ describe("v2 gateway configuration and v1 migration", () => {
       .toThrow("remove artifactBaseDir; stateBaseDir controls durable Gateway state");
     expect(() => normalizeGatewayConfig({ version: 2, routing: { primaryProvider: "codex" } }))
       .toThrow("routing.primaryProvider is unsupported");
-    expect(() => normalizeGatewayConfig({ version: 2, routing: { providerOrder: ["codex", "claude"] } }))
-      .toThrow("routing.providerOrder must list every provider exactly once");
-    expect(() => normalizeGatewayConfig({ version: 2, routing: { providerOrder: ["codex", "claude", "grok", "grok"] } }))
-      .toThrow("routing.providerOrder must list every provider exactly once");
+    // A partial provider order no longer means anything, so it no longer fails.
+    expect(normalizeGatewayConfig({ version: 2, routing: { providerOrder: ["codex", "claude"] } }))
+      .not.toHaveProperty("routing");
     expect(() => normalizeGatewayConfig({ version: 2, tools: { disabled: ["grok.x_search"] } }))
       .toThrow("tools.disabled accepts exact MCP facade names only");
     expect(() => normalizeGatewayConfig({ version: 2, access: { memory: "native" } }))
