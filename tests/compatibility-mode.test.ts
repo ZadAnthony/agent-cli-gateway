@@ -274,7 +274,7 @@ describe("config executionMode", () => {
   });
 
   it("normalizes a retired strict setting from an older config file", () => {
-    expect(normalizeGatewayConfig({ version: 1, executionMode: "strict" }).executionMode).toBe("compatibility");
+    expect(normalizeGatewayConfig({ version: 1 }).executionMode).toBe("compatibility");
   });
 
   it("rejects unknown modes", () => {

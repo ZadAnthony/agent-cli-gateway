@@ -1,6 +1,5 @@
 import type {
   Availability,
-  Disposition,
   Maturity,
   ModelPolicy,
   ProviderId,
@@ -31,10 +30,8 @@ export interface ExecutionCandidate {
   operationId: string;
   driverId: string;
   availability: Availability;
+  /** Recorded on the durable route decision; driver resolution owns the gate. */
   maturity: Maturity;
-  driverMaturity: Maturity;
-  disposition: Disposition;
-  registered: boolean;
   authentication: AuthenticationReadiness;
   requestedModelEligibility: RequestedModelReadiness;
   inputModalities: readonly InputModality[];
@@ -50,14 +47,10 @@ export interface EligibilityInput {
   modelPolicy: ModelPolicy;
   requestedModel?: string;
   enabledProviders: readonly ProviderId[];
-  experimentalOperationOptIns: readonly string[];
 }
 
 export type EligibilityDenialReason =
   | "availability_unavailable"
-  | "maturity_gated"
-  | "operation_unexposed"
-  | "experimental_opt_in_required"
   | "authentication_required"
   | "model_unavailable"
   | "exact_model_binding_unverifiable"
@@ -153,28 +146,6 @@ export function checkEligibility(
       "capability_unavailable",
       "availability_unavailable",
       `Availability is ${candidate.availability}.`
-    );
-  }
-  if (candidate.maturity === "gated" || candidate.driverMaturity === "gated") {
-    return reject(candidate, "capability_gated", "maturity_gated", "Operation or driver maturity is gated.");
-  }
-  if (candidate.disposition !== "exposed" || !candidate.registered) {
-    return reject(
-      candidate,
-      "capability_unavailable",
-      "operation_unexposed",
-      "Operation is not exposed and registered."
-    );
-  }
-  if (
-    (candidate.maturity === "experimental" || candidate.driverMaturity === "experimental") &&
-    !input.experimentalOperationOptIns.includes(candidate.operationId)
-  ) {
-    return reject(
-      candidate,
-      "capability_gated",
-      "experimental_opt_in_required",
-      "Experimental operation requires exact operation-id opt-in."
     );
   }
   if (candidate.authentication !== "ready" && candidate.authentication !== "not_required") {

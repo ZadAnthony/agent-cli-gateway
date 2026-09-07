@@ -93,7 +93,6 @@ export class VerifiedDriverCatalog {
             ...(providerDiscovery.binaryIdentity ? { binarySha256: providerDiscovery.binaryIdentity.sha256 } : {}),
             adapterRevision: PROVIDER_ADAPTER_REVISION,
             fingerprints: providerDiscovery.fingerprints,
-            experimentalOperationOptIns: this.options.config.tools.experimental
           });
           verified.push(Object.freeze({
             driver: resolved,
@@ -157,7 +156,6 @@ export class VerifiedDriverCatalog {
         ...(candidate.binding.binarySha256 ? { binarySha256: candidate.binding.binarySha256 } : {}),
         adapterRevision: PROVIDER_ADAPTER_REVISION,
         fingerprints: providerDiscovery.fingerprints,
-        experimentalOperationOptIns: this.options.config.tools.experimental
       });
     } catch { return undefined; }
     let liveEvidence;

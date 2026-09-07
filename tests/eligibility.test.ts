@@ -11,9 +11,6 @@ function candidate(overrides: Partial<ExecutionCandidate> = {}): ExecutionCandid
     driverId: "codex.exec_review",
     availability: "available",
     maturity: "stable",
-    driverMaturity: "stable",
-    disposition: "exposed",
-    registered: true,
     authentication: "ready",
     requestedModelEligibility: "eligible",
     inputModalities: ["text"],
@@ -31,7 +28,6 @@ function input(overrides: Partial<EligibilityInput> = {}): EligibilityInput {
     requiredInputModalities: ["text"],
     modelPolicy: "provider_default",
     enabledProviders: ["codex"],
-    experimentalOperationOptIns: [],
     ...overrides
   };
 }
@@ -43,10 +39,6 @@ describe("execution eligibility", () => {
 
   it.each([
     ["availability_unavailable", "capability_unavailable", { availability: "unavailable" as const }],
-    ["maturity_gated", "capability_gated", { maturity: "gated" as const }],
-    ["operation_unexposed", "capability_unavailable", { disposition: "catalog_only" as const }],
-    ["operation_unexposed", "capability_unavailable", { registered: false }],
-    ["experimental_opt_in_required", "capability_gated", { maturity: "experimental" as const }],
     ["authentication_required", "authentication_required", { authentication: "missing" as const }],
     ["input_modality_unsupported", "capability_unavailable", { inputModalities: [] }],
     ["candidate_policy_mismatch", "capability_unavailable", { driverId: "codex.other" }]
@@ -57,14 +49,6 @@ describe("execution eligibility", () => {
   it("refuses a provider the configuration disabled", () => {
     expect(checkEligibility(candidate(), input({ enabledProviders: ["claude"] })))
       .toMatchObject({ reason: "provider_denied", code: "policy_denied" });
-  });
-
-  it("admits an experimental operation only for its exact operation-id opt-in", () => {
-    const experimental = candidate({ maturity: "experimental" });
-    expect(checkEligibility(experimental, input({ experimentalOperationOptIns: ["codex.other"] })))
-      .toMatchObject({ reason: "experimental_opt_in_required" });
-    expect(checkEligibility(experimental, input({ experimentalOperationOptIns: ["codex.request"] })))
-      .toBeUndefined();
   });
 
   it("refuses an exact model binding the driver cannot verify", () => {

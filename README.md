@@ -12,7 +12,7 @@ provider does not prevent the others from working. The Gateway does not require
 its own API keys, provider mapping, model configuration, or routing file for the
 normal path.
 
-> Version: experimental `0.3.0`. The v0.3.0 release target supports macOS.
+> Version: experimental `0.4.0`. The v0.4.0 release target supports macOS.
 > Current live provider evidence is from macOS arm64. Linux is CI-only, and
 > Windows is not supported.
 
@@ -27,7 +27,7 @@ normal path.
 The provider CLI must be logged in for the same macOS user and environment that
 starts the MCP client.
 
-## Install v0.3.0
+## Install v0.4.0
 
 Add this fixed server definition to your MCP client:
 
@@ -36,7 +36,7 @@ Add this fixed server definition to your MCP client:
   "mcpServers": {
     "agent-cli-gateway": {
       "command": "npx",
-      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz"]
+      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.0/agent-cli-gateway-0.4.0.tgz"]
     }
   }
 }
@@ -49,7 +49,7 @@ intentionally upgrade.
 Then check readiness:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz' doctor
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.0/agent-cli-gateway-0.4.0.tgz' doctor
 ```
 
 `doctor` reports each provider independently and gives an install, login, or
@@ -323,7 +323,9 @@ same work in the prompt instead.
   policy-denial date buckets are opportunistically
   pruned on the next denial record, not by a wall-clock scheduler.
 - Antigravity is host-privileged. Workspace trust is not a sandbox.
-- **Sensitive and restricted execution is Gated** on the default product path.
+- `access` is the only permission control the public tools accept. There is no
+  request field that widens sandboxing, network egress, persistence, or
+  provider-local retention beyond the fixed defaults.
 - Results use structural allowlists and known-secret redaction; this is not a
   guarantee that arbitrary model text can never contain sensitive material.
 
@@ -338,7 +340,7 @@ enough to stop using the Gateway.
 For a global installation:
 
 ```bash
-npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz'
+npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.0/agent-cli-gateway-0.4.0.tgz'
 npm uninstall -g agent-cli-gateway
 ```
 
@@ -350,7 +352,7 @@ sessions, or provider-service data.
 Start with:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz' doctor
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.0/agent-cli-gateway-0.4.0.tgz' doctor
 ```
 
 Common cases:

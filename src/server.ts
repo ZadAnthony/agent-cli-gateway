@@ -353,8 +353,7 @@ function createGatewayServerInternal(
     operationIds: ReadonlySet<string>,
     generation?: DiscoveryDriverGeneration
   ): ExecutionCandidate[] {
-    const capabilities = CapabilityRegistry.catalog(snapshot, config);
-    const registered = new Set(capabilities.registeredOperations());
+    const capabilities = CapabilityRegistry.catalog(snapshot);
     const candidates = new Map<string, ExecutionCandidate>();
     for (const { driver, operation } of resolvedExecutionDrivers(generation)) {
       if (!operationIds.has(operation.operationId)) continue;
@@ -369,9 +368,6 @@ function createGatewayServerInternal(
         driverId: driver.descriptor.driverId,
         availability: "available",
         maturity: operation.maturity,
-        driverMaturity: driver.descriptor.driverMaturity,
-        disposition: operation.disposition,
-        registered: registered.has(descriptor.operationId),
         // Antigravity 1.1.0 has no accepted auth-status probe. Exact driver
         // verification already treats that absence as no auth prerequisite;
         // preserve the same fact at the router boundary.
@@ -412,8 +408,7 @@ function createGatewayServerInternal(
       catalogRevision: snapshot.revision,
       policyRevision,
       candidates: exactCandidates(snapshot, new Set([input.route.operationId]), currentGeneration),
-      enabledProviders: enabledProviderIds(),
-      experimentalOperationOptIns: config.tools.experimental
+      enabledProviders: enabledProviderIds()
     };
   }
 
@@ -431,7 +426,7 @@ function createGatewayServerInternal(
         status: () => {
           const generation = freshness.currentGeneration();
           const current = generation?.snapshot ?? freshness.current() ?? snapshot;
-          const currentCapabilities = CapabilityRegistry.catalog(current as DiscoverySnapshot, config);
+          const currentCapabilities = CapabilityRegistry.catalog(current as DiscoverySnapshot);
           const providers = Object.values(current.providers);
           const verified = resolvedExecutionDrivers(generation);
           const verifiedProviders = [...new Set(verified.map(item => item.driver.descriptor.provider))];

@@ -18,57 +18,52 @@ directory, and `AGENT_CLI_GATEWAY_CONFIG` takes precedence over it.
 
 ## Strict Versioning
 
-Current files use `"version": 2`. Every current-version object is strict: unknown keys are configuration errors. v1 files containing only still-supported fields are normalized as v2 for compatibility, but the Gateway never rewrites the file. Any v1 field that was removed or became ambiguous fails with a migration diagnostic.
+Current files use `"version": 2`. Every current-version object is strict: unknown keys are configuration errors. v1 files containing only still-supported fields are normalized as v2, but the Gateway never rewrites the file. Any field that was removed fails with a migration diagnostic naming the replacement. There is no v0 migration path.
 
-In particular, split the old overloaded `tools.enabled` deliberately: put exact
-capability operation ids in `tools.experimental`, and put MCP facade names in
-`tools.allowlist` only when you want to restrict the whole public tool surface.
-Remove `providers.<id>.driver`, `routing.primaryProvider`,
-`routing.offloadPolicy`, `context`, `concurrency`, `transport`, `access`,
-`network`, `sideEffects.policy`, and `persistence`. Replace `manual_only` host
-routing with `trusted_workspace` or `disabled`. V2 now accepts optional
-`providers.<id>.model` and `providers.<id>.effort` defaults for fresh compact
-selected-provider sessions; they do not rewrite an existing session. Execution
-access, network, side effects, and persistence remain invocation preferences.
-The explicit v0 migration envelope
-is `{"version":0,"config":{...v0 fields...}}`; it is accepted only when its
-fields map without ambiguity. A v0 `tools.enabled` requires the same manual
-split before moving to v2.
+The complete v2 surface is `version`, `stateBaseDir`, `providers.<id>`,
+`tools.allowlist`, `tools.disabled`, `sideEffects.hostPrivilegedRouting`,
+`timeouts`, and `output`. Everything else is rejected:
+
+| Removed setting | What to do instead |
+| --- | --- |
+| `executionMode` | Nothing. The Gateway always runs its compatibility drivers. |
+| `routing` (`providerOrder`, `costClasses`, `primaryProvider`, `offloadPolicy`) | Name the provider on each `agent_run`; use `providers.<id>.enabled` to withdraw one. |
+| `tools.surface`, `tools.enabled`, `tools.experimental` | Use `tools.allowlist`/`tools.disabled` with exact MCP tool names. The published tool set is fixed and every cataloged operation is stable. |
+| `providers.<id>.driver` | Nothing. The Gateway assembles its built-in driver. |
+| `access`, `network`, `sideEffects.policy`, `persistence` | Nothing Gateway-wide. `agent_run`/`agent_continue` take a per-turn `access`; sandbox strength, egress, and persistence are fixed defaults. |
+| `artifactBaseDir`, `context`, `concurrency`, `transport` | Nothing. `stateBaseDir` owns durable state and the Gateway serves stdio only. |
+| `sideEffects.hostPrivilegedRouting: "manual_only"` | Use `trusted_workspace` or `disabled`. |
+
+V2 accepts optional `providers.<id>.model` and `providers.<id>.effort` defaults
+for fresh selected-provider sessions; they do not rewrite an existing session.
 
 ## Execution Mode
 
 - CLI version and fingerprint drift is allowed when the platform/architecture and Gateway adapter revision still match a built-in supported build; doctor and discovery evidence may report degraded warnings.
-- `executionMode` is retired. Older files that still set it (including `"strict"`) keep loading, but the value no longer changes behavior.
-  Missing or drifted evidence fails closed with typed unavailability.
-- Compatibility never silently switches provider, model, or driver after a bound route starts.
+- There is one execution mode. Missing or drifted evidence fails closed with typed unavailability.
+- The Gateway never silently switches provider, model, or driver after a binding starts.
 - Binary presence alone never proves authentication. Authentication and hard adapter/platform mismatches still block execution.
 
 ## Defaults And Enums
 
-- `executionMode`: retired; accepted for backward compatibility and ignored.
 - `providers.<id>` for `claude`, `codex`, `grok`, and `agy`: `enabled` defaults to `true`; `binary` defaults to the provider command on `PATH`. Optional `model` and `effort` set defaults only for a new compact selected-provider session.
-- `tools.surface`: retired; accepted so older files keep loading, and ignored. The published tool set is fixed.
-- `tools.experimental`: exact normalized capability operation ids. It only opts experimental operations into registration; it never becomes an allowlist for normal MCP facades. Gated capabilities remain non-executable.
 - `tools.allowlist`: exact MCP facade names. It defaults to empty (unrestricted). A non-empty array is an explicit global public-tool allowlist.
 - `tools.disabled`: exact MCP facade names only. It defaults to empty and denial wins over `allowlist`; it does not accept operation ids.
-- `routing`: retired. Every dispatch names its provider, so there is nothing left to rank. `routing.providerOrder` and `routing.costClasses` are still accepted so older files keep loading, and ignored. Use `providers.<id>.enabled` to control provider availability.
 - `sideEffects.hostPrivilegedRouting`: `trusted_workspace` (default) or `disabled`.
-- Execution access, network egress, side effects, and `gatewayPersistenceMode` are invocation-scoped policy inputs. They are intentionally not Gateway-wide v2 settings because different request, job, agent, and semantic calls have distinct policy contracts.
+- There is no Gateway-wide permission setting. The per-turn `access` field on `agent_run` and `agent_continue` is the whole permission surface; network egress, persistence mode, and sandbox strength are fixed defaults the caller cannot widen.
 
 `access: "workspace_write"` requests native CLI edit permission, while `cwd`
 names the task working directory. Every fresh run supplies `cwd` as an absolute
 path: the Gateway is a separate process, so its own working directory is never
-used as a fallback. Neither statement is a blanket per-root
-filesystem-containment guarantee. The explicitly configured `writableRoots`
-policy boundary is the separately supported stronger write-scope control.
+used as a fallback. Neither statement is a per-root filesystem-containment
+guarantee, and the published tools accept no field that adds one. Choose the
+directory you pass as `cwd` accordingly.
 
 `access: "full_access"` is an explicit Antigravity-only option in compatibility
 mode. Only the compatibility Agy adapter translates it into automatic approval
 of file and shell tool requests; no other provider, `workspace_write`, or
-ordinary default enables that flag. It clears a previous writable-root
-restriction because full access makes no per-root containment promise. It is
-distinct from the legacy `external_write` side-effect classification. Strict
-Antigravity execution does not support this option. The initial session choice
+ordinary default enables that flag, and full access makes no per-root
+containment promise. The initial session choice
 is inherited when continuation omits `access`; explicit `read_only` or
 `workspace_write` returns that turn to native limited-permission behavior. This
 option does not edit the provider's global settings.
@@ -181,7 +176,7 @@ execution deadline and fail on further truncation.
 
 `timeouts` supplies Gateway-instance defaults. `agent_run` and
 `agent_continue` can instead supply `timeoutMs` for one job, and one-shot
-`run --timeout-ms N` does the same for normal and specialist operations. Each
+`run --timeout-ms N` does the same for one invocation. Each
 invocation value must be a positive Node.js integer no greater than
 `2147483647`. When it is omitted, the selected configuration's
 `timeouts.requestMs` remains the execution default.
@@ -261,10 +256,15 @@ The published tool set is fixed and needs no configuration. It is
 `job_list` returns the latest 100 jobs in descending order by default. Pass a
 positive `limit` to request another count.
 
-There is no larger surface to opt into. Provider-specific facades, catalogs,
-routing diagnostics, native invocation controls, and dedicated media or
-X-search operations were removed: they pinned provider CLI versions and native
-flags, so a CLI upgrade broke them while the ordinary prompt path kept working.
+There is no larger surface to opt into and no setting that reveals one.
+Provider-specific facades, catalogs, routing diagnostics, native invocation
+controls, and dedicated media or X-search operations were removed: they pinned
+provider CLI versions and native flags, so a CLI upgrade broke them while the
+ordinary prompt path kept working.
+
+The capability catalog behind those tools declares exactly the eight operations
+a built-in driver implements — a request and a session continuation for each of
+the four provider CLIs. An operation nobody can execute is not cataloged.
 
 ## Restricting The Tool Surface
 
@@ -282,17 +282,13 @@ denial wins:
 }
 ```
 
-`tools.experimental` takes exact normalized capability operation ids. It opts
-experimental operations into capability registration; it is not a tool
-allowlist, and gated capabilities remain non-executable.
-
 `doctor --json` reports `policyDenials`, a seven-day summary of bounded
 public/internal pre-job denial aggregates. These records contain only operation,
-provider, phase, stable code/reason, route/response mode, count, and timestamps.
+provider, phase, stable code/reason, response mode, count, and timestamps.
 Operation and provider dimensions are fixed Gateway allowlists; unknown values
 collapse to `unknown` before persistence.
 They never contain prompt, query, cwd, request id, provider response, or
-credentials. Sensitive/restricted execution remains zero-persistence.
+credentials.
 The report defaults to seven days. Daily aggregates retain at most 30 date
 buckets and older buckets are opportunistically removed when the next denial
 is recorded; this is not a wall-clock deletion guarantee. A minimal
@@ -311,7 +307,6 @@ de-identified response shape is:
         "phase": "routing",
         "code": "policy_denied",
         "reason": "provider_denied",
-        "routeMode": "auto",
         "responseMode": "async",
         "count": 3,
         "firstSeenAt": "2026-01-01T00:00:00.000Z",
@@ -324,7 +319,7 @@ de-identified response shape is:
 
 ## Invocation Acknowledgements
 
-Antigravity is host-privileged (no Gateway-enforced sandbox boundary). Its observed native memory and `external_write` behavior are accepted by default via `sideEffects.hostPrivilegedRouting: "trusted_workspace"`, which lets the workspace accept that risk without repeating `riskAcknowledgement` on every call. Set `hostPrivilegedRouting: "disabled"` to require the invocation-scoped `riskAcknowledgement: "host_privileged_native_memory"` on each Antigravity call. Workspace trust is not a sandbox, tool-policy, network, or writable-root guarantee. Sensitive and restricted execution remains Gated for every invocation persistence mode. Provider-service retention acknowledgement remains invocation-scoped and is never stored in Gateway configuration.
+Antigravity is host-privileged (no Gateway-enforced sandbox boundary). Its observed native memory and `external_write` behavior are accepted by default via `sideEffects.hostPrivilegedRouting: "trusted_workspace"`, which lets the workspace accept that risk without repeating `riskAcknowledgement` on every call. Set `hostPrivilegedRouting: "disabled"` to require the invocation-scoped `riskAcknowledgement: "host_privileged_native_memory"` on each Antigravity call. Workspace trust is not a sandbox, tool-policy, network, or writable-root guarantee.
 
 The installed Agy headless mode can soft-deny file reads and command
 confirmations despite its edit setting, then exit successfully with an

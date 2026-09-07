@@ -5,7 +5,7 @@
 Run the check from the same environment that starts your MCP client:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz' doctor
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.0/agent-cli-gateway-0.4.0.tgz' doctor
 ```
 
 For a development checkout, build it first and run its local entry point:
@@ -17,7 +17,7 @@ node /absolute/path/to/agent-cli-gateway/dist/cli.js doctor
 For machine-readable output:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz' doctor --json
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.0/agent-cli-gateway-0.4.0.tgz' doctor --json
 ```
 
 Each provider is reported independently. One missing or logged-out CLI should
@@ -30,7 +30,7 @@ separate checks.
 - Install Node.js 22.13.0 or newer.
 - Prefer the pinned GitHub Release asset `npx` MCP configuration from README.
 - For a global installation, run
-  `npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz'`.
+  `npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.0/agent-cli-gateway-0.4.0.tgz'`.
 - If installed globally, confirm the npm global bin directory is on the MCP
   client's `PATH`.
 
@@ -134,8 +134,8 @@ the default 600-second execution budget. Inspect the canonical failure and
 durable job before changing the budget.
 
 Set a per-job budget with positive-integer `timeoutMs` on `agent_run` or
-`agent_continue`, or use `run --timeout-ms N` for a one-shot normal or
-specialist operation. The maximum is `2147483647` milliseconds. When neither
+`agent_continue`, or use `run --timeout-ms N` for a one-shot invocation.
+The maximum is `2147483647` milliseconds. When neither
 is supplied, `timeouts.requestMs` from the selected configuration remains the
 default. The effective budget is stored with the job, so a later configuration
 change or Gateway restart does not alter it.

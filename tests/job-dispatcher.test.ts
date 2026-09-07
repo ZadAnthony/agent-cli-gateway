@@ -78,30 +78,22 @@ function waitForChild(child: ReturnType<typeof spawn>): Promise<{
 
 describe("JobDispatcher", () => {
   it("fingerprints every retained v2 execution setting", () => {
-    const base = normalizeGatewayConfig({
-      version: 2,
-      executionMode: "strict",
-      stateBaseDir: "/runtime/state",
-      providers: { codex: { binary: "/runtime/codex-a", enabled: true } }
-    });
+    const base = normalizeGatewayConfig({ version: 2, stateBaseDir: "/runtime/state" });
+    // Each entry varies exactly one setting the durable projection retains.
     const changes = [
-      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", providers: { codex: { binary: "/runtime/codex-b", enabled: true } } }),
-      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", providers: { codex: { binary: "/runtime/codex-a", enabled: false } } }),
-      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", tools: { experimental: ["grok.x_search"] } }),
-      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", tools: { allowlist: ["gateway_status"] } }),
-      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", tools: { disabled: ["job_cancel"] } }),
-      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", tools: { surface: "full" } }),
-      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", routing: { providerOrder: ["codex", "claude", "grok", "agy"] } }),
-      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", routing: { costClasses: { codex: "premium" } } }),
-      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", sideEffects: { hostPrivilegedRouting: "trusted_workspace" } }),
-      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", timeouts: { requestMs: base.timeouts.requestMs + 1 } }),
-      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/state", output: { maxBytes: base.output.maxBytes + 1 } }),
-      normalizeGatewayConfig({ version: 2, executionMode: "compatibility", stateBaseDir: "/runtime/state" }),
-      normalizeGatewayConfig({ version: 2, executionMode: "strict", stateBaseDir: "/runtime/alternate-state" })
-    ];
+      { stateBaseDir: "/runtime/alternate-state" },
+      { stateBaseDir: "/runtime/state", providers: { codex: { binary: "/runtime/codex-b" } } },
+      { stateBaseDir: "/runtime/state", providers: { codex: { enabled: false } } },
+      { stateBaseDir: "/runtime/state", tools: { allowlist: ["gateway_status"] } },
+      { stateBaseDir: "/runtime/state", tools: { disabled: ["job_cancel"] } },
+      { stateBaseDir: "/runtime/state", sideEffects: { hostPrivilegedRouting: "disabled" } },
+      { stateBaseDir: "/runtime/state", timeouts: { requestMs: base.timeouts.requestMs + 1 } },
+      { stateBaseDir: "/runtime/state", output: { maxBytes: base.output.maxBytes + 1 } }
+    ].map(change => normalizeGatewayConfig({ version: 2, ...change }));
 
     const revision = computeExecutionConfigRevision(base);
     expect(changes.map(computeExecutionConfigRevision)).not.toContain(revision);
+    expect(new Set(changes.map(computeExecutionConfigRevision)).size).toBe(changes.length);
   });
 
   it("projects only the safe child environment into a real detached worker", async () => {
@@ -541,7 +533,6 @@ if (argv[0] === "--version") {
       await chmod(fakeAgy, 0o700);
       const config = normalizeGatewayConfig({
         version: 2,
-        executionMode: "compatibility",
         stateBaseDir: directory,
         providers: {
           claude: { enabled: false, binary: fakeAgy },
@@ -683,7 +674,6 @@ if (argv[0] === "--version") {
       await chmod(fakeGrok, 0o700);
       const config = normalizeGatewayConfig({
         version: 2,
-        executionMode: "compatibility",
         stateBaseDir: directory,
         providers: {
           claude: { enabled: false, binary: fakeGrok },
@@ -781,7 +771,6 @@ if (argv[0] === "--version") {
       await chmod(fakeGrok, 0o700);
       const config = normalizeGatewayConfig({
         version: 2,
-        executionMode: "compatibility",
         stateBaseDir: directory,
         providers: {
           claude: { enabled: false, binary: fakeGrok },
@@ -885,172 +874,24 @@ if (argv[0] === "--version") {
     });
   });
 
-  it("terminalizes a canonical historical v2 artifact bootstrap before provider startup", async () => {
-    const fixture = openFixtureStateStore();
-    try {
-      fixture.setNow(new Date().toISOString());
-      const repository = new JobRepository(fixture.store);
-      const job = repository.create(operation("legacy-v2-artifact-bootstrap"));
-      const claim = repository.claimQueued(job.jobId, "dispatcher-legacy-v2-artifact");
-      const current = normalizeGatewayConfig({ version: 2, stateBaseDir: fixture.directory });
-      const policyRevision = computeJobPolicyRevision(current);
-      const config = {
-        ...executionConfigProjection(current),
-        artifactBaseDir: "/tmp/legacy-v2-artifacts"
-      };
-      const serialized = canonicalJson({
-        version: 1,
-        statePath: fixture.databasePath,
-        policyRevision,
-        config
-      });
-      const env = {
-        [INTERNAL_WORKER_STATE_PATH_ENV]: fixture.databasePath,
-        [INTERNAL_WORKER_CONFIG_ENV]: serialized,
-        [INTERNAL_WORKER_CONFIG_FINGERPRINT_ENV]: `sha256:${createHash("sha256").update(serialized, "utf8").digest("hex")}`
-      };
-
-      expect(() => parseInternalWorkerBootstrap(env)).toThrow(LegacyV2ArtifactBootstrapIncompatibleError);
-      const code = await main(
-        ["internal-job-worker", "--job-id", job.jobId, "--fence", String(claim.fence)],
-        { stdout: () => undefined, stderr: () => undefined, env }
-      );
-
-      expect(code).toBe(0);
-      expect(repository.get(job.jobId)).toMatchObject({ state: "incompatible" });
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("preserves a queued v1 bootstrap instead of applying v2 tool semantics", () => {
-    // This is the exact config projection produced by the pre-v2 worker
-    // bootstrap. It deliberately has no executionMode and always uses stdio.
-    const historicalConfig = {
-      version: 1,
-      artifactBaseDir: "/tmp/legacy-v1-artifacts",
-      stateBaseDir: "/tmp/legacy-v1-state",
-      providers: {
-        claude: { enabled: true, binary: "claude" },
-        codex: { enabled: true, binary: "codex" },
-        grok: { enabled: true, binary: "grok", driver: "grok.headless", model: "legacy-model", effort: "high" },
-        agy: { enabled: true, binary: "agy" }
-      },
-      tools: { enabled: ["grok.x_search", "provider_health"], disabled: [], surface: "default" },
-      routing: {
-        primaryProvider: "grok",
-        offloadPolicy: "cost_aware",
-        providerOrder: ["claude", "codex", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      },
-      context: { mode: "scoped", budgetBytes: 1_024 },
-      access: {
-        workspaceScope: "workspace",
-        ambientConfig: "native",
-        memory: "disabled",
-        toolAllowlist: [],
-        toolDenylist: [],
-        requiredSandboxStrength: "none",
-        writableRoots: []
-      },
-      network: {
-        gatewayDiscoveryEgress: "local_only",
-        providerControlEgress: "allow",
-        modelEgress: "require",
-        agentToolEgress: "allow"
-      },
-      sideEffects: { policy: "read_only", hostPrivilegedRouting: "trusted_workspace" },
-      persistence: { gatewayPersistenceMode: "auto" },
-      concurrency: { maxConcurrentJobs: 4, maxConcurrentPerProvider: 1 },
-      timeouts: { healthMs: 30_000, requestMs: 180_000, idleMs: 30_000 },
-      output: { maxBytes: 1_048_576 },
-      transport: { kind: "stdio" }
-    };
-    const queued = normalizeQueuedV1GatewayConfig(historicalConfig);
-    const policyRevision = computeJobPolicyRevision(queued);
-    const statePath = "/tmp/legacy-v1-state.sqlite";
-    const serialized = canonicalJson({ version: 1, statePath, policyRevision, config: historicalConfig });
-    const env = {
-      [INTERNAL_WORKER_STATE_PATH_ENV]: statePath,
-      [INTERNAL_WORKER_CONFIG_ENV]: serialized,
-      [INTERNAL_WORKER_CONFIG_FINGERPRINT_ENV]: `sha256:${createHash("sha256").update(serialized, "utf8").digest("hex")}`
-    };
-
-    expect(parseInternalWorkerBootstrap(env)).toMatchObject({
-      config: {
-        version: 1,
-        providers: { grok: { model: "legacy-model", effort: "high" } },
-        tools: {
-          experimental: ["grok.x_search", "provider_health"],
-          allowlist: ["grok.x_search", "provider_health"]
-        }
-      }
-    });
-  });
-
-  it("accepts the historical default-primary v1 policy hash while keeping its serialized projection sparse", () => {
-    // Captured pre-v2 shape: primaryProvider was absent in the serialized
-    // execution projection but represented as null in the policy revision.
-    const historicalConfig = {
-      version: 1,
-      artifactBaseDir: "/tmp/legacy-default-primary-artifacts",
-      stateBaseDir: "/tmp/legacy-default-primary-state",
-      providers: {
-        claude: { enabled: true, binary: "claude" },
-        codex: { enabled: true, binary: "codex" },
-        grok: { enabled: true, binary: "grok" },
-        agy: { enabled: true, binary: "agy" }
-      },
-      tools: { enabled: [], disabled: [], surface: "default" },
-      routing: {
-        offloadPolicy: "disabled",
-        providerOrder: ["claude", "codex", "grok", "agy"],
-        costClasses: { claude: "standard", codex: "standard", grok: "standard", agy: "standard" }
-      },
-      context: { mode: "auto", budgetBytes: 262_144 },
-      access: {
-        workspaceScope: "workspace",
-        ambientConfig: "native",
-        memory: "disabled",
-        toolAllowlist: [],
-        toolDenylist: [],
-        requiredSandboxStrength: "none",
-        writableRoots: []
-      },
-      network: {
-        gatewayDiscoveryEgress: "local_only",
-        providerControlEgress: "allow",
-        modelEgress: "require",
-        agentToolEgress: "allow"
-      },
-      sideEffects: { policy: "read_only", hostPrivilegedRouting: "trusted_workspace" },
-      persistence: { gatewayPersistenceMode: "auto" },
-      concurrency: { maxConcurrentJobs: 4, maxConcurrentPerProvider: 1 },
-      timeouts: { healthMs: 30_000, requestMs: 180_000, idleMs: 30_000 },
-      output: { maxBytes: 1_048_576 },
-      transport: { kind: "stdio" }
-    };
-    const historicalPolicyRevision = "38675583c4f58065684896f7ef9925d04f85c56f84f24c9ec6076cab38702f5e";
-    const queued = normalizeQueuedV1GatewayConfig(historicalConfig);
-    const statePath = "/tmp/legacy-default-primary-state.sqlite";
-    const serialized = canonicalJson({
+  it("refuses a bootstrap this build did not write", () => {
+    const config = normalizeGatewayConfig({ version: 2, stateBaseDir: "/tmp/gateway-foreign-bootstrap" });
+    const statePath = "/tmp/gateway-foreign-bootstrap/state.sqlite";
+    // The parent spawns its own binary, so a bootstrap it did not serialize is
+    // tampering, not an older Gateway: it fails closed instead of migrating.
+    const foreign = canonicalJson({
       version: 1,
       statePath,
-      policyRevision: historicalPolicyRevision,
-      config: historicalConfig
+      policyRevision: computeJobPolicyRevision(config),
+      config: { ...executionConfigProjection(config), artifactBaseDir: "/tmp/legacy-runs" }
     });
     const env = {
       [INTERNAL_WORKER_STATE_PATH_ENV]: statePath,
-      [INTERNAL_WORKER_CONFIG_ENV]: serialized,
-      [INTERNAL_WORKER_CONFIG_FINGERPRINT_ENV]: `sha256:${createHash("sha256").update(serialized, "utf8").digest("hex")}`
+      [INTERNAL_WORKER_CONFIG_ENV]: foreign,
+      [INTERNAL_WORKER_CONFIG_FINGERPRINT_ENV]: `sha256:${createHash("sha256").update(foreign, "utf8").digest("hex")}`
     };
 
-    expect(queued.legacyV1ExecutionProjection.routing).not.toHaveProperty("primaryProvider");
-    expect(computeJobPolicyRevision(queued)).toBe(historicalPolicyRevision);
-    expect(parseInternalWorkerBootstrap(env)).toMatchObject({
-      policyRevision: historicalPolicyRevision,
-      config: { version: 1, legacyV1ExecutionProjection: { routing: { offloadPolicy: "disabled" } } }
-    });
+    expect(() => parseInternalWorkerBootstrap(env)).toThrow();
   });
 
   it("rejects a relative internal state locator before opening durable state", async () => {

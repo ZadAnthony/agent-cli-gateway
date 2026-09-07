@@ -159,8 +159,7 @@ describe("release package metadata", () => {
       "docs/CLIENT-INTEGRATION.md",
       "docs/CONFIGURATION.md",
       "docs/TROUBLESHOOTING.md",
-      "docs/COMPATIBILITY.md",
-      "docs/V0.2-ROADMAP.md"
+      "docs/COMPATIBILITY.md"
     ]);
     expect(pkg.scripts?.test).toBe("node scripts/run-hermetic-tests.mjs");
     expect(pkg.scripts?.verify).toBe("npm test && npm run build && npm audit");
@@ -265,7 +264,6 @@ describe("release package metadata", () => {
       expect(packedPaths).toContain("docs/CLIENT-INTEGRATION.md");
       expect(packedPaths).toContain("SUPPORT.md");
       expect(packedPaths).toContain("docs/ARCHITECTURE.md");
-      expect(packedPaths).toContain("docs/V0.2-ROADMAP.md");
       expect(packedPaths.some(path => path.includes("docs/acceptance/"))).toBe(false);
       expect(packedPaths.some(path => path.includes("/.github/") || path.includes("/.superpowers/") ||
         path.startsWith("src/") || path.startsWith("tests/") ||
@@ -284,8 +282,7 @@ describe("release package metadata", () => {
         "docs/CLIENT-INTEGRATION.md",
         "docs/CONFIGURATION.md",
         "docs/TROUBLESHOOTING.md",
-        "docs/COMPATIBILITY.md",
-        "docs/V0.2-ROADMAP.md"
+        "docs/COMPATIBILITY.md"
       ];
       for (const file of requiredDocs) expect(packedSet.has(file)).toBe(true);
       // Authority/internal docs stay out of the published package.

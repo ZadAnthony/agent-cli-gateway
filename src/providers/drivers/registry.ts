@@ -436,10 +436,6 @@ export class DriverRegistry {
     if (!operation || operation.maturity === "gated" || operation.disposition !== "exposed") {
       throw new DriverRuntimeError("capability_unavailable", "the bound operation is not callable");
     }
-    const requiresOptIn = driver.descriptor.driverMaturity === "experimental" || operation.maturity === "experimental";
-    if (requiresOptIn && !input.experimentalOperationOptIns.includes(input.operationId)) {
-      throw new DriverRuntimeError("capability_unavailable", "the experimental operation requires exact opt-in");
-    }
     if (driver.descriptor.driverMaturity === "gated") {
       throw new DriverRuntimeError("capability_unavailable", "the bound driver is gated");
     }

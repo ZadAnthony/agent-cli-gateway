@@ -202,7 +202,6 @@ describe("resident provider CLI hot refresh", () => {
     const runtime = createGatewayServer({
       config: normalizeGatewayConfig({
         version: 1,
-        executionMode: "compatibility",
         stateBaseDir: stateDirectory,
         timeouts: { healthMs: 1_000, requestMs: 1_000 },
         output: { maxBytes: 1_024 },
@@ -293,7 +292,6 @@ describe("resident provider CLI hot refresh", () => {
     const runtime = createGatewayServer({
       config: normalizeGatewayConfig({
         version: 1,
-        executionMode: "compatibility",
         stateBaseDir: join(directory, "state"),
         timeouts: { healthMs: 1_000, requestMs: 1_000 },
         output: { maxBytes: 1_024 },
@@ -366,7 +364,6 @@ describe("resident provider CLI hot refresh", () => {
     const runtime = createGatewayServer({
       config: normalizeGatewayConfig({
         version: 1,
-        executionMode: "compatibility",
         stateBaseDir: join(directory, "state"),
         timeouts: { healthMs: 1_000, requestMs: 1_000 },
         output: { maxBytes: 1_024 },
@@ -447,7 +444,6 @@ describe("resident provider CLI hot refresh", () => {
     const runtime = createGatewayServer({
       config: normalizeGatewayConfig({
         version: 1,
-        executionMode: "compatibility",
         stateBaseDir: join(directory, "state"),
         timeouts: { healthMs: 1_000, requestMs: 1_000 },
         output: { maxBytes: 1_024 },
@@ -524,7 +520,6 @@ describe("resident provider CLI hot refresh", () => {
     const runtime = createGatewayServer({
       config: normalizeGatewayConfig({
         version: 1,
-        executionMode: "compatibility",
         stateBaseDir: join(directory, "state"),
         timeouts: { healthMs: 1_000, requestMs: 1_000 },
         output: { maxBytes: 1_024 },
@@ -661,7 +656,6 @@ describe("resident provider CLI hot refresh", () => {
     const runtime = createGatewayServer({
       config: normalizeGatewayConfig({
         version: 1,
-        executionMode: "compatibility",
         stateBaseDir: join(directory, "state"),
         timeouts: { healthMs: 1_000, requestMs: 20 },
         output: { maxBytes: 1_024 },
@@ -757,7 +751,6 @@ describe("resident provider CLI hot refresh", () => {
     } as unknown as DiscoveryManager;
     const config = normalizeGatewayConfig({
       version: 1,
-      executionMode: "compatibility",
       stateBaseDir: join(directory, "state"),
       timeouts: { healthMs: 1_000, requestMs: 60 },
       output: { maxBytes: 1_024 },
@@ -849,7 +842,6 @@ describe("resident provider CLI hot refresh", () => {
     } as unknown as DiscoveryManager;
     const config = normalizeGatewayConfig({
       version: 1,
-      executionMode: "compatibility",
       stateBaseDir: join(directory, "state"),
       timeouts: { healthMs: 1_000, requestMs: 200 },
       output: { maxBytes: 1_024 },

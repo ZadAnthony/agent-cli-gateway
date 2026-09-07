@@ -545,33 +545,32 @@ describe("ExecutionService", () => {
   it("persists the concrete reason from a real binding rejection", () => {
       const fixture = openFixtureStateStore();
       try {
-        const experimentalRouting = (): BindingFacts => {
+        const unauthenticated = (): BindingFacts => {
           const planned = bindingFacts();
           return {
             ...planned,
             candidates: planned.candidates.map(candidate => ({
               ...candidate,
-              maturity: "experimental" as const
-            })),
-            experimentalOperationOptIns: []
+              authentication: "missing" as const
+            }))
           };
         };
         const service = new ExecutionService({
           repository: new JobRepository(fixture.store),
           bindingRevision: "router-task17",
-          bindingFacts: experimentalRouting,
+          bindingFacts: unauthenticated,
           driverBinding
         });
 
-        expect(() => service.createJob(request("experimental"))).toThrowError(expect.objectContaining({
-          code: "capability_gated",
-          details: { reason: "experimental_opt_in_required" }
+        expect(() => service.createJob(request("unauthenticated"))).toThrowError(expect.objectContaining({
+          code: "authentication_required",
+          details: { reason: "authentication_required" }
         }));
         expect(inspectStateRows(fixture.databasePath, "policy_denial_daily")).toEqual([
           expect.objectContaining({
             phase: "binding",
-            code: "capability_gated",
-            reason: "experimental_opt_in_required",
+            code: "authentication_required",
+            reason: "authentication_required",
             count: 1
           })
         ]);

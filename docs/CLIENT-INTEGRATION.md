@@ -1,6 +1,6 @@
 # Client Integration
 
-Local stdio MCP. Prefer **zero install** through the pinned v0.3.0 GitHub
+Local stdio MCP. Prefer **zero install** through the pinned v0.4.0 GitHub
 Release tarball with `npx` (Agent-friendly). Global bin is optional. The
 release artifact channel is GitHub Releases, not the npm registry.
 
@@ -16,23 +16,20 @@ printf '%s\n' 'Return a short digest' | agent-cli-gateway run \
 ```
 
 `run` uses `contractVersion: "1.0"`. Every success includes `operation`,
-`provider`, and `ok: true`. Ordinary agent and X-search operations return their
-operation-specific text/structured value; an exact Claude or Codex request also
-returns `value.actualModel`. Media operations return
-`value.structured.path` plus `value.structured.kind` (`image` or `video`) rather
-than requiring `value.text`. Failures use `ok: false` plus `code`, `message`,
-and `retryable`. Exit codes are `0` for canonical success, `1` for
-execution/provider failure, and `2` for CLI input or bootstrap validation
-failure. Validate the canonical envelope first, then validate the value shape
-for the selected operation.
+`provider`, and `ok: true`, plus the request's text or structured value; a
+Claude or Codex request also returns `value.actualModel` when the CLI proves it.
+Failures use `ok: false` plus `code`, `message`, and `retryable`. Exit codes are
+`0` for canonical success, `1` for execution/provider failure, and `2` for CLI
+input or bootstrap validation failure. Validate the canonical envelope first,
+then the value shape.
 
 For long research, select a caller-owned file with `run --config PATH` and set
 `timeouts.requestMs` there, or use `run --timeout-ms N` for one invocation.
 The default is 600 seconds of provider execution. `--timeout-ms` accepts a
-positive integer up to `2147483647` for normal and specialist operations. Set
-the caller's process/tool deadline above the Gateway's execution and settlement
-budgets, including startup and any queue wait; changing only the caller deadline
-leaves the Gateway budget unchanged. See
+positive integer up to `2147483647`. Set the caller's process/tool deadline
+above the Gateway's execution and settlement budgets, including startup and any
+queue wait; changing only the caller deadline leaves the Gateway budget
+unchanged. See
 [Request And Terminal Wait Budgets](CONFIGURATION.md#request-and-terminal-wait-budgets)
 for the configuration and timing contract. On caller cancellation, send
 `SIGTERM` to a one-shot Gateway and wait for its cleanup before escalating;
@@ -45,7 +42,7 @@ for the configuration and timing contract. On caller cancellation, send
   "mcpServers": {
     "agent-cli-gateway": {
       "command": "npx",
-      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz"]
+      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.0/agent-cli-gateway-0.4.0.tgz"]
     }
   }
 }
@@ -86,14 +83,14 @@ Point a development MCP client at the local build:
 }
 ```
 
-## Codex CLI (v0.3.0 release target)
+## Codex CLI (v0.4.0 release target)
 
 Codex uses `~/.codex/config.toml`. Minimal entry with npx:
 
 ```toml
 [mcp_servers.agent_cli_gateway]
 command = "npx"
-args = ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz"]
+args = ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.0/agent-cli-gateway-0.4.0.tgz"]
 startup_timeout_sec = 30
 tool_timeout_sec = 75
 ```
@@ -114,7 +111,7 @@ Or install the pinned GitHub release tarball globally and use the binary
 (`command = "agent-cli-gateway"`, no args):
 
 ```bash
-npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz'
+npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.0/agent-cli-gateway-0.4.0.tgz'
 ```
 
 Optional: narrow `enabled_tools` if the client should not see every tool. The
@@ -128,7 +125,7 @@ Codex, Grok, Agy).
 Register once for the current project (npx, no global install):
 
 ```bash
-claude mcp add --transport stdio agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz'
+claude mcp add --transport stdio agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.0/agent-cli-gateway-0.4.0.tgz'
 ```
 
 Or with a global bin:
@@ -140,7 +137,7 @@ claude mcp add --transport stdio agent-cli-gateway -- agent-cli-gateway
 Register for all projects:
 
 ```bash
-claude mcp add --transport stdio --scope user agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz'
+claude mcp add --transport stdio --scope user agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.0/agent-cli-gateway-0.4.0.tgz'
 ```
 
 Check connection:
@@ -163,7 +160,7 @@ For immediate use, use this **manual development configuration** if your Claude 
   "mcpServers": {
     "agent-cli-gateway": {
       "command": "npx",
-      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.3.0/agent-cli-gateway-0.3.0.tgz"]
+      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.0/agent-cli-gateway-0.4.0.tgz"]
     }
   }
 }
@@ -286,8 +283,8 @@ For a fresh session in the selected-provider flow, per-call `model` and
 `effort` take precedence over optional `providers.<id>.model` and
 `providers.<id>.effort` defaults, then native CLI defaults.
 `provider_models` is useful for discovery, but a normal request does not wait
-for it. Exact model proof is required only for an explicit strict request; an
-unknown actual model does not fail a normal one.
+for it. `model` is a preference for the turn, not an exact binding: an unknown
+actual model does not fail a request.
 
 Result text can include absolute output paths or URLs. When an adapter provides
 generic output references, they appear within `value.result`:

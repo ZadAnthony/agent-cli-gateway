@@ -57,7 +57,6 @@ describe.skipIf(process.platform === "win32")("Grok compatibility process lifecy
       await chmod(executable, 0o700);
       const config = normalizeGatewayConfig({
         version: 1,
-        executionMode: "compatibility",
         providers: { grok: { binary: executable } },
         timeouts: { requestMs: 500, idleMs: 50 }
       });

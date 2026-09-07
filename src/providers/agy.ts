@@ -1,11 +1,6 @@
-import {
-  COMMON_OUT_OF_SCOPE_OPERATIONS,
-  FOLLOW_ON_CATALOG_OPERATIONS,
-  defineProviderCapabilityFloor
-} from "../capabilities/descriptors.js";
-import type { PreparedCommand, ProviderCapabilities, ProviderModel } from "../types.js";
+import { defineProviderOperations } from "../capabilities/descriptors.js";
+import type { ProviderCapabilities, ProviderModel } from "../types.js";
 import type { ProviderAdapterOptions } from "./base.js";
-import type { ProviderDriver } from "./drivers/types.js";
 import { StaticProviderAdapter } from "./shared.js";
 
 const capabilities: ProviderCapabilities = {
@@ -35,41 +30,9 @@ const capabilities: ProviderCapabilities = {
   warnings: []
 };
 
-export const agyOperationDescriptors = defineProviderCapabilityFloor("agy", {
-  driverId: "agy.headless",
-  stable: ["request", "model_catalog", "resume_session"],
-  catalogOnlyStable: ["workspace"],
-  experimental: [
-    "auth_status",
-    "exact_model",
-    "continue_session",
-    "capture_session",
-    "web_search",
-    "review",
-    "multi_agent"
-  ],
-  gated: {
-    stream: "No verified streaming output contract exists.",
-    structured_request: "No verified structured-output contract exists.",
-    fork_session: "No verified session-fork contract exists.",
-    sandbox: "The observed --sandbox flag is not proven to enforce filesystem or network isolation.",
-    generate_image: "The local image artifact contract is unverified.",
-    ephemeral_request: "External-process crash containment is not verified."
-  },
-  catalogOnlyExperimental: FOLLOW_ON_CATALOG_OPERATIONS,
-  outOfScope: [...COMMON_OUT_OF_SCOPE_OPERATIONS, "generate_video", "edit_video"],
-  unavailable: {
-    native_agent_protocol: "No native MCP or ACP server was observed."
-  },
-  sideEffects: {
-    request: "external_write",
-    exact_model: "external_write",
-    resume_session: "external_write",
-    workspace: "external_write",
-    continue_session: "external_write",
-    review: "external_write",
-    generate_image: "external_write"
-  }
+export const agyOperationDescriptors = defineProviderOperations("agy", "agy.headless", {
+  request: "external_write",
+  resume_session: "external_write"
 });
 
 // Positive compatibility grammars derived from observed `agy models`

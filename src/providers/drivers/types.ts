@@ -204,5 +204,4 @@ export interface DriverResolutionEvidence {
   binarySha256?: string;
   adapterRevision: string;
   fingerprints: DiscoveryFingerprints;
-  experimentalOperationOptIns: readonly string[];
 }

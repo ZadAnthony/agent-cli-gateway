@@ -1,26 +1,18 @@
 import { z } from "zod";
 
+/** Every code the Gateway can actually return. Nothing here is aspirational. */
 export const GatewayErrorCodeSchema = z.enum([
-  "provider_not_installed",
-  "provider_not_ready",
   "authentication_required",
   "catalog_unavailable",
   "model_unavailable",
   "capability_gated",
   "capability_unavailable",
-  "route_stale",
-  "route_plan_expired",
-  "route_plan_consumed",
   "policy_denied",
   "host_privilege_acknowledgement_required",
   "persistence_required",
   "ephemeral_containment_unavailable",
   "provider_persistence_unavailable",
-  "purge_incomplete",
   "idempotency_conflict",
-  "workspace_invalid",
-  "workspace_untrusted",
-  "input_changed",
   "provider_busy",
   "orphan_process_unknown",
   "timeout",
@@ -30,7 +22,6 @@ export const GatewayErrorCodeSchema = z.enum([
   "capability_drift",
   "model_binding_unverifiable",
   "structured_output_invalid",
-  "artifact_incomplete",
   "incompatible_job_version",
   "session_continuation_unavailable",
   "provider_failure",
@@ -38,11 +29,8 @@ export const GatewayErrorCodeSchema = z.enum([
   "spawn_failed",
   "output_overflow",
   "parse_failed",
-  "auth_missing",
   "unsupported_field",
-  "invalid_path",
-  "provider_exit",
-  "artifact_contract_unverified"
+  "provider_exit"
 ]);
 
 export type GatewayErrorCode = z.infer<typeof GatewayErrorCodeSchema>;

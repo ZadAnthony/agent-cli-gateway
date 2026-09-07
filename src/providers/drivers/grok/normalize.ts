@@ -72,12 +72,7 @@ const MAX_IDENTITY_LENGTH = 512;
 const MAX_MODEL_LENGTH = 256;
 const AUTH_OR_RAW_KEY = /^(?:auth(?:entication)?|raw|command)(?:_|$)/iu;
 const DANGEROUS_KEYS = new Set(["__proto__", "prototype", "constructor"]);
-const OPERATIONS = new Set([
-  "grok.auth_status", "grok.model_catalog", "grok.request", "grok.stream",
-  "grok.structured_request", "grok.exact_model", "grok.resume_session",
-  "grok.continue_session", "grok.capture_session", "grok.fork_session",
-  "grok.workspace", "grok.web_search", "grok.acp_driver", "grok.x_search"
-]);
+const OPERATIONS = new Set(["grok.request", "grok.resume_session"]);
 const HASH = /^[a-f0-9]{64}$/u;
 const ENVELOPE_FIELDS = Object.freeze({
   assistant: Object.freeze(["type", "text", "sessionId", "actualModel"]),

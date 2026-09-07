@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import { CapabilityRegistry } from "../src/capabilities/registry.js";
-import { capabilityDescriptors } from "../src/capabilities/registry.js";
+import { CapabilityRegistry, capabilityDescriptors } from "../src/capabilities/registry.js";
 import { normalizeGatewayConfig } from "../src/config/schema.js";
 import type { DiscoverySnapshot, ProviderDiscovery } from "../src/discovery/types.js";
+import { createCompatibilityRequestDrivers } from "../src/providers/drivers/builtins.js";
 import type { ProviderId } from "../src/types.js";
 
 const PROVIDERS = ["claude", "codex", "grok", "agy"] as const satisfies readonly ProviderId[];
+const OBSERVED_AT = "2026-07-10T00:00:00.000Z";
 
 function providerDiscovery(provider: ProviderId): ProviderDiscovery {
   return {
@@ -20,13 +21,7 @@ function providerDiscovery(provider: ProviderId): ProviderDiscovery {
     fingerprints: {},
     models: [],
     evidence: [
-      {
-        provider,
-        probeId: "version",
-        outcome: "success",
-        networkDomain: "local",
-        observedAt: "2026-07-10T00:00:00.000Z"
-      }
+      { provider, probeId: "version", outcome: "success", networkDomain: "local", observedAt: OBSERVED_AT }
     ],
     warnings: []
   };
@@ -35,35 +30,54 @@ function providerDiscovery(provider: ProviderId): ProviderDiscovery {
 function fixtureSnapshot(overrides: Partial<Record<ProviderId, Partial<ProviderDiscovery>>> = {}): DiscoverySnapshot {
   return {
     revision: "fixture-revision",
-    observedAt: "2026-07-10T00:00:00.000Z",
+    observedAt: OBSERVED_AT,
     providers: Object.fromEntries(
       PROVIDERS.map(provider => [provider, { ...providerDiscovery(provider), ...overrides[provider] }])
     ) as Record<ProviderId, ProviderDiscovery>
   };
 }
 
-function fixtureCapabilityRegistry(experimental: string[] = []): CapabilityRegistry {
+function registryFor(overrides: Partial<Record<ProviderId, Partial<ProviderDiscovery>>> = {}): CapabilityRegistry {
   return new CapabilityRegistry({
-    snapshot: fixtureSnapshot(),
+    snapshot: fixtureSnapshot(overrides),
     descriptors: capabilityDescriptors,
-    experimentalOptIns: new Set(experimental)
+    experimentalOptIns: new Set()
   });
 }
 
 describe("capability registry", () => {
+  it("declares exactly the operations a registered driver implements", () => {
+    // A cataloged operation nobody can execute is a promise the Gateway cannot
+    // keep. The catalog and the driver set are the same list or one of them is
+    // lying.
+    const drivers = createCompatibilityRequestDrivers({ config: normalizeGatewayConfig({}) });
+    const implemented = drivers.flatMap(driver =>
+      driver.descriptor.operations.map(operation => operation.operationId)
+    );
+
+    expect([...capabilityDescriptors.map(descriptor => descriptor.operationId)].sort())
+      .toEqual([...implemented].sort());
+    expect(implemented).toHaveLength(8);
+  });
+
+  it("binds every declared operation to the driver that implements it", () => {
+    const drivers = createCompatibilityRequestDrivers({ config: normalizeGatewayConfig({}) });
+    for (const descriptor of capabilityDescriptors) {
+      const driver = drivers.find(candidate => candidate.descriptor.driverId === descriptor.driverIds[0]);
+      expect({ operationId: descriptor.operationId, provider: driver?.descriptor.provider })
+        .toEqual({ operationId: descriptor.operationId, provider: descriptor.provider });
+    }
+  });
+
   it("derives availability and evidence from the discovery snapshot", () => {
-    const registry = new CapabilityRegistry({
-      snapshot: fixtureSnapshot({
-        codex: {
-          binary: "missing",
-          authentication: "unknown",
-          catalog: "unavailable",
-          requestedModel: "unknown",
-          requestEligibility: "blocked"
-        }
-      }),
-      descriptors: capabilityDescriptors,
-      experimentalOptIns: new Set()
+    const registry = registryFor({
+      codex: {
+        binary: "missing",
+        authentication: "unknown",
+        catalog: "unavailable",
+        requestedModel: "unknown",
+        requestEligibility: "blocked"
+      }
     });
 
     expect(registry.get("codex.request")).toMatchObject({
@@ -79,241 +93,55 @@ describe("capability registry", () => {
     });
   });
 
-  it("keeps specialized operations unknown without matching evidence", () => {
-    const observedAt = "2026-07-10T00:00:00.000Z";
-    const registry = new CapabilityRegistry({
-      snapshot: fixtureSnapshot({
-        codex: {
-          evidence: [
-            { provider: "codex", probeId: "version", outcome: "success", networkDomain: "local", observedAt },
-            { provider: "codex", probeId: "login.status", outcome: "success", networkDomain: "provider_control", observedAt },
-            { provider: "codex", probeId: "model/list", outcome: "success", networkDomain: "provider_control", observedAt },
-            { provider: "codex", probeId: "app-server.initialize", outcome: "success", networkDomain: "provider_control", observedAt },
-            { provider: "codex", probeId: "account/read", outcome: "success", networkDomain: "provider_control", observedAt },
-            { provider: "codex", probeId: "help", outcome: "success", networkDomain: "local", observedAt }
-          ]
-        }
-      }),
-      descriptors: capabilityDescriptors,
-      experimentalOptIns: new Set(["codex.app_server_driver"])
+  it("attributes provider readiness evidence to each of that provider's operations", () => {
+    const registry = registryFor({
+      codex: {
+        evidence: [
+          { provider: "codex", probeId: "version", outcome: "success", networkDomain: "local", observedAt: OBSERVED_AT },
+          { provider: "codex", probeId: "login.status", outcome: "success", networkDomain: "provider_control", observedAt: OBSERVED_AT },
+          { provider: "codex", probeId: "model/list", outcome: "success", networkDomain: "provider_control", observedAt: OBSERVED_AT },
+          { provider: "codex", probeId: "help", outcome: "success", networkDomain: "local", observedAt: OBSERVED_AT }
+        ]
+      }
     });
 
-    expect(registry.get("codex.request")).toMatchObject({ availability: "available" });
-    expect(registry.get("codex.request")?.evidence.map(item => item.evidenceId)).toEqual([
-      "codex:version",
-      "codex:login.status",
-      "codex:model/list"
-    ]);
-    // Forking is outside the delegation product scope, so it stays cataloged
-    // but never becomes available regardless of probe evidence.
-    expect(registry.get("codex.fork_session")).toMatchObject({
-      disposition: "out_of_scope",
-      availability: "unavailable"
-    });
-    expect(registry.get("codex.app_server_driver")).toMatchObject({ availability: "available" });
-    expect(registry.get("codex.app_server_driver")?.evidence.map(item => item.evidenceId)).toEqual([
-      "codex:model/list",
-      "codex:app-server.initialize",
-      "codex:account/read"
-    ]);
-    expect(registry.get("agy.auth_status")).toMatchObject({
-      availability: "unknown",
-      unavailabilityReason: expect.stringContaining("operation-specific")
-    });
-    expect(registry.get("agy.auth_status")?.evidence).toEqual([]);
+    for (const operationId of ["codex.request", "codex.resume_session"]) {
+      expect(registry.get(operationId)).toMatchObject({ availability: "available" });
+      expect(registry.get(operationId)?.evidence.map(item => item.evidenceId))
+        .toEqual(["codex:version", "codex:login.status", "codex:model/list"]);
+    }
   });
 
-  it("omits model evidence when generic request model readiness is unknown", () => {
-    const observedAt = "2026-07-10T00:00:00.000Z";
-    const registry = new CapabilityRegistry({
-      snapshot: fixtureSnapshot({
-        codex: {
-          requestedModel: "unknown",
-          requestEligibility: "unknown",
-          evidence: [
-            { provider: "codex", probeId: "version", outcome: "success", networkDomain: "local", observedAt },
-            { provider: "codex", probeId: "login.status", outcome: "success", networkDomain: "provider_control", observedAt },
-            { provider: "codex", probeId: "model/list", outcome: "success", networkDomain: "provider_control", observedAt }
-          ]
-        }
-      }),
-      descriptors: capabilityDescriptors,
-      experimentalOptIns: new Set()
+  it("omits model catalog evidence when requested model readiness is unknown", () => {
+    const registry = registryFor({
+      codex: {
+        requestedModel: "unknown",
+        requestEligibility: "unknown",
+        evidence: [
+          { provider: "codex", probeId: "version", outcome: "success", networkDomain: "local", observedAt: OBSERVED_AT },
+          { provider: "codex", probeId: "login.status", outcome: "success", networkDomain: "provider_control", observedAt: OBSERVED_AT },
+          { provider: "codex", probeId: "model/list", outcome: "success", networkDomain: "provider_control", observedAt: OBSERVED_AT }
+        ]
+      }
     });
 
-    expect(registry.get("codex.request")?.evidence.map(item => item.evidenceId)).toEqual([
-      "codex:version",
-      "codex:login.status"
-    ]);
+    expect(registry.get("codex.request")?.evidence.map(item => item.evidenceId))
+      .toEqual(["codex:version", "codex:login.status"]);
   });
 
-  it("keeps auth and model catalogs unknown without matching probe evidence", () => {
-    const registry = fixtureCapabilityRegistry();
-
-    expect(registry.get("claude.auth_status")).toMatchObject({
-      availability: "unknown",
-      unavailabilityReason: expect.stringContaining("operation-specific")
-    });
-    expect(registry.get("claude.auth_status")?.evidence).toEqual([]);
-    expect(registry.get("codex.model_catalog")).toMatchObject({
-      availability: "unknown",
-      unavailabilityReason: expect.stringContaining("operation-specific")
-    });
-    expect(registry.get("codex.model_catalog")?.evidence).toEqual([]);
+  it("refuses a blocked provider, a missing login, and an invalid model", () => {
+    expect(registryFor({ grok: { policy: "blocked" } }).availability("grok.request"))
+      .toMatchObject({ available: false, reason: expect.stringContaining("policy") });
+    expect(registryFor({ grok: { authentication: "missing" } }).availability("grok.request"))
+      .toMatchObject({ available: false, reason: expect.stringContaining("authentication") });
+    expect(registryFor({ grok: { requestedModel: "invalid" } }).availability("grok.request"))
+      .toMatchObject({ available: false, reason: expect.stringContaining("model") });
   });
 
-  it("uses matching probe outcomes for auth and model catalog availability", () => {
-    const observedAt = "2026-07-11T00:00:00.000Z";
-    const registryForOutcome = (outcome: "success" | "failure" | "unknown") => new CapabilityRegistry({
-      snapshot: fixtureSnapshot({
-        claude: {
-          authentication: "ready",
-          evidence: [
-            { provider: "claude", probeId: "auth.status", outcome, networkDomain: "provider_control", observedAt }
-          ]
-        },
-        codex: {
-          catalog: "ready",
-          evidence: [
-            { provider: "codex", probeId: "model/list", outcome, networkDomain: "provider_control", observedAt }
-          ]
-        }
-      }),
-      descriptors: capabilityDescriptors,
-      experimentalOptIns: new Set()
-    });
+  it("catalogs the four approved providers and nothing else", () => {
+    const registry = CapabilityRegistry.catalog(fixtureSnapshot());
 
-    const success = registryForOutcome("success");
-    expect(success.get("claude.auth_status")).toMatchObject({ availability: "available" });
-    expect(success.get("claude.auth_status")?.evidence.map(item => item.evidenceId)).toEqual([
-      "claude:auth.status"
-    ]);
-    expect(success.get("codex.model_catalog")).toMatchObject({ availability: "available" });
-    expect(success.get("codex.model_catalog")?.evidence.map(item => item.evidenceId)).toEqual([
-      "codex:model/list"
-    ]);
-
-    const failure = registryForOutcome("failure");
-    expect(failure.get("claude.auth_status")).toMatchObject({
-      availability: "unavailable",
-      unavailabilityReason: expect.stringContaining("failed")
-    });
-    expect(failure.get("codex.model_catalog")).toMatchObject({
-      availability: "unavailable",
-      unavailabilityReason: expect.stringContaining("failed")
-    });
-
-    const unknown = registryForOutcome("unknown");
-    expect(unknown.get("claude.auth_status")).toMatchObject({
-      availability: "unknown",
-      unavailabilityReason: expect.stringContaining("incomplete")
-    });
-    expect(unknown.get("codex.model_catalog")).toMatchObject({
-      availability: "unknown",
-      unavailabilityReason: expect.stringContaining("incomplete")
-    });
-  });
-
-  it("prioritizes missing binaries over stale successful auth and model catalog evidence", () => {
-    const observedAt = "2026-07-11T00:00:00.000Z";
-    const registry = new CapabilityRegistry({
-      snapshot: fixtureSnapshot({
-        claude: {
-          binary: "missing",
-          evidence: [
-            { provider: "claude", probeId: "auth.status", outcome: "success", networkDomain: "provider_control", observedAt }
-          ]
-        },
-        codex: {
-          binary: "missing",
-          evidence: [
-            { provider: "codex", probeId: "model/list", outcome: "success", networkDomain: "provider_control", observedAt }
-          ]
-        }
-      }),
-      descriptors: capabilityDescriptors,
-      experimentalOptIns: new Set()
-    });
-
-    expect(registry.get("claude.auth_status")).toMatchObject({
-      availability: "unavailable",
-      unavailabilityReason: expect.stringContaining("binary")
-    });
-    expect(registry.get("claude.auth_status")?.evidence.map(item => item.evidenceId)).toEqual([
-      "claude:auth.status"
-    ]);
-    expect(registry.get("codex.model_catalog")).toMatchObject({
-      availability: "unavailable",
-      unavailabilityReason: expect.stringContaining("binary")
-    });
-    expect(registry.get("codex.model_catalog")?.evidence.map(item => item.evidenceId)).toEqual([
-      "codex:model/list"
-    ]);
-  });
-
-  it("prioritizes unknown binary state over stale successful auth and model catalog evidence", () => {
-    const observedAt = "2026-07-11T00:00:00.000Z";
-    const registry = new CapabilityRegistry({
-      snapshot: fixtureSnapshot({
-        claude: {
-          binary: "unknown",
-          evidence: [
-            { provider: "claude", probeId: "auth.status", outcome: "success", networkDomain: "provider_control", observedAt }
-          ]
-        },
-        codex: {
-          binary: "unknown",
-          evidence: [
-            { provider: "codex", probeId: "model/list", outcome: "success", networkDomain: "provider_control", observedAt }
-          ]
-        }
-      }),
-      descriptors: capabilityDescriptors,
-      experimentalOptIns: new Set()
-    });
-
-    expect(registry.get("claude.auth_status")).toMatchObject({
-      availability: "unknown",
-      unavailabilityReason: expect.stringContaining("binary")
-    });
-    expect(registry.get("claude.auth_status")?.evidence.map(item => item.evidenceId)).toEqual([
-      "claude:auth.status"
-    ]);
-    expect(registry.get("codex.model_catalog")).toMatchObject({
-      availability: "unknown",
-      unavailabilityReason: expect.stringContaining("binary")
-    });
-    expect(registry.get("codex.model_catalog")?.evidence.map(item => item.evidenceId)).toEqual([
-      "codex:model/list"
-    ]);
-  });
-
-  it("seeds the approved four-provider floor without inventing a provider", () => {
-    const providers = new Set(fixtureCapabilityRegistry().list().map(descriptor => descriptor.provider));
-
-    expect(providers).toEqual(new Set(PROVIDERS));
-    expect(fixtureCapabilityRegistry().get("claude.model_catalog")).toMatchObject({
-      maturity: "gated",
-      disposition: "catalog_only"
-    });
-    expect(fixtureCapabilityRegistry().get("agy.sandbox")).toMatchObject({
-      maturity: "gated",
-      disposition: "catalog_only"
-    });
-    expect(fixtureCapabilityRegistry().get("agy.structured_request")).toMatchObject({
-      maturity: "gated",
-      disposition: "catalog_only"
-    });
-    expect(fixtureCapabilityRegistry().get("grok.login")).toMatchObject({ disposition: "out_of_scope" });
-  });
-
-  it("builds the catalog from discovery and normalized config", () => {
-    const registry = CapabilityRegistry.catalog(
-      fixtureSnapshot(),
-      normalizeGatewayConfig({ tools: { experimental: ["codex.app_server_driver"], disabled: [] } })
-    );
-
-    expect(registry.registeredOperations()).toContain("codex.request");
-    expect(registry.registeredOperations()).toContain("codex.app_server_driver");
+    expect(new Set(registry.list().map(descriptor => descriptor.provider))).toEqual(new Set(PROVIDERS));
+    expect(registry.list()).toHaveLength(capabilityDescriptors.length);
   });
 });

@@ -380,7 +380,7 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
 
   const capabilityRevision = fingerprint({
     discovery: snapshot.revision,
-    capabilities: CapabilityRegistry.catalog(snapshot, options.config).list()
+    capabilities: CapabilityRegistry.catalog(snapshot).list()
   });
 
   return {

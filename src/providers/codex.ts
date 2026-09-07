@@ -1,12 +1,6 @@
-import {
-  COMMON_OUT_OF_SCOPE_OPERATIONS,
-  FOLLOW_ON_CATALOG_OPERATIONS,
-  defineProviderCapabilityFloor
-} from "../capabilities/descriptors.js";
-import { OperationDescriptorSchema } from "../contracts/index.js";
+import { defineProviderOperations } from "../capabilities/descriptors.js";
 import type { ProviderCapabilities } from "../types.js";
 import type { ProviderAdapterOptions } from "./base.js";
-import type { ProviderDriver } from "./drivers/types.js";
 import { parseJsonModels, StaticProviderAdapter } from "./shared.js";
 
 const capabilities: ProviderCapabilities = {
@@ -33,54 +27,10 @@ const capabilities: ProviderCapabilities = {
   warnings: []
 };
 
-const baseCodexOperationDescriptors = defineProviderCapabilityFloor("codex", {
-  driverId: "codex.exec_review",
-  stable: [
-    "auth_status",
-    "model_catalog",
-    "request",
-    "resume_session"
-  ],
-  catalogOnlyStable: [
-    "stream",
-    "exact_model",
-    "continue_session",
-    "capture_session",
-    "sandbox",
-    "workspace",
-    "web_search",
-    "image_input"
-  ],
-  experimental: ["app_server_driver", "multi_agent"],
-  gated: {
-    structured_request: "The native --output-schema flag requires a schema file and the built-in product assembly has no accepted safe materialization binding.",
-    mcp_server: "The Codex MCP server surface is not part of the validated baseline driver.",
-    ephemeral_request: "External-process crash containment is not verified."
-  },
-  catalogOnlyExperimental: FOLLOW_ON_CATALOG_OPERATIONS,
-  outOfScope: [
-    ...COMMON_OUT_OF_SCOPE_OPERATIONS,
-    // Delegation is dispatch / result / continue. Forking a thread is not one
-    // of them, so the Gateway no longer advertises or exposes it.
-    "fork_session",
-    "generate_image",
-    "edit_image",
-    "generate_video",
-    "edit_video"
-  ],
-  sideEffects: {
-    request: "workspace_write",
-    stream: "workspace_write",
-    structured_request: "workspace_write",
-    continue_session: "workspace_write"
-  }
+export const codexOperationDescriptors = defineProviderOperations("codex", "codex.exec_review", {
+  request: "workspace_write",
+  resume_session: "workspace_write"
 });
-
-export const codexOperationDescriptors = baseCodexOperationDescriptors.map(descriptor =>
-  descriptor.operationId === "codex.app_server_driver"
-    ? OperationDescriptorSchema.parse({ ...descriptor, driverIds: ["codex.app_server"] })
-    : descriptor
-);
 
 export type CodexProviderOptions = ProviderAdapterOptions;
 

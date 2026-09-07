@@ -8,7 +8,7 @@ import { fingerprint } from "../../src/discovery/fingerprint.js";
 import type { OperationSpec } from "../../src/jobs/types.js";
 import { normalizeExecutionPolicy } from "../../src/policy/normalize.js";
 import { ProtocolError } from "../../src/protocol/framing.js";
-import { CodexProvider, codexOperationDescriptors } from "../../src/providers/codex.js";
+import { CodexProvider } from "../../src/providers/codex.js";
 import {
   CODEX_APP_SERVER_NATIVE_SURFACE_HASH,
   CODEX_BASELINE_VERSION,
@@ -459,12 +459,6 @@ describe("Codex app-server subset", () => {
   it("exposes exactly seven request methods and the evidence-bound public notifications", () => {
     expect(CODEX_APP_SERVER_METHODS).toEqual(methods);
     expect(CODEX_PUBLIC_NOTIFICATIONS).toEqual(notifications);
-    expect(codexOperationDescriptors.find(item => item.operationId === "codex.app_server_driver")?.driverIds)
-      .toEqual(["codex.app_server"]);
-    expect(codexOperationDescriptors.find(item => item.operationId === "codex.mcp_server")).toMatchObject({
-      maturity: "gated",
-      disposition: "catalog_only"
-    });
   });
 
   it("runs one app-server lifecycle with same-thread model proof, schema, image, and web-search config", async () => {

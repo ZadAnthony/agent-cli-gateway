@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 
 import { describe, expect, it } from "vitest";
 
-import { normalizeGatewayConfig, normalizeQueuedV1GatewayConfig } from "../src/config/schema.js";
+import { normalizeGatewayConfig } from "../src/config/schema.js";
 
 describe("v2 gateway configuration and v1 migration", () => {
   it("uses the exact zero-config defaults", () => {
@@ -19,18 +19,15 @@ describe("v2 gateway configuration and v1 migration", () => {
   it("accepts a v1 file only when every field maps directly to v2", () => {
     const config = normalizeGatewayConfig({
       version: 1,
-      executionMode: "strict",
       providers: { codex: { enabled: false, binary: "/opt/codex" } },
-      tools: { disabled: ["job_cancel"], surface: "full" },
-      routing: { providerOrder: ["codex", "claude", "grok", "agy"] },
+      tools: { disabled: ["job_cancel"] },
       timeouts: { requestMs: 4_000 }
     });
 
     expect(config).toMatchObject({
       version: 2,
-      executionMode: "compatibility",
       providers: { codex: { enabled: false, binary: "/opt/codex" } },
-      tools: { experimental: [], allowlist: [], disabled: ["job_cancel"] },
+      tools: { allowlist: [], disabled: ["job_cancel"] },
       timeouts: { requestMs: 4_000 }
     });
   });
@@ -40,11 +37,9 @@ describe("v2 gateway configuration and v1 migration", () => {
       version: 2,
       providers: { codex: { enabled: false, binary: "~/bin/codex", model: "gpt-5.6-sol", effort: "high" } },
       tools: {
-        experimental: ["grok.x_search"],
         allowlist: ["provider_health", "grok_x_search"],
         disabled: ["grok_generate_image"]
       },
-      routing: { providerOrder: ["codex", "claude", "grok", "agy"], costClasses: { codex: "premium" } },
       sideEffects: { hostPrivilegedRouting: "trusted_workspace" },
       timeouts: { healthMs: 1_000, requestMs: 2_000, idleMs: 3_000 },
       output: { maxBytes: 4_096 },
@@ -58,12 +53,9 @@ describe("v2 gateway configuration and v1 migration", () => {
       effort: "high"
     });
     expect(config.tools).toEqual({
-      experimental: ["grok.x_search"],
       allowlist: ["provider_health", "grok_x_search"],
       disabled: ["grok_generate_image"]
     });
-    // A retired routing group still parses, but never reaches the normalized config.
-    expect(config).not.toHaveProperty("routing");
     expect(config.sideEffects.hostPrivilegedRouting).toBe("trusted_workspace");
     expect(config.timeouts).toEqual({ healthMs: 1_000, requestMs: 2_000, idleMs: 3_000 });
     expect(config.output).toEqual({ maxBytes: 4_096 });
@@ -72,7 +64,7 @@ describe("v2 gateway configuration and v1 migration", () => {
 
   it("rejects removed and ambiguous public fields with migration guidance", () => {
     expect(() => normalizeGatewayConfig({ version: 1, tools: { enabled: ["grok.x_search"] } }))
-      .toThrow("replace tools.enabled with tools.experimental");
+      .toThrow("replace tools.enabled with tools.allowlist");
     expect(() => normalizeGatewayConfig({ version: 1, tools: { disabled: ["grok.x_search"] } }))
       .toThrow("replace operation ids in tools.disabled with MCP facade names");
     expect(() => normalizeGatewayConfig({ version: 2, tools: { enabled: ["grok.x_search"] } }))
@@ -81,11 +73,17 @@ describe("v2 gateway configuration and v1 migration", () => {
       .toThrow("artifactBaseDir has no production effect");
     expect(() => normalizeGatewayConfig({ version: 1, artifactBaseDir: "/tmp/artifacts" }))
       .toThrow("remove artifactBaseDir; stateBaseDir controls durable Gateway state");
+    // Retired knobs now say so instead of being silently ignored.
     expect(() => normalizeGatewayConfig({ version: 2, routing: { primaryProvider: "codex" } }))
-      .toThrow("routing.primaryProvider is unsupported");
-    // A partial provider order no longer means anything, so it no longer fails.
-    expect(normalizeGatewayConfig({ version: 2, routing: { providerOrder: ["codex", "claude"] } }))
-      .not.toHaveProperty("routing");
+      .toThrow("routing is unsupported");
+    expect(() => normalizeGatewayConfig({ version: 2, routing: { providerOrder: ["codex", "claude"] } }))
+      .toThrow("routing is unsupported");
+    expect(() => normalizeGatewayConfig({ version: 2, executionMode: "strict" }))
+      .toThrow("executionMode is unsupported");
+    expect(() => normalizeGatewayConfig({ version: 2, tools: { surface: "full" } }))
+      .toThrow("tools.surface is unsupported");
+    expect(() => normalizeGatewayConfig({ version: 2, tools: { experimental: ["grok.x_search"] } }))
+      .toThrow("tools.experimental is unsupported");
     expect(() => normalizeGatewayConfig({ version: 2, tools: { disabled: ["grok.x_search"] } }))
       .toThrow("tools.disabled accepts exact MCP facade names only");
     expect(() => normalizeGatewayConfig({ version: 2, access: { memory: "native" } }))
@@ -100,46 +98,6 @@ describe("v2 gateway configuration and v1 migration", () => {
       .toThrow("persistence is unsupported as gateway-wide configuration");
     expect(() => normalizeGatewayConfig({ version: 2, transport: { kind: "loopback_http" } }))
       .toThrow("transport is unsupported");
-  });
-
-  it("migrates only unambiguous v0 fields", () => {
-    expect(normalizeGatewayConfig({ version: 0, config: { providers: { grok: { enabled: false } } } }).providers.grok.enabled).toBe(false);
-    expect(() => normalizeGatewayConfig({ version: 0, config: { tools: { enabled: ["grok.x_search"] } } }))
-      .toThrow("v0 tools.enabled is ambiguous");
-    expect(() => normalizeGatewayConfig({ version: 0, config: { tools: { disabled: ["grok.x_search"] } } }))
-      .toThrow("v0 tools.disabled contains operation ids");
-    expect(() => normalizeGatewayConfig({ version: 0, config: { artifactBaseDir: "/tmp/artifacts" } }))
-      .toThrow("v0 artifactBaseDir has no production effect");
-    expect(() => normalizeGatewayConfig({ version: 2, unknownCurrentVersionKey: true })).toThrow();
-  });
-
-  it("uses the legacy parser only for queued v1 worker payloads", () => {
-    const queued = normalizeQueuedV1GatewayConfig({
-      version: 1,
-      providers: { grok: { model: "legacy-model", effort: "high", driver: "grok.headless" } },
-      tools: { enabled: ["grok.x_search", "provider_health"], disabled: ["grok_generate_video"] },
-      routing: { primaryProvider: "grok", offloadPolicy: "cost_aware" },
-      context: { mode: "scoped", budgetBytes: 1_024 },
-      concurrency: { maxConcurrentJobs: 2, maxConcurrentPerProvider: 1 },
-      transport: { kind: "loopback_http", bearerToken: "legacy-token" }
-    });
-
-    expect(queued.version).toBe(1);
-    expect(queued.tools).toEqual({
-      experimental: ["grok.x_search", "provider_health"],
-      allowlist: ["grok.x_search", "provider_health"],
-      disabled: ["grok_generate_video"]
-    });
-    expect(queued.providers.grok).toMatchObject({ model: "legacy-model", effort: "high" });
-    expect(queued.legacyV1ExecutionProjection).toMatchObject({
-      version: 1,
-      artifactBaseDir: expect.any(String),
-      providers: { grok: { driver: "grok.headless", model: "legacy-model", effort: "high" } },
-      routing: { primaryProvider: "grok", offloadPolicy: "cost_aware" },
-      context: { mode: "scoped", budgetBytes: 1_024 },
-      concurrency: { maxConcurrentJobs: 2, maxConcurrentPerProvider: 1 },
-      transport: { kind: "stdio" }
-    });
   });
 
   it("rejects persisted invocation acknowledgements and documents retention acknowledgement as invocation-scoped", async () => {

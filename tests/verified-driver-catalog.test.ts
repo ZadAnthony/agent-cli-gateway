@@ -54,7 +54,6 @@ describe("compatibility verified driver catalog", () => {
   it("keeps a present provider callable when auth and model probes are stale", async () => {
     const config = normalizeGatewayConfig({
       version: 2,
-      executionMode: "compatibility",
       providers: {
         claude: { enabled: false },
         codex: { enabled: false },
@@ -82,7 +81,6 @@ describe("compatibility verified driver catalog", () => {
   it("does not advertise a provider whose binary probe explicitly failed", async () => {
     const config = normalizeGatewayConfig({
       version: 2,
-      executionMode: "compatibility",
       providers: {
         claude: { enabled: false },
         codex: { enabled: false },

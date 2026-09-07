@@ -85,8 +85,7 @@ const exactEvidence = {
   architecture: "arm64" as const,
   binarySha256: "binary-hash-1",
   adapterRevision: "adapter-revision-1",
-  fingerprints: { help: "help-hash-1", protocol: "protocol-hash-1" },
-  experimentalOperationOptIns: [] as string[]
+  fingerprints: { help: "help-hash-1", protocol: "protocol-hash-1" }
 };
 
 describe("DriverRegistry", () => {
@@ -132,28 +131,19 @@ describe("DriverRegistry", () => {
     }).descriptor).toEqual(revisedDescriptor);
   });
 
-  it("requires explicit opt-in for experimental drivers and never resolves gated operations", () => {
-    const experimental = driver(descriptor({ driverMaturity: "experimental" }));
-    const registry = new DriverRegistry([experimental]);
-    expect(() => registry.resolve(exactEvidence)).toThrow("capability_unavailable");
-    expect(() => registry.resolve({ ...exactEvidence, experimentalOperationOptIns: ["codex.fixture"] }))
-      .toThrow("capability_unavailable");
-    expect(registry.resolve({ ...exactEvidence, experimentalOperationOptIns: ["codex.request"] }).descriptor.driverId)
-      .toBe("codex.fixture");
-
-    const experimentalOperation = new DriverRegistry([driver(descriptor({
-      operations: [{ operationId: "codex.request", maturity: "experimental", disposition: "exposed" }]
-    }))]);
-    expect(() => experimentalOperation.resolve(exactEvidence)).toThrow("capability_unavailable");
-    expect(experimentalOperation.resolve({
-      ...exactEvidence, experimentalOperationOptIns: ["codex.request"]
-    }).descriptor.driverId).toBe("codex.fixture");
-
+  it("never resolves a gated or unexposed operation", () => {
     const gated = new DriverRegistry([driver(descriptor({
       operations: [{ operationId: "codex.request", maturity: "gated", disposition: "catalog_only" }]
     }))]);
-    expect(() => gated.resolve({ ...exactEvidence, experimentalOperationOptIns: ["codex.request"] }))
-      .toThrow("capability_unavailable");
+    expect(() => gated.resolve(exactEvidence)).toThrow("capability_unavailable");
+
+    const unexposed = new DriverRegistry([driver(descriptor({
+      operations: [{ operationId: "codex.request", maturity: "stable", disposition: "catalog_only" }]
+    }))]);
+    expect(() => unexposed.resolve(exactEvidence)).toThrow("capability_unavailable");
+
+    const gatedDriver = new DriverRegistry([driver(descriptor({ driverMaturity: "gated" }))]);
+    expect(() => gatedDriver.resolve(exactEvidence)).toThrow("capability_unavailable");
   });
 
   it("rejects duplicate identities and internally contradictory descriptors", () => {

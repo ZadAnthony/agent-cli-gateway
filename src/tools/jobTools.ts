@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
-import { capabilitySideEffect } from "../capabilities/registry.js";
 import { CONTRACT_VERSION, toMcpToolResult } from "../contracts/index.js";
 import { EventRepository } from "../events/repository.js";
 import { EventError } from "../events/types.js";

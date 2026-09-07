@@ -221,7 +221,6 @@ describe("v2 configuration runtime effects", () => {
     const run = async (hostPrivilegedRouting: "disabled" | "trusted_workspace") => {
       const config = normalizeGatewayConfig({
         version: 2,
-        executionMode: "compatibility",
         stateBaseDir: join(directory, `${hostPrivilegedRouting}-state`),
         providers: {
           claude: { enabled: false },

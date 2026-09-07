@@ -6,7 +6,7 @@
 four installed provider CLIs through one job and session contract: `claude`,
 `codex`, `grok`, and `agy`. There is no separate Gemini CLI provider.
 
-This document describes the v0.3.0 release target.
+This document describes the v0.4.0 release target.
 
 ```text
 MCP client
@@ -67,9 +67,9 @@ explicit retry of the same request; without it, no cross-retry deduplication is
 promised.
 
 `cwd` is the task working directory. `workspace_write` requests native CLI edit
-permission; it does not create blanket per-root filesystem containment. The
-explicit `writableRoots` policy boundary is a separately supported stronger
-write-scope control.
+permission; it does not create per-root filesystem containment, and the
+published tools have no field that does. Containment, when it is needed, is the
+caller's own decision about which directory to hand the Gateway.
 
 Result text can include absolute output paths or URLs. When an adapter provides
 them, the completed result uses provider-neutral output references:
@@ -104,6 +104,16 @@ removed. For Grok, normal `agent_run` and `agent_continue` prompts can still
 reach provider-native X search or media work when the installed CLI and account
 support it, and those results can report absolute output paths in result text
 or `links`; that work is done by the CLI itself, not by a Gateway operation.
+
+### Capability Catalog
+
+The catalog declares exactly the operations a built-in driver implements: a
+request and a session continuation for each of the four provider CLIs, eight
+rows in total. Availability for every row is the readiness of that provider's
+CLI, derived from discovery evidence. There is no maturity ladder, no
+catalog-only tier, and no opt-in setting that reveals a larger set — an
+operation nobody can execute is not cataloged, because a client cannot use a
+capability claim the Gateway is unable to honor.
 
 ### Provider Adapter And Driver Layer
 
@@ -185,32 +195,38 @@ groups remain quarantined; reconciliation never replays or signals them.
 
 Return typed errors:
 
-- `binary_not_found`
-- `auth_missing`
-- `unsupported_field`
-- `invalid_path`
-- `spawn_failed`
-- `timeout`
-- `output_overflow`
-- `provider_exit`
-- `parse_failed`
-- `artifact_contract_unverified`
-- `capability_drift`
+Every code below is one the Gateway actually returns.
+
+Availability and admission: `binary_not_found`, `authentication_required`,
+`catalog_unavailable`, `capability_unavailable`, `capability_gated`,
+`capability_drift`, `model_unavailable`, `model_binding_unverifiable`.
+
+Policy: `policy_denied`, `host_privilege_acknowledgement_required`,
+`persistence_required`, `ephemeral_containment_unavailable`,
+`provider_persistence_unavailable`, `unsupported_field`.
+
+Execution and lifecycle: `provider_failure`, `provider_exit`, `spawn_failed`,
+`provider_busy`, `timeout`, `cancelled`, `orphan_process_unknown`,
+`output_overflow`, `parse_failed`, `protocol_incompatible`,
+`protocol_method_gated`, `structured_output_invalid`.
+
+Jobs and sessions: `idempotency_conflict`, `incompatible_job_version`,
+`session_continuation_unavailable`.
 
 ## Safety Defaults
 
 - Local stdio MCP is the supported transport.
 - No raw shell tool.
-- Loopback HTTP remains Experimental and is not part of the release client gate.
 - No permission bypass by default.
 - Explicit Antigravity `access: full_access` is carried in the existing policy
   and session access profile. Only the compatibility Agy command translates it
   to `--dangerously-skip-permissions`; normal access and other providers do not.
 - No provider install, update, or login tools.
 - Antigravity's observed `--sandbox` flag is not an enforced filesystem or
-  network boundary. It is cataloged as Gated, rejected as request input, and
-  never emitted by the Gateway pending proof.
-- Sensitive/restricted and external-process ephemeral execution remain Gated.
+  network boundary. The Gateway rejects it as request input and never emits it.
+- `access` is the only permission control on the published surface. Sandbox
+  strength, network egress, persistence, and retention are fixed defaults, not
+  request fields.
 - Antigravity is host-privileged. The default `trusted_workspace` host-privilege
   setting accepts this; setting it to `disabled` makes Antigravity unavailable.
 

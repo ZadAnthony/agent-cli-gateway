@@ -2,6 +2,34 @@
 
 All notable user-visible changes are recorded here.
 
+## 0.4.0 - 2026-09-07
+
+Breaking. This release removes machinery that never reached a caller. The
+delegation surface — dispatch a task to a named CLI, collect the result,
+continue the conversation — is unchanged.
+
+- Removed two-phase routing. The Gateway binds the provider the caller names
+  and never ranks, scores, or substitutes one. Candidate scoring, route plans,
+  their reservation and consumption markers, and the durable `route_plans`
+  tables are gone; admission is now a single yes/no on the named provider.
+- Reduced the capability catalog to the eight operations a built-in driver
+  actually implements — a request and a session continuation for each of the
+  four provider CLIs. Roughly 140 cataloged operations that no driver backed,
+  along with the maturity ladder and catalog-only tiers that described them,
+  no longer exist. A test now fails if the catalog and the driver set disagree.
+- Trimmed the published error taxonomy from 43 codes to 30. Every remaining
+  code is one the Gateway can actually return.
+- Removed the v0 configuration envelope and the v1 normalization layer. v1
+  files still load and normalize to v2; v0 does not.
+- Removed the retired `executionMode`, `routing`, `tools.surface`, and
+  `tools.experimental` settings. They previously parsed and were ignored; a
+  config that still sets one now fails with a message naming the replacement.
+  See [Configuration](docs/CONFIGURATION.md#strict-versioning).
+- Corrected documentation that advertised gated sensitivity tiers and native
+  operations the published tools cannot request. `access` is the only
+  permission control the public surface accepts.
+- Retired the v0.2 roadmap document from the published package.
+
 ## 0.3.0 - 2026-09-06
 
 - Redesigned the default MCP path around `gateway_status`, `provider_models`,

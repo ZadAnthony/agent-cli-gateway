@@ -20,7 +20,6 @@ import { JobRepository } from "./jobs/repository.js";
 import type { DurableJobRecord } from "./jobs/types.js";
 import {
   computeJobPolicyRevision,
-  LegacyV2ArtifactBootstrapIncompatibleError,
   parseInternalWorkerBootstrap
 } from "./jobs/bootstrap.js";
 import { runInternalDurableWorker } from "./execution/internalWorkerRuntime.js";
@@ -259,25 +258,7 @@ const defaultDependencies: CliDependencies = {
   startMcp: async ({ config }) => startMcpRuntime(config),
   runOneShot,
   runInternalJobWorker: async ({ jobId, fence }, env) => {
-    let bootstrap;
-    try {
-      bootstrap = parseInternalWorkerBootstrap(env);
-    } catch (error) {
-      if (!(error instanceof LegacyV2ArtifactBootstrapIncompatibleError)) throw error;
-      const store = StateStore.open({
-        path: error.statePath,
-        backupDirectory: join(dirname(error.statePath), "backups")
-      });
-      try {
-        const repository = new JobRepository(store);
-        const ownerId = `worker:${process.pid}:${randomUUID()}`;
-        repository.exchangeForWorkerLease(jobId, fence, ownerId);
-        repository.incompatible(jobId, fence, ownerId);
-        return 0;
-      } finally {
-        store.close();
-      }
-    }
+    const bootstrap = parseInternalWorkerBootstrap(env);
     const loaded = bootstrap ?? await loadGatewayConfig({ env });
     const locatedStatePath = bootstrap?.statePath;
     const policyRevision = bootstrap?.policyRevision ?? computeJobPolicyRevision(loaded.config);

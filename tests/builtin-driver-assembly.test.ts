@@ -196,7 +196,7 @@ function fixtureCodexTurnExecutor(options: {
 describe("built-in execution driver assembly", () => {
   it("ships every stable v1 execution driver without caller injection", () => {
     const drivers = createBuiltInExecutionDrivers({
-      config: normalizeGatewayConfig({ version: 1, executionMode: "strict" }),
+      config: normalizeGatewayConfig({ version: 1 }),
       currentDiscovery: () => undefined
     });
 
@@ -222,7 +222,6 @@ describe("built-in execution driver assembly", () => {
     }));
     const config = normalizeGatewayConfig({
       version: 2,
-      executionMode: "compatibility",
       output: { maxBytes: 17 }
     });
     const agy = createBuiltInExecutionDriversForTest({
@@ -252,7 +251,6 @@ describe("built-in execution driver assembly", () => {
     const requestMs = 47_321;
     const config = normalizeGatewayConfig({
       version: 2,
-      executionMode: "compatibility",
       timeouts: { requestMs },
       output: { maxBytes: 12_345 }
     });
@@ -293,7 +291,7 @@ describe("built-in execution driver assembly", () => {
       }
     };
     const drivers = createBuiltInExecutionDriversForTest({
-      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      config: normalizeGatewayConfig({ version: 1 }),
       currentDiscovery: () => undefined
     }, { processExecutor, codexAppServerTurnExecutor });
     const codex = drivers.find(driver => driver.descriptor.provider === "codex")!;
@@ -374,7 +372,7 @@ describe("built-in execution driver assembly", () => {
       };
     });
     const drivers = createBuiltInExecutionDriversForTest({
-      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      config: normalizeGatewayConfig({ version: 1 }),
       currentDiscovery: () => undefined
     }, { processExecutor });
     const claude = drivers.find(driver => driver.descriptor.provider === "claude")!;
@@ -448,7 +446,7 @@ describe("built-in execution driver assembly", () => {
       };
     });
     const drivers = createBuiltInExecutionDriversForTest({
-      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      config: normalizeGatewayConfig({ version: 1 }),
       currentDiscovery: () => undefined
     }, { processExecutor });
     const claude = drivers.find(driver => driver.descriptor.provider === "claude")!;
@@ -489,7 +487,7 @@ describe("built-in execution driver assembly", () => {
       };
     });
     const drivers = createBuiltInExecutionDriversForTest({
-      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      config: normalizeGatewayConfig({ version: 1 }),
       currentDiscovery: () => undefined
     }, { processExecutor });
     const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
@@ -527,7 +525,7 @@ describe("built-in execution driver assembly", () => {
       stdout: JSON.stringify({ type: "result", text: "usable Grok text", ...(reportedSessionId ? { sessionId: reportedSessionId } : {}) })
     }));
     const drivers = createBuiltInExecutionDriversForTest({
-      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      config: normalizeGatewayConfig({ version: 1 }),
       currentDiscovery: () => undefined
     }, { processExecutor });
     const grok = drivers.find(driver => driver.descriptor.provider === "grok")!;
@@ -563,7 +561,7 @@ describe("built-in execution driver assembly", () => {
         : "valid-looking partial Agy answer"
     }));
     const drivers = createBuiltInExecutionDriversForTest({
-      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      config: normalizeGatewayConfig({ version: 1 }),
       currentDiscovery: () => undefined
     }, { processExecutor });
     const driver = drivers.find(candidate => candidate.descriptor.provider === provider)!;
@@ -591,7 +589,7 @@ describe("built-in execution driver assembly", () => {
       }
     };
     const drivers = createBuiltInExecutionDriversForTest({
-      config: normalizeGatewayConfig({ version: 2, executionMode: "compatibility" }),
+      config: normalizeGatewayConfig({ version: 2 }),
       currentDiscovery: () => undefined
     }, { processExecutor: vi.fn(), codexAppServerTurnExecutor });
     const byProvider = Object.fromEntries(drivers.map(driver => [driver.descriptor.provider, driver])) as Record<ProviderId, ProviderDriver>;
@@ -653,7 +651,7 @@ describe("built-in execution driver assembly", () => {
 
   it("carries explicit Agy full access through fresh and resumed compatibility commands", async () => {
     const drivers = createBuiltInExecutionDriversForTest({
-      config: normalizeGatewayConfig({ version: 2, executionMode: "compatibility" }),
+      config: normalizeGatewayConfig({ version: 2 }),
       currentDiscovery: () => undefined
     }, { processExecutor: vi.fn() });
     const agy = drivers.find(driver => driver.descriptor.provider === "agy")!;
@@ -715,7 +713,7 @@ describe("built-in execution driver assembly", () => {
       ].join("\n")
     }));
     const drivers = createBuiltInExecutionDriversForTest({
-      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      config: normalizeGatewayConfig({ version: 1 }),
       currentDiscovery: () => undefined
     }, {
       processExecutor,
@@ -749,7 +747,7 @@ describe("built-in execution driver assembly", () => {
       warnings: []
     }));
     const drivers = createBuiltInExecutionDriversForTest({
-      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      config: normalizeGatewayConfig({ version: 1 }),
       currentDiscovery: () => undefined
     }, {
       codexAppServerTurnExecutor: { execute },
@@ -789,7 +787,7 @@ describe("built-in execution driver assembly", () => {
       }
     };
     const drivers = createBuiltInExecutionDriversForTest({
-      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      config: normalizeGatewayConfig({ version: 1 }),
       currentDiscovery: () => undefined
     }, { processExecutor, codexAppServerTurnExecutor });
     const codex = drivers.find(driver => driver.descriptor.provider === "codex")!;
@@ -821,7 +819,7 @@ describe("built-in execution driver assembly", () => {
       })
     }));
     const drivers = createBuiltInExecutionDriversForTest({
-      config: normalizeGatewayConfig({ version: 1, executionMode: "compatibility" }),
+      config: normalizeGatewayConfig({ version: 1 }),
       currentDiscovery: () => undefined
     }, {
       processExecutor,

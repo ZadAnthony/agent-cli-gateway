@@ -8,15 +8,14 @@ for example — yields degraded warnings, not a hard block. Hard platform and
 adapter-revision mismatches still fail closed, and a missing binary is still an
 inability to run.
 
-The exact-fingerprint "strict" execution mode was removed in 0.4.0. Older config
-files that still set `executionMode` continue to load; the setting no longer
-changes behavior. The fingerprint table below records the versions this release
-was qualified against — it is engineering provenance, not a runtime pin or a
-success gate.
+The exact-fingerprint "strict" execution mode was removed. There is one
+execution mode and `executionMode` is no longer an accepted setting. The
+fingerprint table below records the versions this release was qualified
+against — it is engineering provenance, not a runtime pin or a success gate.
 
 ## Runtime
 
-- The v0.3.0 release target formally supports macOS.
+- The v0.4.0 release target formally supports macOS.
 - Current exact live provider evidence: `darwin/arm64`.
 - Linux runs package and deterministic CI checks, but is not a formally
   supported user platform in this release.
@@ -28,34 +27,36 @@ success gate.
 These are the versions this release was qualified against. Newer host versions
 still run, with degraded warnings.
 
-| Provider | Accepted version | Platform | Evidence boundary |
+| Provider | Qualified version | Platform | Evidence boundary |
 | --- | --- | --- | --- |
-| Claude Code | Claude Code `2.1.202` | `darwin/arm64` | binary/help evidence observed at qualification |
-| Codex CLI | Codex CLI `0.142.5` | `darwin/arm64` | bounded app-server evidence |
-| Grok CLI | Grok CLI `0.2.106` | `darwin/arm64` | X-search qualification baseline |
-| Antigravity CLI | Antigravity CLI `1.1.0` | `darwin/arm64` | host-privileged config/model-catalog evidence |
+| Claude Code | `2.1.261` | `darwin/arm64` | live dispatch, result, and continuation through the published tools |
+| Codex CLI | `0.153.4` | `darwin/arm64` | live dispatch, result, and continuation over one app-server lifecycle |
+| Grok CLI | `1.0.13` | `darwin/arm64` | live dispatch, result, and continuation through the published tools |
+| Antigravity CLI | `1.1.27` | `darwin/arm64` | live host-privileged dispatch, result, and continuation |
 
 ## Providers
 
 | Provider | Binary | Login Precondition | Supported Tools | Known Limitations |
 | --- | --- | --- | --- | --- |
-| Claude Code | `claude` | Must already be authenticated through Claude's native CLI flow | the fixed delegation surface (`agent_run` / `agent_continue` plus job and session tools) | MCP inventory is Experimental; exact driver availability is reported separately |
+| Claude Code | `claude` | Must already be authenticated through Claude's native CLI flow | the fixed delegation surface (`agent_run` / `agent_continue` plus job and session tools) | Exact driver availability is reported by `doctor` and `gateway_status` |
 | Codex CLI | `codex` | Must already be authenticated through Codex's native CLI flow | the fixed delegation surface | Request/resume uses one app-server lifecycle with thread-response model proof and a required terminal. Thread forking and image generation are outside the product scope and are not exposed. Non-proof additive notification payloads are ignored and yield at most one warning. |
 | Grok CLI | `grok` | Must already be authenticated through Grok's native CLI flow | the fixed delegation surface | Dedicated X-search and media operations were removed: they pinned the `0.2.106` CLI baseline and its native flags, so a CLI upgrade broke them. Ask for that work in the prompt; the CLI's own native tools handle it and any artifact paths or links come back in the normal result envelope. |
 | Antigravity CLI | `agy` | Must already be authenticated through Antigravity's native CLI flow | the fixed delegation surface | Host-privileged native memory; no sandbox or writable-root enforcement claim. Only the Agy adapter maps explicit `full_access` to native automatic approval. `agent_continue` is the only continuation entry point and inherits the session's working directory and settings. |
 
 ## Notes
 
-- The v0.3.0 release target supports only `claude`, `codex`, `grok`, and `agy`.
+- The v0.4.0 release target supports only `claude`, `codex`, `grok`, and `agy`.
 - The gateway is local stdio MCP only.
 - Missing config is valid. A binary resolving from `PATH` proves only binary
   presence; authentication, catalog, model, policy, and request eligibility are
   reported separately.
-- Config is only for overrides: binary path, durable state directory, enabled providers/tools,
-  timeouts, `executionMode`, and related policy.
+- Config is only for overrides: binary path, durable state directory, enabled
+  providers, tool allow/deny lists, host-privilege acceptance, timeouts, and the
+  provider output budget. See [Configuration](CONFIGURATION.md) for the complete
+  v2 surface and what each removed setting became.
 - `timeouts.requestMs` defaults to 600000 milliseconds. `agent_run` and
   `agent_continue` can select a positive per-job `timeoutMs`, and one-shot
-  `run --timeout-ms N` does the same for normal and specialist operations. The
+  `run --timeout-ms N` does the same for one invocation. The
   selected budget is retained across restart; `job_wait` is only a 60-second
   observer, while `job_cancel` is the explicit cancellation path.
 - A resident Gateway observes the configured provider entrypoint before each

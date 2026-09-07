@@ -138,7 +138,6 @@ export interface BindingFacts {
   policyRevision: string;
   candidates: readonly ExecutionCandidate[];
   enabledProviders: readonly ProviderId[];
-  experimentalOperationOptIns: readonly string[];
 }
 
 export interface ExecutionServiceOptions {
@@ -277,7 +276,11 @@ function assertExactSessionBinding(
     operationId === "claude.resume_session" ||
     operationId === "grok.resume_session";
   if (!continuation) {
-    if (binding) throw new ExecutionServiceError("route_stale", "session", "Unexpected continuation session binding.", provider);
+    if (binding) {
+      throw new ExecutionServiceError(
+        "unsupported_field", "session", "A session binding was supplied for a non-continuation operation.", provider
+      );
+    }
     return;
   }
   if (!binding || binding.provider !== provider || !binding.gatewaySessionId ||
@@ -345,7 +348,7 @@ function serviceError(error: unknown, provider?: ProviderId): ExecutionServiceEr
   }
   const message = error instanceof Error ? error.message : String(error);
   const known = new Set<GatewayErrorCode>([
-    "route_stale", "route_plan_expired", "route_plan_consumed", "capability_gated",
+    "capability_gated",
     "capability_unavailable", "catalog_unavailable", "policy_denied", "host_privilege_acknowledgement_required",
     "persistence_required", "model_binding_unverifiable", "parse_failed", "unsupported_field",
     "session_continuation_unavailable", "capability_drift"
@@ -505,7 +508,6 @@ export class ExecutionService {
         modelPolicy: input.modelPolicy,
         ...(input.requestedModel ? { requestedModel: input.requestedModel } : {}),
         enabledProviders: facts.enabledProviders,
-        experimentalOperationOptIns: facts.experimentalOperationOptIns
       };
       const named = facts.candidates.filter(candidate =>
         candidate.provider === input.route.provider && candidate.operationId === input.route.operationId

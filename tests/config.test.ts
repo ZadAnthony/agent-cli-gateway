@@ -28,7 +28,7 @@ describe("gateway config", () => {
     expect(config.version).toBe(2);
     expect(Object.keys(config.providers)).toEqual(["claude", "codex", "grok", "agy"]);
     expect(config.providers.codex).toEqual({ enabled: true, binary: "codex" });
-    expect(config.tools).toEqual({ experimental: [], allowlist: [], disabled: [] });
+    expect(config.tools).toEqual({ allowlist: [], disabled: [] });
     expect(config.timeouts).toEqual({ healthMs: 30_000, requestMs: 600_000, idleMs: 30_000 });
   });
 
@@ -55,7 +55,6 @@ describe("gateway config", () => {
         grok: { enabled: false, binary: "~/bin/grok" }
       },
       tools: {
-        experimental: ["grok.x_search"],
         allowlist: ["provider_health", "grok_x_search"],
         disabled: ["grok_generate_video"]
       },
@@ -67,7 +66,6 @@ describe("gateway config", () => {
     expect(config.stateBaseDir).toContain("gateway-state");
     expect(config.providers.grok).toEqual({ enabled: false, binary: join(homedir(), "bin/grok") });
     expect(config.providers.claude).toEqual({ enabled: true, binary: "claude" });
-    expect(config.tools.experimental).toEqual(["grok.x_search"]);
     expect(config.tools.allowlist).toEqual(["provider_health", "grok_x_search"]);
     expect(config.tools.disabled).toEqual(["grok_generate_video"]);
     expect(config.timeouts).toEqual({ healthMs: 30_000, requestMs: 12_000, idleMs: 30_000 });
