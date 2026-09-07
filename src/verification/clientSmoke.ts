@@ -32,61 +32,6 @@ const CLIENT_SMOKE_WORKER_JOB_ENV = "AGENT_CLI_GATEWAY_CLIENT_SMOKE_WORKER_JOB";
 const CLIENT_SMOKE_WORKER_FENCE_ENV = "AGENT_CLI_GATEWAY_CLIENT_SMOKE_WORKER_FENCE";
 const CLIENT_SMOKE_RENDEZVOUS_ENV = "AGENT_CLI_GATEWAY_SMOKE_RENDEZVOUS";
 
-export interface ClientConfigurationProfile {
-  client: "claude_code" | "claude_desktop" | "codex";
-  transport: "stdio";
-  command: string;
-  args: string[];
-  installation: "cli_registration" | "manual_configuration";
-}
-
-export interface ClientConfigurationVerification {
-  ok: boolean;
-  issues: string[];
-}
-
-export function clientConfigurationProfiles(): ClientConfigurationProfile[] {
-  return [
-    {
-      client: "claude_code",
-      transport: "stdio",
-      command: "agent-cli-gateway",
-      args: [],
-      installation: "cli_registration"
-    },
-    {
-      client: "claude_desktop",
-      transport: "stdio",
-      command: "agent-cli-gateway",
-      args: [],
-      installation: "manual_configuration"
-    },
-    {
-      client: "codex",
-      transport: "stdio",
-      command: "agent-cli-gateway",
-      args: [],
-      installation: "cli_registration"
-    }
-  ];
-}
-
-export function verifyClientConfiguration(
-  profile: ClientConfigurationProfile
-): ClientConfigurationVerification {
-  const issues: string[] = [];
-  if (profile.transport !== "stdio") issues.push("transport_must_be_stdio");
-  if (profile.command !== "agent-cli-gateway") issues.push("command_must_be_direct_gateway_binary");
-  if (profile.args.length !== 0) issues.push("gateway_requires_zero_arguments_for_mcp");
-  if (profile.command.includes("/") || profile.args.some(value => value.includes(process.cwd()))) {
-    issues.push("configuration_must_not_capture_checkout_paths");
-  }
-  if (["sh", "bash", "zsh", "cmd", "powershell", "pwsh"].includes(profile.command)) {
-    issues.push("shell_wrappers_can_corrupt_stdio");
-  }
-  return { ok: issues.length === 0, issues };
-}
-
 export async function waitForTerminalJob(
   client: Client,
   jobId: string,

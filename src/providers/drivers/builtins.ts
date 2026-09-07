@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { join, relative, resolve, sep } from "node:path";
+import { readFileSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 import type { NormalizedGatewayConfig } from "../../config/schema.js";
 import { fingerprint } from "../../discovery/fingerprint.js";
@@ -10,7 +10,7 @@ import { PROVIDER_ADAPTER_REVISION } from "../../jobs/runtimeRevisions.js";
 import type { OperationSpec } from "../../jobs/types.js";
 import { runOwnedProcess } from "../../process/runner.js";
 import type { InvocationProcessHost } from "../../process/invocationProcessHost.js";
-import type { CompletedProcess, PreparedCommand, ProviderId, ProviderWarning } from "../../types.js";
+import type { PreparedCommand, ProviderId } from "../../types.js";
 import {
   DriverRuntimeError,
   type DriverRuntimeErrorCode,
@@ -35,10 +35,7 @@ import {
   type CodexAppServerTurnExecutor
 } from "./codex/appServer.js";
 import {
-} from "./grok/normalize.js";
-import {
   compatibilityEvidenceHashes,
-  discoveryEvidenceFromMatch,
   matchDiscoveryEvidence
 } from "./registry.js";
 import type {
@@ -104,13 +101,6 @@ function optionalPaths(value: unknown, field: string, executionCwd: string): str
   }
   return paths;
 }
-
-function parseJson(value: unknown, field: string): unknown {
-  if (typeof value !== "string") return undefined;
-  try { return JSON.parse(value) as unknown; }
-  catch { throw new Error(`unsupported_field: ${field} must contain valid JSON`); }
-}
-
 
 function configHash(config: NormalizedGatewayConfig, provider: ProviderId): string {
   const selected = config.providers[provider];

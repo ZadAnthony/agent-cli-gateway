@@ -1,4 +1,3 @@
-import type { ProviderId } from "../../contracts/index.js";
 import type { DiscoveryFingerprints } from "../../discovery/types.js";
 import type {
   DriverDescriptor,
@@ -189,47 +188,6 @@ export function compatibilityEvidenceHashes(
     live.fingerprints.adapter ?? "",
     live.modelProbeFingerprint ?? ""
   ].filter(value => value.length > 0));
-}
-
-export function discoveryEvidenceFromMatch(
-  base: {
-    provider: ProviderId;
-    driverId: string;
-    revision: string;
-  },
-  match: CompatibilityMatchResult,
-  exactHashes: readonly string[],
-  softHashes: readonly string[]
-): {
-  provider: ProviderId;
-  driverId: string;
-  revision: string;
-  supported: boolean;
-  evidenceHashes: readonly string[];
-  degraded?: boolean;
-  warnings?: readonly string[];
-  reason?: string;
-} {
-  if (!match.matched) {
-    return {
-      provider: base.provider,
-      driverId: base.driverId,
-      revision: base.revision,
-      supported: false,
-      evidenceHashes: Object.freeze([]),
-      reason: match.reason ?? "capability_drift"
-    };
-  }
-  return {
-    provider: base.provider,
-    driverId: base.driverId,
-    revision: base.revision,
-    supported: true,
-    evidenceHashes: Object.freeze([...(match.degraded ? softHashes : exactHashes)]),
-    ...(match.degraded
-      ? { degraded: true, warnings: Object.freeze([...match.warnings]) }
-      : {})
-  };
 }
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/u;

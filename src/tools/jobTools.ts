@@ -7,8 +7,6 @@ import { EventRepository } from "../events/repository.js";
 import { JobRepository } from "../jobs/repository.js";
 import type { DurableJobRecord } from "../jobs/types.js";
 import { JOB_FAILURE_REASONS, JOB_FAILURE_STAGES, type JobFailureStage } from "../jobs/types.js";
-import { normalizeExecutionPolicy } from "../policy/normalize.js";
-import type { NormalizedExecutionPolicy } from "../policy/types.js";
 import { makeGatewayError } from "../process/errors.js";
 import { knownSecrets } from "../security/redact.js";
 import { sanitizeOutputReferences, sanitizeStructuredOutput } from "../execution/resultProjection.js";

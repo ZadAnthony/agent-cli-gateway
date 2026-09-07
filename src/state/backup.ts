@@ -7,7 +7,6 @@ import type { DatabaseSync } from "node:sqlite";
 
 import { CONTRACT_VERSION, RouteDecisionSchema } from "../contracts/index.js";
 import { OPERATION_SPEC_VERSION } from "../jobs/runtimeRevisions.js";
-import { CURRENT_SCHEMA_VERSION } from "./schema.js";
 
 const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const SAFE_TOKEN = /^[A-Za-z0-9._:-]{1,256}$/u;
@@ -929,11 +928,6 @@ export function pruneBackups(directory: string, now = new Date(), retentionMs = 
     removed.push(path);
   }
   return removed;
-}
-
-export function inspectBackupForCanaries(path: string, canaries: readonly string[]): string[] {
-  const contents = readFileSync(path, "utf8");
-  return canaries.filter(canary => contents.includes(canary));
 }
 
 export { DEFAULT_RETENTION_MS };

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -10,7 +10,7 @@ import { fingerprint } from "./discovery/fingerprint.js";
 import { DiscoveryManager } from "./discovery/manager.js";
 import type { DiscoverySnapshot, NativeControlProbe } from "./discovery/types.js";
 import type { CommandRunner } from "./providers/base.js";
-import { driverEnforcementMatrix, type MatrixDriverId } from "./policy/enforcementMatrix.js";
+import { driverEnforcementMatrix } from "./policy/enforcementMatrix.js";
 import { SessionStore } from "./sessions/store.js";
 import { SessionRepository } from "./sessions/repository.js";
 import { SessionService } from "./sessions/service.js";
@@ -121,37 +121,6 @@ function frozenData<T>(value: T, seen = new Set<object>()): T {
   seen.add(value);
   for (const nested of Reflect.ownKeys(value)) frozenData((value as Record<PropertyKey, unknown>)[nested], seen);
   return Object.freeze(value);
-}
-
-function sameEvidenceHashes(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((value, index) => value === right[index]);
-}
-
-function storedSessionBinding(value: unknown): ExecutionSessionBinding | undefined {
-  if (value === undefined) return undefined;
-  if (!value || Array.isArray(value) || typeof value !== "object") {
-    throw new Error("capability_drift: stored session binding is invalid");
-  }
-  const record = value as Record<string, unknown>;
-  const allowed = [
-    "gatewaySessionId", "provider", "providerFingerprint", "nativeSessionId", "nativeConversationId"
-  ];
-  if (Object.keys(record).some(key => !allowed.includes(key)) ||
-      typeof record.gatewaySessionId !== "string" || typeof record.providerFingerprint !== "string" ||
-      !["claude", "codex", "grok", "agy"].includes(String(record.provider)) ||
-      (record.nativeSessionId !== undefined && typeof record.nativeSessionId !== "string") ||
-      (record.nativeConversationId !== undefined && typeof record.nativeConversationId !== "string")) {
-    throw new Error("capability_drift: stored session binding is invalid");
-  }
-  return frozenData(structuredClone(record) as unknown as ExecutionSessionBinding);
-}
-
-function promisedStructuredOutput(operationId: string, args: Record<string, unknown>): boolean {
-  return typeof args.jsonSchema === "string" || typeof args.outputSchema === "string";
-}
-
-function sessionWorkspaceIdentity(cwd: string): string {
-  return `sha256:${createHash("sha256").update(cwd, "utf8").digest("hex")}`;
 }
 
 function internalWorkerCliPath(): string {

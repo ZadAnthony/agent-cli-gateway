@@ -26,10 +26,6 @@ export interface VerifiedDriverCatalogOptions {
   readonly resolveDrivers: () => readonly ProviderDriver[];
 }
 
-function sameEvidenceHashes(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((value, index) => value === right[index]);
-}
-
 /**
  * One verified catalog is the only source of a driver candidate. It deliberately
  * never attempts to reconstruct a driver binding from a persisted manifest

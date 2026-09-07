@@ -4,8 +4,6 @@ import type { ProviderAdapter, ProviderAdapterOptions } from "./base.js";
 import { ClaudeProvider } from "./claude.js";
 import { CodexProvider } from "./codex.js";
 import { GrokProvider } from "./grok.js";
-import { DriverRegistry } from "./drivers/registry.js";
-import type { ProviderDriver } from "./drivers/types.js";
 
 const providerConstructors = {
   claude: ClaudeProvider,
@@ -24,6 +22,3 @@ export function listProviders(options: ProviderAdapterOptions = {}): ProviderAda
   return providerIds.map(id => getProvider(id, options));
 }
 
-export function createProviderDriverRegistry(drivers: readonly ProviderDriver[] = []): DriverRegistry {
-  return new DriverRegistry(drivers);
-}

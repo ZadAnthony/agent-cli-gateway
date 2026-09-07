@@ -43,8 +43,6 @@ const spawnedModel: MatrixCell = { layers: ["adapter_selection", "unenforceable"
 const codexModel: MatrixCell = { layers: ["adapter_selection", "gated"], enforcement: "unenforced" };
 
 const allWorkspaceScopes = ["none", "explicit_paths", "workspace", "workspace_plus"] as const;
-const allNetworkDomains = ["gatewayDiscoveryEgress", "providerControlEgress", "modelEgress", "agentToolEgress"] as const;
-
 function descriptor(
   provider: DriverPolicyDescriptor["provider"],
   driverId: string,

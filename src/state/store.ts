@@ -9,7 +9,6 @@ import type { DatabaseSync as DatabaseSyncType, StatementSync } from "node:sqlit
 import {
   CONTRACT_VERSION,
   RouteDecisionSchema,
-  type ProviderId,
   type RouteDecision
 } from "../contracts/index.js";
 import {

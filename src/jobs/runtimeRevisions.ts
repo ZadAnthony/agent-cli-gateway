@@ -10,8 +10,6 @@ export const PROVIDER_ADAPTER_REVISION = "adapter-v1" as const;
 export const CATALOG_REVISION_SEED = "catalog-v1" as const;
 export const POLICY_REVISION_SEED = "policy-v1" as const;
 export const DEFAULT_ROUTER_REVISION = "router-v1" as const;
-export const DEFAULT_JOB_ROUTER_REVISION = "job-router-v1" as const;
-
 export const CURRENT_DRIVER_REVISIONS = Object.freeze({
   "claude.headless": "claude.headless-v1",
   "codex.exec_review": "codex.exec_review-v1",

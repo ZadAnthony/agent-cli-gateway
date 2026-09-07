@@ -40,6 +40,10 @@ continue the conversation — is unchanged.
   was requested, so `provider_persistence_unavailable` left the error taxonomy
   with it.
 - Retired the v0.2 roadmap document from the published package.
+- Deleted code no caller could reach: a whole unused Grok output-normalization
+  module, fourteen exported functions and constants with no importer, and the
+  private helpers and imports left behind by the removals above. No behaviour
+  the published tools expose changed.
 
 ## 0.3.0 - 2026-09-06
 

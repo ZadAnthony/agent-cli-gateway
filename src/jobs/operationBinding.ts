@@ -133,18 +133,3 @@ export function boundOperationDigest(
   });
 }
 
-export function hasCanonicalOperationLocks(
-  value: unknown,
-  provider: ProviderId,
-  args: Record<string, unknown>,
-  cwdIdentity: string,
-  binding?: unknown
-): value is readonly JobLockRequest[] {
-  if (!Array.isArray(value)) return false;
-  try {
-    const actual = validateLockRequests(value as JobLockRequest[]);
-    return JSON.stringify(actual) === JSON.stringify(canonicalOperationLocks(provider, args, cwdIdentity, binding));
-  } catch {
-    return false;
-  }
-}

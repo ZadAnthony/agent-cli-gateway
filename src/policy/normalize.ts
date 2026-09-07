@@ -93,8 +93,6 @@ export function defaultExecutionPolicy(candidate: PolicyCandidate = { provider: 
   return normalizeExecutionPolicy({}, candidate);
 }
 
-export const defaultPolicy = defaultExecutionPolicy;
-
 export function normalizeExecutionPolicy(
   input: ExecutionPolicyInput = {},
   candidate: PolicyCandidate = { provider: "codex" }

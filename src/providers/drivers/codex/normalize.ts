@@ -1,7 +1,6 @@
 import Ajv from "ajv";
 
-import { ProtocolError } from "../../../protocol/framing.js";
-import { assertJsonValue, parseConcatenatedJsonValues, type JsonValueParseOptions } from "../../../protocol/jsonValues.js";
+import { assertJsonValue, type JsonValueParseOptions } from "../../../protocol/jsonValues.js";
 import { knownSecrets, redactKnownSecrets } from "../../../security/redact.js";
 import type { DriverEvent } from "../types.js";
 import { CODEX_APP_SERVER_METHODS, CODEX_PUBLIC_NOTIFICATIONS } from "./descriptor.js";
@@ -68,47 +67,6 @@ export type CodexThreadSandboxBinding =
     };
 
 type PlainRecord = Record<string, unknown>;
-
-export const CODEX_APP_SERVER_OUTPUT_PROTOCOL_FIELDS = Object.freeze({
-  "account/read": Object.freeze([
-    "account", "requiresOpenaiAuth", "account.type", "account.email", "account.planType", "account.credentialSource"
-  ] as const),
-  "model/list": Object.freeze([
-    "data", "nextCursor", "data[].additionalSpeedTiers", "data[].availabilityNux",
-    "data[].defaultReasoningEffort", "data[].defaultServiceTier", "data[].description",
-    "data[].displayName", "data[].hidden", "data[].id", "data[].inputModalities",
-    "data[].isDefault", "data[].model", "data[].serviceTiers", "data[].supportedReasoningEfforts",
-    "data[].supportsPersonality", "data[].upgrade", "data[].upgradeInfo"
-  ] as const),
-  "thread/start": Object.freeze([
-    "approvalPolicy", "approvalsReviewer", "cwd", "instructionSources", "model", "modelProvider",
-    "reasoningEffort", "sandbox", "serviceTier", "thread"
-  ] as const),
-  "thread/resume": Object.freeze([
-    "approvalPolicy", "approvalsReviewer", "cwd", "instructionSources", "model", "modelProvider",
-    "reasoningEffort", "sandbox", "serviceTier", "thread"
-  ] as const),
-  "thread/fork": Object.freeze([
-    "approvalPolicy", "approvalsReviewer", "cwd", "instructionSources", "model", "modelProvider",
-    "reasoningEffort", "sandbox", "serviceTier", "thread"
-  ] as const),
-  thread: Object.freeze([
-    "agentNickname", "agentRole", "cliVersion", "createdAt", "cwd", "ephemeral", "forkedFromId",
-    "gitInfo", "id", "modelProvider", "name", "parentThreadId", "path", "preview", "recencyAt",
-    "sessionId", "source", "status", "threadSource", "turns", "updatedAt"
-  ] as const),
-  "turn/start": Object.freeze(["turn"] as const),
-  turn: Object.freeze(["completedAt", "durationMs", "error", "id", "items", "itemsView", "startedAt", "status"] as const),
-  "turn/interrupt": Object.freeze([] as const)
-});
-
-export const CODEX_APP_SERVER_NOTIFICATION_PROTOCOL_FIELDS = Object.freeze({
-  "thread/started": Object.freeze(["thread"] as const),
-  "turn/started": Object.freeze(["threadId", "turn"] as const),
-  "turn/completed": Object.freeze(["threadId", "turn"] as const),
-  "item/agentMessage/delta": Object.freeze(["delta", "itemId", "threadId", "turnId"] as const),
-  error: Object.freeze(["error", "error.message", "threadId", "turnId", "willRetry"] as const)
-});
 
 const EXEC_OPERATIONS = new Set([
   "codex.request", "codex.stream", "codex.structured_request", "codex.exact_model",
@@ -180,18 +138,6 @@ function observedAt(value: string | undefined): string {
     return fail("protocol_incompatible", "observedAt is invalid");
   }
   return selected;
-}
-
-function parseValues(input: string, options: JsonValueParseOptions = {}): unknown[] {
-  try {
-    const values = parseConcatenatedJsonValues(input, options);
-    if (values.length === 0) return fail("protocol_incompatible", "provider output is empty");
-    return values;
-  } catch (error) {
-    if (error instanceof CodexDriverError) throw error;
-    if (error instanceof ProtocolError) throw new CodexDriverError(error.code, "provider output could not be parsed safely");
-    return fail("protocol_incompatible", "provider output could not be parsed safely");
-  }
 }
 
 function primitiveMatches(value: unknown, type: string): boolean {

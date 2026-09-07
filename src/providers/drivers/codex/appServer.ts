@@ -3,12 +3,7 @@ import { performance } from "node:perf_hooks";
 
 import { fingerprint } from "../../../discovery/fingerprint.js";
 import type { NativeControlProbe, ProbeEvidence } from "../../../discovery/types.js";
-import { PROVIDER_ADAPTER_ID } from "../../../jobs/runtimeRevisions.js";
-import type { OperationSpec } from "../../../jobs/types.js";
-import { evaluateDriverPolicy } from "../../../policy/evaluate.js";
-import type { NormalizedExecutionPolicy } from "../../../policy/types.js";
 import {
-  JSON_RPC_INITIALIZE_METHOD,
   JSON_RPC_DEFAULT_SHUTDOWN_BUDGET_MS,
   JsonRpcProcessClient,
   type JsonRpcNotification
@@ -18,25 +13,11 @@ import { assertJsonValue } from "../../../protocol/jsonValues.js";
 import type { ProviderWarning } from "../../../types.js";
 import type { InvocationProcessHost } from "../../../process/invocationProcessHost.js";
 import {
-  compatibilityEvidenceHashes,
-  discoveryEvidenceFromMatch,
-  matchDiscoveryEvidence
-} from "../registry.js";
-import {
   throwDriverFailureWithConfirmedProcessClose,
-  type DiscoveryContext,
-  type DriverDiscoveryEvidence,
-  type DriverEvent,
-  type DriverEventSink,
-  type DriverExecutionContext,
-  type DriverRawResult,
-  type ProviderDriver,
-  type ProviderPublicResult
+  type DriverEvent
 } from "../types.js";
 import {
-  CODEX_APP_SERVER_DRIVER_REVISION,
   CODEX_APP_SERVER_METHODS,
-  CODEX_BASELINE_VERSION,
   CODEX_PUBLIC_NOTIFICATIONS,
   STRICT_CODEX_APP_SERVER_01425,
   createCodexAppServerDescriptor,
@@ -46,7 +27,6 @@ import {
 import {
   assertCodexStructuredSchema,
   CodexDriverError,
-  normalizeCodexAppServerNotification,
   normalizeCodexAppServerResult,
   normalizeCodexAppServerTurnNotification,
   normalizeCodexAppServerTurnOutput,
@@ -56,7 +36,6 @@ import {
 
 export { CODEX_APP_SERVER_METHODS, CODEX_PUBLIC_NOTIFICATIONS } from "./descriptor.js";
 
-export const CODEX_APP_SERVER_INITIALIZE_METHOD = JSON_RPC_INITIALIZE_METHOD;
 export const CODEX_APP_SERVER_INITIALIZED_NOTIFICATION = "initialized" as const;
 const CODEX_APP_SERVER_CLIENT_INFO = Object.freeze({ name: "agent-cli-gateway", version: "1.0" });
 const CODEX_CLI_VERSION_PREFIX = "codex-cli ";
@@ -90,10 +69,6 @@ export const CODEX_APP_SERVER_INPUT_PROTOCOL_FIELDS = Object.freeze({
   ] as const),
   "turn/interrupt": Object.freeze(["threadId", "turnId"] as const)
 });
-export const CODEX_APP_SERVER_INITIALIZE_OUTPUT_PROTOCOL_FIELDS = Object.freeze([
-  "codexHome", "platformFamily", "platformOs", "userAgent"
-] as const);
-
 function topLevelProtocolFields(fields: readonly string[]): string[] {
   return fields.filter(field => !field.includes(".") && !field.includes("[]"));
 }
@@ -248,12 +223,6 @@ function exactFields(value: Record<string, unknown>, allowed: readonly string[],
   if (Object.keys(value).some(key => !allowed.includes(key))) return fail("protocol_incompatible", `${field} contains unsupported fields`);
 }
 
-function policyFields(value: Readonly<Record<string, unknown>>, allowed: readonly string[], field: string): void {
-  if (Object.keys(value).some(key => !allowed.includes(key))) {
-    return fail("policy_denied", `${field} contains caller-controlled policy fields`);
-  }
-}
-
 function stringField(value: unknown, field: string, maximum = 4_096): string {
   if (typeof value !== "string" || value.length === 0 || value.length > maximum || /[\u0000-\u001f\u007f]/u.test(value)) {
     return fail("protocol_incompatible", `${field} is invalid`);
@@ -360,104 +329,6 @@ function validateParams(method: string, params: unknown): Readonly<Record<string
   return immutableClone(source, `${method} params`);
 }
 
-function bindExperimentalParams(
-  method: string,
-  raw: Readonly<Record<string, unknown>>,
-  spec: OperationSpec,
-  policy: NormalizedExecutionPolicy
-): {
-  readonly params: Readonly<Record<string, unknown>>;
-  readonly warnings: readonly ProviderWarning[];
-  readonly threadBinding?: ThreadBinding;
-} {
-  const warnings: ProviderWarning[] = [];
-  if (method === "account/read" || method === "model/list") {
-    return deepFreeze({ params: raw, warnings });
-  }
-  if (policy.sideEffect !== "read_only" || policy.sideEffectPolicy !== "read_only") {
-    return fail("policy_denied", "Experimental Codex app-server execution is read-only only");
-  }
-  if (method === "thread/start") {
-    policyFields(raw, [], "thread/start");
-    if (policy.memory !== "session_only" && policy.memory !== "native") {
-      return fail("policy_denied", "thread/start requires explicit provider-local session memory");
-    }
-    const params = immutableClone({
-      cwd: spec.executionCwd,
-      approvalPolicy: "never",
-      sandbox: STRICT_CODEX_APP_SERVER_01425.wire.readOnly.threadSandbox,
-      ephemeral: false
-    }, "policy-bound thread/start params");
-    return deepFreeze({
-      params,
-      warnings,
-      threadBinding: { method, cwd: spec.executionCwd, ephemeral: false }
-    });
-  }
-  if (method === "thread/resume" || method === "thread/fork") {
-    policyFields(raw, ["threadId"], method);
-    if (!policy.continuationIntent || policy.memory !== "session_only") {
-      return fail("policy_denied", `${method} requires session-only continuation policy`);
-    }
-    const params = immutableClone({
-      threadId: raw.threadId,
-      cwd: spec.executionCwd,
-      approvalPolicy: "never",
-      sandbox: STRICT_CODEX_APP_SERVER_01425.wire.readOnly.threadSandbox,
-      ...(method === "thread/fork" ? { ephemeral: false } : {})
-    }, `policy-bound ${method} params`);
-    return deepFreeze({
-      params,
-      warnings,
-      threadBinding: { method, cwd: spec.executionCwd, ephemeral: false }
-    });
-  }
-  if (method === "turn/start") {
-    policyFields(raw, ["threadId", "input"], "turn/start");
-    if (!policy.continuationIntent || policy.memory !== "session_only") {
-      return fail("policy_denied", "turn/start requires session-only continuation policy");
-    }
-    const values = raw.input as readonly unknown[];
-    for (const value of values) {
-      const item = plain(value, "turn/start text input");
-      exactFields(item, ["type", "text"], "turn/start text input");
-      if (item.type !== "text") return fail("policy_denied", "raw app-server image inputs are not policy-bound");
-    }
-    return deepFreeze({
-      params: immutableClone({
-        threadId: raw.threadId,
-        input: values,
-        cwd: spec.executionCwd,
-        approvalPolicy: "never",
-        sandboxPolicy: { type: STRICT_CODEX_APP_SERVER_01425.wire.readOnly.turnPolicyType }
-      }, "policy-bound turn/start params"),
-      warnings
-    });
-  }
-  policyFields(raw, ["threadId", "turnId"], "turn/interrupt");
-  if (!policy.continuationIntent || policy.memory !== "session_only") {
-    return fail("policy_denied", "turn/interrupt requires session-only continuation policy");
-  }
-  return deepFreeze({ params: raw, warnings });
-}
-
-function enforceSpec(spec: OperationSpec, context: DriverExecutionContext): void {
-  if (spec.provider !== "codex" || spec.driverId !== "codex.app_server" ||
-      spec.driverRevision !== CODEX_APP_SERVER_DRIVER_REVISION || spec.operationId !== "codex.app_server_driver" ||
-      spec.adapterId !== PROVIDER_ADAPTER_ID || spec.adapterRevision !== "adapter-v1") {
-    return fail("capability_drift", "Codex app-server binding is stale");
-  }
-  if (context.routeDecisionId !== undefined && context.routeDecisionId !== spec.routeDecisionId) {
-    return fail("capability_drift", "Codex app-server route binding changed");
-  }
-  if (context.workspaceIdentity !== undefined && context.workspaceIdentity !== spec.cwdIdentity) {
-    return fail("capability_drift", "Codex app-server workspace binding changed");
-  }
-  if (!isAbsolute(spec.executionCwd) || resolve(spec.executionCwd) !== spec.executionCwd) {
-    return fail("policy_denied", "Codex app-server cwd must be canonical and absolute");
-  }
-}
-
 function validateInitialize(value: unknown, profile: CodexAppServerProtocolProfile): void {
   const source = plain(value, "Codex initialize result");
   stringField(source.codexHome, "Codex home", 16_384);
@@ -496,33 +367,6 @@ async function handshake(
   const initialized = await runPhase("initialize", () => Promise.resolve(client.initialize(params)));
   validateInitialize(initialized, profile);
   await runPhase("initialized notification", () => Promise.resolve(client.notify(CODEX_APP_SERVER_INITIALIZED_NOTIFICATION)));
-}
-
-function discoverExact(context: DiscoveryContext, evidence: CodexAppServerAcceptedEvidence): DriverDiscoveryEvidence {
-  const provider = context.snapshot.providers.codex;
-  const live = {
-    platform: context.platform,
-    architecture: context.architecture,
-    binaryPresent: provider.binary === "present" || Boolean(provider.binaryIdentity),
-    version: provider.binaryIdentity?.version,
-    sha256: provider.binaryIdentity?.sha256,
-    fingerprints: provider.fingerprints
-  };
-  const exactHashes = Object.freeze([
-    evidence.binarySha256, evidence.helpHash, evidence.protocolHash, evidence.schemaHash,
-    evidence.configHash, evidence.platformHash, evidence.adapterHash
-  ]);
-  const match = matchDiscoveryEvidence(live, evidence);
-  const result = discoveryEvidenceFromMatch(
-    { provider: "codex", driverId: "codex.app_server", revision: CODEX_APP_SERVER_DRIVER_REVISION },
-    match,
-    exactHashes,
-    compatibilityEvidenceHashes(evidence.binarySha256, live)
-  );
-  return Object.freeze({
-    ...result,
-    ...(result.supported ? {} : { reason: result.reason ?? "exact Codex app-server fingerprint mismatch" })
-  });
 }
 
 async function bounded<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {

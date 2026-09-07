@@ -164,19 +164,6 @@ export interface CodexSeatbeltAcceptedEvidence {
   readonly networkBoundary: string;
 }
 
-export const CODEX_SEATBELT_BASELINE: CodexSeatbeltAcceptedEvidence = Object.freeze({
-  codexVersion: CODEX_BASELINE_VERSION,
-  platform: "darwin",
-  architecture: "arm64",
-  sandboxExecutable: "/usr/bin/sandbox-exec",
-  profileSource: "codex-0.142.5-embedded-seatbelt",
-  defaultAction: "deny",
-  sandboxModes: Object.freeze(["read-only", "workspace-write"]),
-  writableRootBindings: Object.freeze(["executionCwd", "addDirs", "providerTemporaryRoots"]),
-  canonicalRootsRequired: true,
-  networkBoundary: "unverified"
-});
-
 type CodexAppServerMethod = typeof CODEX_APP_SERVER_METHODS[number];
 type CodexPublicNotification = typeof CODEX_PUBLIC_NOTIFICATIONS[number];
 

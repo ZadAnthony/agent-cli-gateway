@@ -620,14 +620,3 @@ export function normalizeClaudeOutput(input: string, options: ClaudeNormalizeOpt
 }
 
 /** Auth discovery exposes one readiness fact and never returns account data. */
-export function normalizeClaudeAuthStatus(input: string): ClaudeNormalizedAuthStatus {
-  const values = parseValues(input, { maxBytes: 64 * 1024, maxDepth: 16, maxValues: 1 });
-  if (values.length !== 1) return failure("protocol_incompatible", "auth status returned multiple values");
-  const source = record(values[0], "auth status");
-  const loggedIn = own(source, "loggedIn");
-  if (typeof loggedIn !== "boolean") return failure("protocol_incompatible", "auth readiness is invalid");
-  return Object.freeze({
-    structured: Object.freeze({ authentication: loggedIn ? "ready" as const : "missing" as const }),
-    events: Object.freeze([])
-  });
-}
