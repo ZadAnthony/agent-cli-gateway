@@ -10,7 +10,7 @@ import { normalizeGatewayConfig } from "../../src/config/schema.js";
 import { MemoryDiscoveryCache } from "../../src/discovery/cache.js";
 import { DiscoveryManager } from "../../src/discovery/manager.js";
 import { GATEWAY_PACKAGE_VERSION } from "../../src/jobs/runtimeRevisions.js";
-import type { CommandRunner } from "../../src/providers/base.js";
+import type { CommandRunner } from "../../src/process/runner.js";
 import { createGatewayServer } from "../../src/server.js";
 import type { CompletedProcess, PreparedCommand } from "../../src/types.js";
 

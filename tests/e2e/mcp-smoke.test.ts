@@ -8,9 +8,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
-import { providerIds } from "../../src/providers/registry.js";
+import { ProviderIdSchema } from "../../src/types.js";
 import type { ProviderId } from "../../src/types.js";
 
+const providerIds = ProviderIdSchema.options;
 const runSmoke = process.env.AGENT_CLI_GATEWAY_MCP_SMOKE === "1";
 const selected = process.env.AGENT_CLI_GATEWAY_SMOKE_PROVIDERS?.split(",") ?? providerIds;
 const providers = providerIds.filter(provider => selected.includes(provider));

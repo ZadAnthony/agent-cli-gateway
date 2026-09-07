@@ -11,7 +11,7 @@ import {
   type NativeControlProbe,
   type ProbeEvidence
 } from "../src/discovery/types.js";
-import type { CommandRunner } from "../src/providers/base.js";
+import type { CommandRunner } from "../src/process/runner.js";
 import type { CompletedProcess, PreparedCommand } from "../src/types.js";
 
 function completed(command: PreparedCommand, stdout: string, exitCode: number | null = 0): CompletedProcess {

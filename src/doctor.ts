@@ -4,7 +4,7 @@ import { FileDiscoveryCache, type DiscoveryCache } from "./discovery/cache.js";
 import { fingerprint } from "./discovery/fingerprint.js";
 import { DiscoveryManager, type DiscoveryManagerOptions } from "./discovery/manager.js";
 import type { DiscoverySnapshot, NativeControlProbe, ProviderDiscovery } from "./discovery/types.js";
-import type { CommandRunner } from "./providers/base.js";
+import type { CommandRunner } from "./process/runner.js";
 import type { ProviderId } from "./contracts/index.js";
 import type { JobRepository } from "./jobs/repository.js";
 import { GATEWAY_PACKAGE_VERSION } from "./jobs/runtimeRevisions.js";

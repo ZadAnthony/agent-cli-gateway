@@ -12,7 +12,7 @@ import { POLICY_REVISION_SEED } from "./runtimeRevisions.js";
 export const INTERNAL_WORKER_STATE_PATH_ENV = "AGENT_CLI_GATEWAY_INTERNAL_STATE_PATH";
 export const INTERNAL_WORKER_CONFIG_ENV = "AGENT_CLI_GATEWAY_INTERNAL_EXECUTION_CONFIG";
 export const INTERNAL_WORKER_CONFIG_FINGERPRINT_ENV = "AGENT_CLI_GATEWAY_INTERNAL_EXECUTION_CONFIG_FINGERPRINT";
-export const MAX_INTERNAL_WORKER_CONFIG_BYTES = 64 * 1024;
+const MAX_INTERNAL_WORKER_CONFIG_BYTES = 64 * 1024;
 
 export interface InternalWorkerBootstrap {
   statePath: string;
@@ -70,7 +70,7 @@ function canonicalStatePath(databasePath: string): string {
   return canonical;
 }
 
-export function internalWorkerStatePath(value: string): string {
+function internalWorkerStatePath(value: string): string {
   if (value.length === 0 || value.length > 4_096 || value.includes("\0") ||
       !isAbsolute(value) || normalize(value) !== value || resolve(value) !== value) {
     throw new Error("Invalid internal worker state locator");

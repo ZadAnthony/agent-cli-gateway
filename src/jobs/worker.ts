@@ -128,12 +128,7 @@ export interface JobWorkerOptions {
   registry?: OperationRegistry;
   preflight?: (context: JobPreflightContext) => Promise<void> | void;
   execute: (context: JobExecutionContext) => Promise<unknown>;
-  interrupt?: (job: DurableJobRecord) => Promise<void> | void;
   interruptTimeoutMs?: number;
-  signalProcessGroup?: (
-    identity: ProcessIdentity,
-    signal: "SIGINT" | "SIGTERM" | "SIGKILL"
-  ) => Promise<{ closeConfirmed?: boolean } | void> | { closeConfirmed?: boolean } | void;
   cancellationGraceMs?: number;
   heartbeatIntervalMs?: number;
   crashInjector?: JobCrashInjector;
@@ -411,75 +406,6 @@ export class JobWorker {
       if (monitor) clearInterval(monitor);
       this.controllers.delete(jobId);
     }
-  }
-
-  async cancel(jobId: string, fence: number): Promise<DurableJobRecord> {
-    let cancelling: DurableJobRecord;
-    try {
-      cancelling = this.repository.requestWorkerCancellation(
-        jobId, fence, this.options.ownerId, this.cancellationBudgetMs
-      );
-    } catch (error) {
-      if (error instanceof JobError && error.code === "stale_fence") return this.repository.reconcile(jobId);
-      throw error;
-    }
-    this.controllers.get(jobId)?.abort();
-    let authorityRevoked = false;
-    const authorize = async (_stage: ProcessControlStage): Promise<boolean> => {
-      if (authorityRevoked) return false;
-      const authorized = this.repository.authorizeProcessControl(jobId, fence, this.options.ownerId);
-      if (!authorized) authorityRevoked = true;
-      return authorized;
-    };
-    if (this.options.interrupt) {
-      if (!await authorize("native_interrupt")) return this.repository.reconcile(jobId);
-      await this.boundedAttempt(() => this.options.interrupt!(cancelling), this.interruptTimeoutMs);
-    }
-    let closeConfirmed = false;
-    const identity = cancelling.processIdentity;
-    if (identity && this.options.signalProcessGroup) {
-      if (!this.options.interrupt) {
-        if (!await authorize("sigint")) return this.repository.reconcile(jobId);
-        await this.boundedAttempt(
-          () => this.options.signalProcessGroup!(identity, "SIGINT"), this.graceMs
-        );
-      }
-      if (!await authorize("sigterm")) return this.repository.reconcile(jobId);
-      const term = await this.boundedAttempt(
-        () => this.options.signalProcessGroup!(identity, "SIGTERM"), this.graceMs
-      );
-      closeConfirmed = Boolean(term && term.closeConfirmed);
-      if (!closeConfirmed) {
-        await new Promise(resolve => setTimeout(resolve, this.graceMs));
-        if (!await authorize("sigkill")) return this.repository.reconcile(jobId);
-        const killed = await this.boundedAttempt(
-          () => this.options.signalProcessGroup!(identity, "SIGKILL"), this.graceMs
-        );
-        closeConfirmed = Boolean(killed && killed.closeConfirmed);
-      }
-    } else if (!identity && !cancelling.spawnIntentAt) {
-      closeConfirmed = true;
-    }
-    let cancelled: DurableJobRecord;
-    try {
-      cancelled = !closeConfirmed
-        ? this.repository.quarantineUnconfirmedProcess(
-          jobId, fence, this.options.ownerId, "termination_unconfirmed"
-        )
-        : this.repository.markCancelled(jobId, fence, this.options.ownerId, true);
-    } catch (error) {
-      if (error instanceof JobError && error.code === "stale_fence") return this.repository.reconcile(jobId);
-      throw error;
-    }
-    this.crash("after_cancellation", jobId);
-    return cancelled;
-  }
-
-  private async boundedAttempt<T>(operation: () => Promise<T> | T, timeoutMs: number): Promise<T | undefined> {
-    return await Promise.race([
-      Promise.resolve().then(operation).catch(() => undefined),
-      new Promise<undefined>(resolve => { setTimeout(resolve, timeoutMs); })
-    ]);
   }
 
   private crash(point: JobCrashPoint, jobId: string): void {

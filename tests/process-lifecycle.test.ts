@@ -236,36 +236,6 @@ describe("owned process lifecycle", () => {
     }
   });
 
-  it("quarantines direct cancellation after spawn_intent when process identity is absent", async () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const repository = new JobRepository(fixture.store);
-      const job = await canonicalJob(repository, "direct-ambiguous-spawn", true);
-      const claim = repository.claimQueued(job.jobId, "dispatcher-direct-ambiguous-spawn");
-      if (!claim) throw new Error("job was not claimable");
-      repository.exchangeForWorkerLease(job.jobId, claim.fence, "worker-direct-ambiguous-spawn");
-      repository.acquireLocks(
-        job.jobId, claim.fence, "worker-direct-ambiguous-spawn", repository.lockRequests(job.jobId)
-      );
-      repository.recordSpawnIntent(job.jobId, claim.fence, "worker-direct-ambiguous-spawn");
-      const worker = new JobWorker(repository, {
-        ownerId: "worker-direct-ambiguous-spawn",
-        execute: async () => undefined
-      });
-
-      const result = await worker.cancel(job.jobId, claim.fence);
-
-      expect(result).toMatchObject({
-        state: "orphan_process_unknown", quarantined: true, terminationConfirmed: false
-      });
-      expect(repository.locksFor(job.jobId)).toEqual(expect.arrayContaining([
-        expect.objectContaining({ jobId: job.jobId, quarantined: true })
-      ]));
-    } finally {
-      fixture.close();
-    }
-  });
-
   it("reauthorizes immediately before provider spawn after async preparation", async () => {
     const fixture = openFixtureStateStore();
     const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-provider-spawn-authority-"));
@@ -659,59 +629,6 @@ describe("owned process lifecycle", () => {
       ]));
     } finally {
       fixture.close();
-    }
-  });
-
-  it("quarantines direct cancellation when every authorized signal hook fails", async () => {
-    const fixture = openFixtureStateStore();
-    const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-direct-signal-error-"));
-    const ready = join(directory, "ready");
-    const signals: string[] = [];
-    let pid = 0;
-    try {
-      const child = spawn(process.execPath, [
-        "-e", `require('fs').writeFileSync(${JSON.stringify(ready)},'ready');setInterval(()=>{},1000)`
-      ], { cwd: directory, detached: process.platform !== "win32", stdio: "ignore" });
-      pid = child.pid ?? 0;
-      await waitForFile(ready);
-
-      const repository = new JobRepository(fixture.store);
-      const job = await canonicalJob(repository, "direct-signal-error", true);
-      const claim = repository.claimQueued(job.jobId, "dispatcher-direct-signal-error");
-      if (!claim) throw new Error("job was not claimable");
-      repository.exchangeForWorkerLease(job.jobId, claim.fence, "worker-direct-signal-error");
-      repository.acquireLocks(
-        job.jobId, claim.fence, "worker-direct-signal-error", repository.lockRequests(job.jobId)
-      );
-      repository.recordSpawnIntent(job.jobId, claim.fence, "worker-direct-signal-error");
-      repository.recordProcessIdentity(job.jobId, claim.fence, "worker-direct-signal-error", {
-        pid, pgid: pid, executableRealpath: process.execPath, startIdentity: "test-owned-live-process"
-      });
-      const worker = new JobWorker(repository, {
-        ownerId: "worker-direct-signal-error",
-        execute: async () => undefined,
-        signalProcessGroup: async (_identity, signal) => {
-          signals.push(signal);
-          throw new Error(`synthetic ${signal} failure`);
-        },
-        cancellationGraceMs: 10
-      });
-
-      const result = await within(worker.cancel(job.jobId, claim.fence));
-      expect(result).toMatchObject({
-        state: "orphan_process_unknown",
-        terminationConfirmed: false,
-        quarantined: true
-      });
-      expect(signals).toEqual(["SIGINT", "SIGTERM", "SIGKILL"]);
-      expect(alive(pid)).toBe(true);
-      expect(repository.locksFor(job.jobId)).toEqual(expect.arrayContaining([
-        expect.objectContaining({ jobId: job.jobId, quarantined: true })
-      ]));
-    } finally {
-      killGroup(pid);
-      fixture.close();
-      await rm(directory, { recursive: true, force: true });
     }
   });
 

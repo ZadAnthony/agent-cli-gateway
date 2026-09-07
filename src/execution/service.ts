@@ -33,10 +33,8 @@ import {
 import type { NormalizedExecutionPolicy } from "../policy/types.js";
 import { checkEligibility, type EligibilityInput, type ExecutionCandidate } from "./eligibility.js";
 import { CURRENT_SCHEMA_VERSION } from "../state/schema.js";
-import { knownSecrets } from "../security/redact.js";
 import { assertDurableExternalProcessExecution, EphemeralContainmentError } from "./ephemeral.js";
 import type { DiscoveryDriverGeneration } from "./freshnessGeneration.js";
-import { sanitizeOutputReferences, sanitizeStructuredOutput } from "./resultProjection.js";
 
 export type ExecutionResponseMode = "sync" | "async";
 
@@ -399,8 +397,7 @@ function policyDenialInput(
 }
 
 function terminalPublicValue(
-  job: DurableJobRecord,
-  repository: JobRepository
+  job: DurableJobRecord
 ): { value?: Record<string, unknown>; warnings: ExecutionCanonicalSuccess["warnings"] } {
   const result = job.result;
   if (!result || Array.isArray(result) || typeof result !== "object") return { warnings: [] };
@@ -421,35 +418,14 @@ function terminalPublicValue(
       });
     }
   }
+  // Files, links, and structured output were already projected to their
+  // public shape and redacted once, at persist time
+  // (durableInvocation.ts). Re-running that pass here would only replay the
+  // same result on already-sanitized data.
   if (typeof payload.text === "string") value.text = payload.text;
-  Object.assign(value, sanitizeOutputReferences(payload.files, payload.links, knownSecrets([])));
-  if (payload.structured !== undefined) {
-    const spec = job.operationSpec && !Array.isArray(job.operationSpec) && typeof job.operationSpec === "object"
-      ? job.operationSpec as Record<string, unknown>
-      : undefined;
-    const operationId = typeof spec?.operationId === "string" ? spec.operationId : undefined;
-    const envelope = repository.executionEnvelope(job.jobId);
-    const storedPayload = envelope.payload && !Array.isArray(envelope.payload) && typeof envelope.payload === "object"
-      ? envelope.payload as Record<string, unknown>
-      : undefined;
-    const args = storedPayload?.arguments;
-    if (!operationId) throw new ExecutionServiceError("parse_failed", "output", "Stored output has no exact operation binding.");
-    try {
-      value.structured = sanitizeStructuredOutput(operationId, payload.structured, knownSecrets([]), args);
-    } catch {
-      const promisedStructure = operationId === "claude.structured_request" || operationId === "codex.review" ||
-        operationId === "grok.x_search" ||
-        (args && !Array.isArray(args) && typeof args === "object" &&
-          typeof (args as Record<string, unknown>).jsonSchema === "string");
-      if (promisedStructure || typeof value.text !== "string") {
-        throw new ExecutionServiceError("parse_failed", "output", "Promised structured output is invalid.");
-      }
-      warnings.push({
-        code: "structured_output_degraded",
-        message: "Optional structured output was invalid and has been omitted."
-      });
-    }
-  }
+  if (Array.isArray(payload.files) && payload.files.length > 0) value.files = payload.files;
+  if (Array.isArray(payload.links) && payload.links.length > 0) value.links = payload.links;
+  if (payload.structured !== undefined) value.structured = payload.structured;
   const metadata = payload.metadata;
   if (metadata && !Array.isArray(metadata) && typeof metadata === "object") {
     const actualModel = (metadata as Record<string, unknown>).actualModel;
@@ -770,7 +746,7 @@ export class ExecutionService {
     if (terminal.state === "succeeded") {
       let projection: ReturnType<typeof terminalPublicValue>;
       try {
-        projection = terminalPublicValue(terminal, this.options.repository);
+        projection = terminalPublicValue(terminal);
       } catch (error) {
         const failure = serviceError(error, binding.provider);
         return {

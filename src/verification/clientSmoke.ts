@@ -20,6 +20,7 @@ import { driverEnforcementMatrix } from "../policy/enforcementMatrix.js";
 import { runOwnedProcess } from "../process/runner.js";
 import type { ProviderDriver } from "../providers/drivers/types.js";
 import { createGatewayServer, type ExecutionBoundProviderSpec } from "../server.js";
+import { workspaceIdentity } from "../sessions/nativeResume.js";
 import { SessionRepository } from "../sessions/repository.js";
 import { SessionService } from "../sessions/service.js";
 import { StateStore } from "../state/store.js";
@@ -225,7 +226,7 @@ async function smokeRuntimeFixture(): Promise<SmokeRuntimeFixture> {
     throw new Error("client_smoke_environment_incomplete");
   }
   const workspaceCwd = await realpath(cwd);
-  const workspaceIdentity = `sha256:${createHash("sha256").update(workspaceCwd, "utf8").digest("hex")}`;
+  const workspaceCwdIdentity = workspaceIdentity(workspaceCwd);
   const executable = await realpath(process.execPath);
   const [binaryContents, binaryMetadata] = await Promise.all([readFile(executable), stat(executable)]);
   const binarySha256 = createHash("sha256").update(binaryContents).digest("hex");
@@ -260,7 +261,7 @@ async function smokeRuntimeFixture(): Promise<SmokeRuntimeFixture> {
   return {
     stateBaseDir,
     ledgerPath,
-    workspaceIdentity,
+    workspaceIdentity: workspaceCwdIdentity,
     config,
     snapshot,
     drivers: [

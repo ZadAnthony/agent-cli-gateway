@@ -4,10 +4,12 @@ import {
 } from "../contracts/index.js";
 import type { NormalizedGatewayConfig } from "../config/schema.js";
 import type { DiscoverySnapshot, ProbeEvidence, ProviderDiscovery } from "../discovery/types.js";
-import { agyOperationDescriptors } from "../providers/agy.js";
-import { claudeOperationDescriptors } from "../providers/claude.js";
-import { codexOperationDescriptors } from "../providers/codex.js";
-import { grokOperationDescriptors } from "../providers/grok.js";
+import {
+  agyOperationDescriptors,
+  claudeOperationDescriptors,
+  codexOperationDescriptors,
+  grokOperationDescriptors
+} from "../providers/drivers/descriptors.js";
 import type { ProviderId } from "../types.js";
 
 export const capabilityDescriptors = [

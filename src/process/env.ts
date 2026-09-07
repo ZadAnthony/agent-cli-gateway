@@ -53,7 +53,7 @@ const PROVIDER_AUTH_ENV_KEYS = [
   "GROK_API_KEY"
 ] as const;
 
-export const INHERITED_ENV_KEYS: readonly string[] = Object.freeze([
+const INHERITED_ENV_KEYS: readonly string[] = Object.freeze([
   ...BASE_ENV_KEYS,
   ...PROVIDER_AUTH_ENV_KEYS
 ]);

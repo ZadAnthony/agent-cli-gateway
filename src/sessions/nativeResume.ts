@@ -37,7 +37,7 @@ export const nativeResumeSchema = {
   additionalProperties: false
 } as const;
 
-function workspaceIdentity(cwd: string): string {
+export function workspaceIdentity(cwd: string): string {
   return `sha256:${createHash("sha256").update(cwd, "utf8").digest("hex")}`;
 }
 

@@ -8,7 +8,6 @@ import { fingerprint } from "../../src/discovery/fingerprint.js";
 import type { OperationSpec } from "../../src/jobs/types.js";
 import { normalizeExecutionPolicy } from "../../src/policy/normalize.js";
 import { ProtocolError } from "../../src/protocol/framing.js";
-import { CodexProvider } from "../../src/providers/codex.js";
 import {
   CODEX_APP_SERVER_NATIVE_SURFACE_HASH,
   CODEX_BASELINE_VERSION,

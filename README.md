@@ -12,7 +12,7 @@ provider does not prevent the others from working. The Gateway does not require
 its own API keys, provider mapping, model configuration, or routing file for the
 normal path.
 
-> Version: experimental `0.4.1`. The v0.4.1 release target supports macOS.
+> Version: experimental `0.5.0`. The v0.5.0 release target supports macOS.
 > Current live provider evidence is from macOS arm64. Linux is CI-only, and
 > Windows is not supported.
 
@@ -27,7 +27,7 @@ normal path.
 The provider CLI must be logged in for the same macOS user and environment that
 starts the MCP client.
 
-## Install v0.4.1
+## Install v0.5.0
 
 Add this fixed server definition to your MCP client:
 
@@ -36,7 +36,7 @@ Add this fixed server definition to your MCP client:
   "mcpServers": {
     "agent-cli-gateway": {
       "command": "npx",
-      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.1/agent-cli-gateway-0.4.1.tgz"]
+      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz"]
     }
   }
 }
@@ -49,18 +49,15 @@ intentionally upgrade.
 Then check readiness:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.1/agent-cli-gateway-0.4.1.tgz' doctor
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz' doctor
 ```
 
 `doctor` reports each provider independently and gives an install, login, or
-retry action when one is unavailable.
-In `doctor --json`, `catalogs.source` is `live`, `cache`, or `unknown`, so
-automation can distinguish a fresh probe from a cached fallback. The optional
-`policyDenials` section summarizes seven days of bounded public/internal
-pre-job denial counters without prompts, queries, paths, request ids, responses,
-or credentials. Reports default to a seven-day window. Daily aggregates are
-kept in at most 30 date buckets and are opportunistically pruned when the next
-denial is recorded; this is not a wall-clock deletion guarantee.
+retry action when one is unavailable. The Gateway no longer probes every
+provider at startup; a provider is probed the first time a request names it,
+or when `doctor` runs. `doctor --json` reports each provider's own
+`live`/`cache`/`unknown` freshness, so one slow provider no longer forces the
+whole report onto a stale cached snapshot.
 
 ## Develop from a checkout
 
@@ -134,8 +131,12 @@ agent_run({
 request. `model` is a preference for the turn; an unavailable actual-model
 report does not by itself fail a request.
 
-For an Antigravity task that needs unattended file or command tools, explicitly
-select `full_access`:
+Antigravity (`agy`) is optional and disabled by default. Enable it first with
+`{"version":2,"providers":{"agy":{"enabled":true}}}` in the Gateway config;
+while disabled, `doctor` and startup never probe it, and `agent_run` with
+`provider: "agy"` returns `policy_denied` ("Provider is disabled by
+configuration"). Once enabled, an Antigravity task that needs unattended file
+or command tools can explicitly select `full_access`:
 
 ```text
 agent_run({
@@ -152,6 +153,31 @@ ordinary defaults, or another provider. A continuation without `access`
 inherits the session's original choice; explicit `read_only` or
 `workspace_write` overrides it for that turn. See [access
 configuration](docs/CONFIGURATION.md#defaults-and-enums).
+
+## One-shot CLI
+
+Two of the three real consumers on this machine call the Gateway through its
+CLI, not MCP — scheduled Python jobs run `agent-cli-gateway run --provider
+grok` directly. `run` is a first-class entry point for a single request from a
+script or scheduled job, with no MCP client involved:
+
+```bash
+printf '%s\n' 'Summarize open PRs' | agent-cli-gateway run --provider grok
+```
+
+```text
+run --provider <claude|codex|grok|agy> [--cwd PATH] [--model M]
+    [--effort E] [--timeout-ms N] [--config PATH]
+```
+
+The prompt comes from stdin. `run` prints exactly one JSON object to stdout
+with `contractVersion: "1.0"`, `ok`, `provider`, `text`, `actualModel` (when
+the CLI proves it), and on failure `error: { code, message, ... }`. `--cwd` is
+optional here and defaults to the CLI process's own working directory — unlike
+the MCP `agent_run` tool, which always requires an absolute `cwd` because the
+Gateway process cannot see a separate caller's directory. See [Client
+Integration](docs/CLIENT-INTEGRATION.md) for the full contract, exit codes, and
+timeout guidance.
 
 ## Jobs, results, and continuation
 
@@ -278,11 +304,13 @@ cannot verify is refused at dispatch rather than hidden from the tool list.
 | Claude Code (`claude`) | yes | yes | exact model and effort when the CLI can verify them |
 | Codex (`codex`) | yes | yes | app-server thread execution with verified thread identity |
 | Grok (`grok`) | yes | yes | normal prompts can request the CLI's own native tools |
-| Antigravity (`agy`) | yes | yes | host-privileged workspace execution |
+| Antigravity (`agy`) | yes | yes | optional, off by default — host-privileged workspace execution once enabled |
 
 This table describes implemented Gateway paths, not a promise that every
 provider account, CLI version, model, or upstream service is available.
-`doctor` is the runtime authority for the current machine.
+`doctor` is the runtime authority for the current machine. `agy` must be
+enabled with `providers.agy.enabled: true` before it is probed or dispatched;
+see [Configuration](docs/CONFIGURATION.md#defaults-and-enums).
 
 The supported providers are exactly `claude`, `codex`, `grok`, and `agy`.
 There is no separate Gemini CLI provider.
@@ -317,12 +345,14 @@ same work in the prompt instead.
 - Provider CLIs may send prompts and workspace context to their own provider
   services under those providers' terms.
 - SQLite can contain normalized job arguments, including prompt material,
-  routes, sessions, and events.
-- There is currently no automatic age-based deletion for primary job or session
-  state. Stop the Gateway before manually removing its state directory. Bounded
-  policy-denial date buckets are opportunistically
-  pruned on the next denial record, not by a wall-clock scheduler.
-- Antigravity is host-privileged. Workspace trust is not a sandbox.
+  sessions, and job payloads.
+- The state file is versioned by name (`state-v12.sqlite` for this release).
+  There are no in-place migrations and no automatic backups; an older Gateway
+  install keeps using its own state file untouched. There is currently no
+  automatic age-based deletion for primary job or session state. Stop the
+  Gateway before manually removing its state directory.
+- Antigravity is host-privileged and optional (disabled by default). Workspace
+  trust is not a sandbox.
 - `access` is the only permission control the public tools accept. There is no
   request field that widens sandboxing, network egress, persistence, or
   provider-local retention beyond the fixed defaults.
@@ -340,7 +370,7 @@ enough to stop using the Gateway.
 For a global installation:
 
 ```bash
-npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.1/agent-cli-gateway-0.4.1.tgz'
+npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz'
 npm uninstall -g agent-cli-gateway
 ```
 
@@ -352,7 +382,7 @@ sessions, or provider-service data.
 Start with:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.1/agent-cli-gateway-0.4.1.tgz' doctor
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz' doctor
 ```
 
 Common cases:

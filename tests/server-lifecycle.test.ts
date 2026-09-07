@@ -12,7 +12,7 @@ import { normalizeGatewayConfig } from "../src/config/schema.js";
 import { JobRepository } from "../src/jobs/repository.js";
 import { createGatewayServer } from "../src/server.js";
 import { StateStore } from "../src/state/store.js";
-import type { CommandRunner } from "../src/providers/base.js";
+import type { CommandRunner } from "../src/process/runner.js";
 import type { CompletedProcess, PreparedCommand } from "../src/types.js";
 
 const execFileAsync = promisify(execFile);

@@ -378,151 +378,6 @@ function extractCompatLinks(text: string): string[] {
 }
 
 
-/**
- * Current Agy print mode exits zero after headlessly auto-denying a native
- * tool permission. Its status line is not an agent answer, so preserve the
- * native failure instead of projecting it as successful text.
- */
-export interface CodexCompatExecOutput {
-  readonly text: string;
-  readonly threadId: string;
-  readonly nonTerminalErrorCount: number;
-}
-
-const CODEX_COMPAT_ITEM_TYPES = new Set([
-  "agent_message",
-  "reasoning",
-  "command_execution",
-  "file_change",
-  "mcp_tool_call",
-  "collab_tool_call",
-  "web_search",
-  "todo_list",
-  "error"
-]);
-
-/**
- * Parse `codex exec --json` without treating protocol/error frames as answer text.
- * Compatibility mode may tolerate non-answer item kinds, but a successful result
- * still requires one native thread, an agent_message, and a completed turn.
- */
-export function parseCodexCompatExecOutput(stdout: string): CodexCompatExecOutput {
-  const lines = stdout.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
-  let threadId: string | undefined;
-  let text = "";
-  let completed = false;
-  let nonTerminalErrorCount = 0;
-
-  for (const line of lines) {
-    let frame: Record<string, unknown>;
-    try {
-      const parsed = JSON.parse(line) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
-      frame = parsed as Record<string, unknown>;
-    } catch {
-      throw new DriverRuntimeError(
-        "protocol_incompatible",
-        "Codex JSONL contains a malformed frame",
-        { reason: "malformed_frame" }
-      );
-    }
-    const type = typeof frame.type === "string" ? frame.type : "";
-    if (!type) throw new DriverRuntimeError(
-      "protocol_incompatible",
-      "Codex JSONL frame has no type",
-      { reason: "missing_frame_type" }
-    );
-    if (completed) throw new DriverRuntimeError(
-      "protocol_incompatible",
-      "Codex emitted data after turn completion",
-      { reason: "post_completion_data" }
-    );
-    if (type === "thread.started") {
-      const candidate = typeof frame.thread_id === "string" ? frame.thread_id : "";
-      if (!candidate || (threadId !== undefined && candidate !== threadId)) {
-        throw new DriverRuntimeError(
-          "protocol_incompatible",
-          "Codex reported an invalid or conflicting thread identity",
-          { reason: "thread_identity_invalid" }
-        );
-      }
-      threadId = candidate;
-      continue;
-    }
-    if (type === "turn.started") {
-      continue;
-    }
-    if (type === "item.started" || type === "item.updated" || type === "item.completed") {
-      if (!frame.item || typeof frame.item !== "object" || Array.isArray(frame.item)) {
-        throw new DriverRuntimeError(
-          "protocol_incompatible",
-          "Codex item.completed has no item",
-          { reason: "completed_item_missing" }
-        );
-      }
-      const item = frame.item as Record<string, unknown>;
-      const itemType = typeof item.type === "string" ? item.type : "";
-      if (!itemType) {
-        throw new DriverRuntimeError(
-          "protocol_incompatible",
-          "Codex item frame has no item type",
-          { reason: "missing_item_type" }
-        );
-      }
-      if (!CODEX_COMPAT_ITEM_TYPES.has(itemType)) {
-        throw new DriverRuntimeError(
-          "protocol_incompatible",
-          "Codex item frame has an unsupported item type",
-          { reason: "unsupported_item_type" }
-        );
-      }
-      if (type !== "item.completed") continue;
-      if (item.type === "error") {
-        // Codex 0.144.x can emit intermediate error items, then continue to a
-        // valid agent_message + turn.completed.
-        // The terminal turn state, not an intermediate item label, decides
-        // whether the request succeeded. We retain only a count for warning.
-        nonTerminalErrorCount += 1;
-        continue;
-      }
-      if (item.type === "agent_message" && typeof item.text === "string" && item.text.trim()) {
-        text = item.text;
-      }
-      continue;
-    }
-    if (type === "turn.completed") {
-      completed = true;
-      continue;
-    }
-    if (type === "error" || type === "turn.failed") {
-      throw new DriverRuntimeError(
-        "provider_failure",
-        "Codex reported a failed turn",
-        { reason: "failed_turn" }
-      );
-    }
-    throw new DriverRuntimeError(
-      "protocol_incompatible",
-      "Codex JSONL contains an unsupported frame",
-      { reason: "unsupported_frame" }
-    );
-  }
-
-  if (!completed || !threadId || !text.trim()) {
-    const reason = !completed
-      ? "turn_not_completed"
-      : !threadId
-        ? "thread_identity_missing"
-        : "agent_message_missing";
-    throw new DriverRuntimeError(
-      "provider_failure",
-      "Codex did not produce a completed agent response",
-      { reason }
-    );
-  }
-  return Object.freeze({ text, threadId, nonTerminalErrorCount });
-}
-
 function discoverCompat(
   context: DiscoveryContext,
   provider: ProviderId,
@@ -578,8 +433,6 @@ export interface CompatArgvOptions {
   sideEffect?: "read_only" | "workspace_write" | "external_write";
   /** Agy-only: explicit native automatic approval of all permission requests. */
   nativePermissions?: "full_access";
-  /** Codex-only: allow the built-in image skill to save its final workspace artifact. */
-  codexImageGeneration?: boolean;
   /**
    * Agy-only: dedicated log path. Print mode does not emit conversation ids on
    * stdout; the CLI writes "Created conversation <uuid>" into this log.
@@ -645,33 +498,6 @@ export function argvFor(
       if (resumeId) argv.push("--conversation", resumeId);
       // Isolate session-id capture per invocation (avoids racing ~/.gemini/.../log).
       if (options.logFile) argv.push("--log-file", options.logFile);
-      return argv;
-    }
-    case "codex": {
-      // One-shot uses --ephemeral; multi-turn omit it so resume can work.
-      // Reasoning intensity is not a top-level exec flag; use config override.
-      // Prefer --json when we need to capture thread ids for multi-turn.
-      // durableSession ⇒ no --ephemeral + JSON events (thread_id).
-      // --sandbox belongs to `codex exec`, not `codex exec resume`; place it
-      // before the resume subcommand so current CLI argument parsing accepts it.
-      const sandbox = options.codexImageGeneration || options.sideEffect === "workspace_write"
-        ? "workspace-write"
-        : "read-only";
-      const argv = resumeId
-        ? ["exec", "--sandbox", sandbox, "resume", resumeId, "--skip-git-repo-check", "--json"]
-        : options.durableSession
-          ? ["exec", "--sandbox", sandbox, "--skip-git-repo-check", "--json"]
-          : ["exec", "--sandbox", sandbox, "--skip-git-repo-check", "--ephemeral"];
-      if (model) argv.push("--model", model);
-      if (options.ambientConfig === "isolated" || options.ambientConfig === "minimal") {
-        argv.push("--ignore-user-config", "--ignore-rules");
-      }
-      if (effort) {
-        // Codex config key (config.toml / -c). Values are model-dependent strings
-        // such as none|minimal|low|medium|high|xhigh depending on CLI/model.
-        argv.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
-      }
-      argv.push(prompt);
       return argv;
     }
     case "claude": {
@@ -1226,30 +1052,7 @@ function createSimpleDriver(
       let reportedActualModel: string | undefined;
       let structured: unknown;
       let grokTerminal: GrokCompatTerminal | undefined;
-      let codexNonTerminalErrorCount = 0;
-      if (provider === "codex") {
-        if (completed.exitCode !== 0) {
-          failClosed(
-            `provider_failure: codex exited with code ${completed.exitCode ?? "unknown"}`,
-            "provider_process"
-          );
-        }
-        try {
-          const parsed = parseCodexCompatExecOutput(completed.stdout);
-          text = parsed.text;
-          extracted = parsed.threadId;
-          codexNonTerminalErrorCount = parsed.nonTerminalErrorCount;
-        } catch (error) {
-          const reason = error instanceof DriverRuntimeError && typeof error.details?.reason === "string"
-            ? error.details.reason
-            : undefined;
-          failClosed(
-            error instanceof Error ? error : new Error("provider_failure: Codex output was invalid"),
-            "output_parse",
-            reason
-          );
-        }
-      } else if (provider === "claude") {
+      if (provider === "claude") {
         if (completed.exitCode !== 0) {
           failClosed(
             `provider_failure: claude exited with code ${completed.exitCode ?? "unknown"}`,
@@ -1353,11 +1156,7 @@ function createSimpleDriver(
           {
             code: "compatibility_execution",
             message: "Result produced by the compatibility request path; exact model requests are verified from provider-native output."
-          },
-          ...(provider === "codex" && codexNonTerminalErrorCount > 0 ? [{
-            code: "codex_nonterminal_error_items",
-            message: `Codex completed successfully after ${codexNonTerminalErrorCount} recoverable diagnostic item(s).`
-          }] : [])
+          }
         ])
       });
       const raw: DriverRawResult = Object.freeze({

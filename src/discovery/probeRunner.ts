@@ -1,5 +1,5 @@
 import type { CompletedProcess, PreparedCommand } from "../types.js";
-import type { CommandRunner } from "../providers/base.js";
+import type { CommandRunner } from "../process/runner.js";
 import { fingerprint } from "./fingerprint.js";
 import type { CommandProbeDefinition, ProbeEvidence } from "./types.js";
 

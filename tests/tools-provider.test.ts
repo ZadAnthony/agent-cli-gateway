@@ -4,7 +4,7 @@ import { normalizeGatewayConfig } from "../src/config/schema.js";
 import { MemoryDiscoveryCache } from "../src/discovery/cache.js";
 import { DiscoveryManager } from "../src/discovery/manager.js";
 import type { NativeControlProbe } from "../src/discovery/types.js";
-import type { CommandRunner } from "../src/providers/base.js";
+import type { CommandRunner } from "../src/process/runner.js";
 import { callProviderTool, providerTools } from "../src/tools/providerTools.js";
 import type { CompletedProcess, PreparedCommand } from "../src/types.js";
 

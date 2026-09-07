@@ -8,8 +8,6 @@ import { JobRepository } from "../jobs/repository.js";
 import type { DurableJobRecord } from "../jobs/types.js";
 import { JOB_FAILURE_REASONS, JOB_FAILURE_STAGES, type JobFailureStage } from "../jobs/types.js";
 import { makeGatewayError } from "../process/errors.js";
-import { knownSecrets } from "../security/redact.js";
-import { sanitizeOutputReferences, sanitizeStructuredOutput } from "../execution/resultProjection.js";
 import { nativeResumeForSession, nativeResumeSchema } from "../sessions/nativeResume.js";
 import type { SessionService } from "../sessions/service.js";
 import type { NormalizedGatewayConfig } from "../config/schema.js";
@@ -27,7 +25,6 @@ const JobWaitArgsSchema = z.object({
 export interface JobToolOptions {
   config?: NormalizedGatewayConfig;
   toolPolicy?: ToolPolicy;
-  knownSecrets?: readonly string[];
   sessionStore?: SessionStore;
   executionService?: Pick<ExecutionService, "execute">;
   resolveExecutionService?: () => Pick<ExecutionService, "execute"> | undefined;
@@ -312,23 +309,10 @@ function publicStoredResult(
     : outer;
   const output: Record<string, unknown> = { ok: source.ok === true };
   if (typeof source.text === "string") output.text = source.text;
-  if (source.structured !== undefined) {
-    const spec = job.operationSpec && !Array.isArray(job.operationSpec) && typeof job.operationSpec === "object"
-      ? job.operationSpec as Record<string, unknown>
-      : undefined;
-    const operationId = typeof spec?.operationId === "string" ? spec.operationId : undefined;
-    const envelope = repository.executionEnvelope(job.jobId);
-    const payload = envelope.payload && !Array.isArray(envelope.payload) && typeof envelope.payload === "object"
-      ? envelope.payload as Record<string, unknown>
-      : undefined;
-    if (!operationId) throw new Error("Stored result has no exact operation binding.");
-    output.structured = sanitizeStructuredOutput(
-      operationId,
-      source.structured,
-      knownSecrets([]),
-      payload?.arguments
-    );
-  }
+  // Already projected to its public shape and redacted once, at persist
+  // time (durableInvocation.ts). Re-sanitizing here would only replay the
+  // same pass on already-sanitized data.
+  if (source.structured !== undefined) output.structured = source.structured;
   if (typeof source.code === "string") output.code = source.code;
   if (typeof source.message === "string") output.message = source.message;
   if (source.ok !== true && source.details && typeof source.details === "object" && !Array.isArray(source.details)) {
@@ -338,7 +322,8 @@ function publicStoredResult(
     if (stage || reason) output.details = { ...(stage ? { stage } : {}), ...(reason ? { reason } : {}) };
     if (stage && output.message === undefined) output.message = FAILURE_STAGE_MESSAGES[stage];
   }
-  Object.assign(output, sanitizeOutputReferences(source.files, source.links, knownSecrets([])));
+  if (Array.isArray(source.files) && source.files.length > 0) output.files = source.files;
+  if (Array.isArray(source.links) && source.links.length > 0) output.links = source.links;
   const metadata = source.metadata;
   if (metadata && !Array.isArray(metadata) && typeof metadata === "object") {
     const actualModel = (metadata as Record<string, unknown>).actualModel;

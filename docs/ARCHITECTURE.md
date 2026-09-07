@@ -6,7 +6,7 @@
 four installed provider CLIs through one job and session contract: `claude`,
 `codex`, `grok`, and `agy`. There is no separate Gemini CLI provider.
 
-This document describes the v0.4.1 release target.
+This document describes the v0.5.0 release target.
 
 ```text
 MCP client
@@ -167,13 +167,23 @@ argument-array handoff, not a shell command.
 `agent_continue` is the only continuation entry point. It inherits the
 session's provider binding, working directory, and explicit settings.
 
-### Durable Job, Session, And Event Store
+### Durable Job And Session Store
 
-The existing SQLite store keeps durable job and session state. A queued job
-that has not started can be recovered after a restart. If a process may already
-have started and its outcome is uncertain, the Gateway never blindly replays
-it. The same rule protects an explicit idempotency retry from becoming a second
-turn.
+The SQLite store is versioned by filename — `<stateBaseDir>/state-v12.sqlite`
+for this release. There are no in-place migrations and no automatic backups: a
+schema change ships as a new file name, and an older Gateway install keeps
+using its own `state.sqlite` untouched, so upgrading a global install no
+longer breaks an older MCP client's server. Sessions created before 0.5.0 are
+not visible to 0.5.0 and cannot be continued with `agent_continue`; the old
+file can be deleted manually once it is no longer needed. Tables kept: `jobs`,
+`job_payloads`, `idempotency_keys`, `resource_locks`, `sessions`, `leases`.
+Job events are no longer recorded — nothing read them — along with the routing,
+artifact, and policy-denial tables from earlier releases.
+
+A queued job that has not started can be recovered after a restart. If a
+process may already have started and its outcome is uncertain, the Gateway
+never blindly replays it. The same rule protects an explicit idempotency retry
+from becoming a second turn.
 
 The job retains its selected execution budget across restart. A synchronous
 request can wait through that execution budget and terminal settlement;
@@ -188,8 +198,8 @@ turn is terminal. Ambiguous post-spawn ownership ends as
 Dispatcher reconciliation can confirm a recorded orphan process group has
 exited using OS absence checks for both the leader and its group. It then
 atomically marks `terminationConfirmed` and releases that job's quarantine,
-preserving the original outcome and terminal event. Unidentified or live
-groups remain quarantined; reconciliation never replays or signals them.
+preserving the job's original terminal outcome. Unidentified or live groups
+remain quarantined; reconciliation never replays or signals them.
 
 ## Error Taxonomy
 
@@ -201,17 +211,18 @@ Availability and admission: `binary_not_found`, `authentication_required`,
 `catalog_unavailable`, `capability_unavailable`, `capability_gated`,
 `capability_drift`, `model_unavailable`, `model_binding_unverifiable`.
 
-Policy: `policy_denied`, `host_privilege_acknowledgement_required`,
-`persistence_required`, `ephemeral_containment_unavailable`,
-`unsupported_field`.
+Policy: `policy_denied`, `unsupported_field`.
 
 Execution and lifecycle: `provider_failure`, `provider_exit`, `spawn_failed`,
 `provider_busy`, `timeout`, `cancelled`, `orphan_process_unknown`,
 `output_overflow`, `parse_failed`, `protocol_incompatible`,
 `protocol_method_gated`, `structured_output_invalid`.
 
-Jobs and sessions: `idempotency_conflict`, `incompatible_job_version`,
-`session_continuation_unavailable`.
+Jobs and sessions: `idempotency_conflict`, `session_continuation_unavailable`.
+
+A disabled `agy` (`providers.agy.enabled: false`, the default) returns
+`policy_denied` for any request naming that provider, before any native
+process starts.
 
 ## Safety Defaults
 
@@ -227,12 +238,16 @@ Jobs and sessions: `idempotency_conflict`, `incompatible_job_version`,
 - `access` is the only permission control on the published surface. Sandbox
   strength, network egress, persistence, and retention are fixed defaults, not
   request fields.
-- Antigravity is host-privileged. The default `trusted_workspace` host-privilege
-  setting accepts this; setting it to `disabled` makes Antigravity unavailable.
+- Antigravity is host-privileged and optional. `providers.agy.enabled`
+  defaults to `false`; a disabled `agy` is never probed and never dispatched.
 
 ## Version Drift Strategy
 
-- Probe each binary on startup or first use.
+- Discovery is lazy and per-provider: the Gateway no longer probes every
+  provider at startup. A provider is probed the first time a request names it,
+  or when `doctor` runs. `doctor` reports each provider's own
+  `live`/`cache`/`unknown` freshness, so one slow or unavailable provider no
+  longer forces the whole report onto a stale cached snapshot.
 - Keep golden argv tests for each provider.
 - Store help snapshots for supported versions.
 - Report capability drift instead of trying stale flags.

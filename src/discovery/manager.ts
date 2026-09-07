@@ -1,13 +1,11 @@
 import type { ProviderId } from "../contracts/index.js";
-import { runProcess } from "../process/runner.js";
-import { parseAgyModels } from "../providers/agy.js";
-import type { CommandRunner } from "../providers/base.js";
+import { runProcess, type CommandRunner } from "../process/runner.js";
 import { parseLineModels } from "../providers/shared.js";
 import type { ProviderModel, ProviderWarning } from "../types.js";
 import { MemoryDiscoveryCache, type DiscoveryCache } from "./cache.js";
 import { fingerprint, fingerprintBinary } from "./fingerprint.js";
 import { runCommandProbe, type CommandProbeResult } from "./probeRunner.js";
-import { agyProbePlan } from "./probes/agy.js";
+import { agyProbePlan, parseAgyModels } from "./probes/agy.js";
 import { claudeProbePlan } from "./probes/claude.js";
 import { codexProbePlan } from "./probes/codex.js";
 import { grokProbePlan } from "./probes/grok.js";

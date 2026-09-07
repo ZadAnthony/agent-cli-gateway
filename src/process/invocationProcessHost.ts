@@ -93,7 +93,7 @@ export class InvocationProcessHost {
   }
 }
 
-export class InvocationProcessHostError extends Error {
+class InvocationProcessHostError extends Error {
   constructor(
     readonly code: "orphan_process_unknown",
     message: string

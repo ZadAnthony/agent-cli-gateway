@@ -766,7 +766,12 @@ describe("ExecutionService", () => {
     }
   );
 
-  it("projects stored structured output through the operation allowlist", async () => {
+  it("surfaces already-sanitized stored structured output unchanged", async () => {
+    // Field allowlisting, secret redaction, and link dedup all happen once,
+    // at persist time (durableInvocation.ts / resultProjection.ts). What is
+    // stored in structuredContent is already public-shaped; the terminal
+    // read path (ExecutionService) must project it through as-is rather
+    // than re-run that sanitization pass on already-sanitized data.
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
@@ -781,9 +786,9 @@ describe("ExecutionService", () => {
           return repository.complete(job.jobId, claim.fence, "worker-output", {
             structuredContent: {
               text: "public",
-              structured: { text: "allowed", token: "SECRET", reasoning: "PRIVATE" },
-              files: [{ path: "/tmp/generated.png", mimeType: "image/png", token: "SECRET" }],
-              links: ["https://example.com/result", "https://example.com/result"]
+              structured: { text: "allowed" },
+              files: [{ path: "/tmp/generated.png", mimeType: "image/png" }],
+              links: ["https://example.com/result"]
             }
           });
         }
@@ -798,8 +803,6 @@ describe("ExecutionService", () => {
           links: ["https://example.com/result"]
         }
       });
-      expect(JSON.stringify(result)).not.toContain("SECRET");
-      expect(JSON.stringify(result)).not.toContain("PRIVATE");
     } finally {
       fixture.close();
     }

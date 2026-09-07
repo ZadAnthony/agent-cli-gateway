@@ -2,6 +2,52 @@
 
 All notable user-visible changes are recorded here.
 
+## 0.5.0 - 2026-09-07
+
+Breaking for the config file and the state file, not for the published MCP
+tools or the CLI `run` command.
+
+- Collapsed the permission surface to a single field. `access`
+  (`read_only` / `workspace_write` / `full_access`) is now the only
+  permission input `agent_run` and `agent_continue` accept. The enforcement
+  matrix, sensitivity tiers, network policy, sandbox-strength settings, and
+  tool allow/deny-list dimensions that used to sit alongside it are gone;
+  `sideEffects` (including its host-privileged-routing field) is no longer an
+  accepted config block, and a config that still sets one fails with a
+  message pointing at `providers.agy.enabled` instead.
+- Made Antigravity (`agy`) an opt-in provider. `providers.agy.enabled` now
+  defaults to `false`. A disabled `agy` is never probed by `doctor` or at
+  startup, and a request naming it returns `policy_denied` before anything
+  native runs. Enable it with
+  `{"version":2,"providers":{"agy":{"enabled":true}}}`.
+- Made provider discovery lazy and per-provider. The Gateway no longer probes
+  every provider at startup; a provider is probed the first time a request
+  names it, or when `doctor` runs. `doctor` now reports each provider's own
+  `live`/`cache`/`unknown` freshness, so one slow or unreachable provider no
+  longer forces the whole report onto a stale cached snapshot. Removed the
+  `policyDenials` summary from `doctor --json`.
+- Replaced in-place state migrations and backups with a versioned state
+  file: `<stateBaseDir>/state-v12.sqlite`. A 0.5.0 Gateway never reads or
+  rewrites an older install's state file, so upgrading a global install no
+  longer breaks a different install still pinned to an older Gateway version
+  — the failure mode behind the 0.4.0 incident. The trade-off is explicit:
+  sessions created before 0.5.0 are not visible to 0.5.0 and cannot be
+  continued with `agent_continue`; the old file is left untouched and can be
+  deleted manually. Dropped the tables nothing still read: `route_decisions`,
+  `job_events`, `job_event_receipts`, `artifacts`, `purge_audit`,
+  `policy_denial_daily`, and `schema_migrations`. Job events are no longer
+  recorded — nothing consumed them.
+- Documented the one-shot CLI `run` command as a first-class entry point
+  alongside the MCP tool surface, not a secondary path: two of the three real
+  consumers on this machine call the Gateway through `run`, not MCP.
+- Gave every provider a single driver-owned capability descriptor instead of
+  a separately maintained catalog entry, so the catalog and what a driver can
+  actually run cannot drift apart.
+- Deleted more dead paths: the legacy provider adapter layer, an unused
+  sanitizer module, an unreachable Codex exec path, an unused worker cancel
+  path, and a read-time re-sanitize step nothing needed. No behavior the
+  published tools expose changed.
+
 ## 0.4.1 - 2026-09-07
 
 - Claude results now report the model the turn actually billed, the way Grok

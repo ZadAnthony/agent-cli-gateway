@@ -12,7 +12,7 @@ import { runDoctor, doctorText } from "../src/doctor.js";
 import { JobRepository } from "../src/jobs/repository.js";
 import { GATEWAY_PACKAGE_VERSION } from "../src/jobs/runtimeRevisions.js";
 import { PolicyDenialRepository } from "../src/policy/denials.js";
-import type { CommandRunner } from "../src/providers/base.js";
+import type { CommandRunner } from "../src/process/runner.js";
 import { openFixtureStateStore } from "../src/state/testing.js";
 
 function cachedSnapshot(config: NormalizedGatewayConfig): DiscoverySnapshot {

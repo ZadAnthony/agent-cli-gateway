@@ -9,7 +9,7 @@ import { MemoryDiscoveryCache } from "./discovery/cache.js";
 import { fingerprint } from "./discovery/fingerprint.js";
 import { DiscoveryManager } from "./discovery/manager.js";
 import type { DiscoverySnapshot, NativeControlProbe } from "./discovery/types.js";
-import type { CommandRunner } from "./providers/base.js";
+import type { CommandRunner } from "./process/runner.js";
 import { driverEnforcementMatrix } from "./policy/enforcementMatrix.js";
 import { SessionStore } from "./sessions/store.js";
 import { SessionRepository } from "./sessions/repository.js";

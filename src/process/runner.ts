@@ -13,6 +13,8 @@ import { buildChildEnv } from "./env.js";
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
 const FORCE_KILL_AFTER_MS = 1_000;
 
+export type CommandRunner = (command: PreparedCommand) => Promise<CompletedProcess>;
+
 export interface RunProcessOptions {
   signal?: AbortSignal;
   authorizeSpawn?: () => Promise<boolean> | boolean;

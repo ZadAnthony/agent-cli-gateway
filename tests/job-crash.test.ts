@@ -154,9 +154,7 @@ describe("durable job crash recovery", () => {
           recordSpawnedProcess({ pid: 123, pgid: 123, executableRealpath: "/fixture/codex", startIdentity: "start-1" });
           recordProcessCloseConfirmed();
           return { ok: true, public: "done" };
-        },
-        interrupt: vi.fn(),
-        signalProcessGroup: vi.fn()
+        }
       });
 
       let jobId: string | undefined;
@@ -485,47 +483,6 @@ describe("durable job crash recovery", () => {
         state: "orphan_process_unknown",
         quarantined: true
       });
-      expect(repository.get(job.jobId)).not.toMatchObject({ state: "succeeded" });
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("keeps cancellation terminal when provider output arrives late", async () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const repository = new JobRepository(fixture.store, {
-        crashInjector: (point: JobCrashPoint) => {
-          if (point === "after_cancellation") throw new Error("crash:after_cancellation");
-        }
-      });
-      const job = canonicalJob(repository, "late-cancellation");
-      const claim = repository.claimQueued(job.jobId, "dispatcher-a");
-      let announceStarted!: () => void;
-      let releaseLateOutput!: () => void;
-      const started = new Promise<void>(resolve => { announceStarted = resolve; });
-      const lateOutput = new Promise<void>(resolve => { releaseLateOutput = resolve; });
-      const worker = new JobWorker(repository, {
-        ownerId: "worker-a",
-        execute: async ({ recordSpawnedProcess }) => {
-          recordSpawnedProcess({
-            pid: 123, pgid: 123, executableRealpath: "/fixture/codex", startIdentity: "start-1"
-          });
-          announceStarted();
-          await lateOutput;
-          return { ok: true, public: "late" };
-        },
-        interrupt: vi.fn(async () => undefined),
-        signalProcessGroup: vi.fn(async () => ({ closeConfirmed: true }))
-      });
-      const running = worker.run(job.jobId, claim.fence);
-      await started;
-      const owned = repository.get(job.jobId)!;
-      await expect(worker.cancel(job.jobId, owned.fence)).rejects.toThrow("crash:after_cancellation");
-      releaseLateOutput();
-      await running;
-
-      expect(repository.get(job.jobId)).toMatchObject({ state: "cancelled" });
       expect(repository.get(job.jobId)).not.toMatchObject({ state: "succeeded" });
     } finally {
       fixture.close();

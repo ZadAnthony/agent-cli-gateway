@@ -13,7 +13,7 @@ export interface GatewayError {
   details?: Record<string, unknown>;
 }
 
-export const GatewayErrorSchema = z.object({
+const GatewayErrorSchema = z.object({
   ok: z.literal(false),
   code: GatewayErrorCodeSchema,
   message: z.string().min(1),

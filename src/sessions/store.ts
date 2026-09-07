@@ -1,6 +1,7 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 
 import type { ProviderId } from "../types.js";
+import { workspaceIdentity } from "./nativeResume.js";
 import {
   SessionError,
   SessionService,
@@ -71,10 +72,6 @@ const DEFAULT_DRIVERS: Record<ProviderId, string> = {
   grok: "grok.headless",
   agy: "agy.headless"
 };
-
-function workspaceIdentity(cwd: string): string {
-  return `sha256:${createHash("sha256").update(cwd, "utf8").digest("hex")}`;
-}
 
 export class SessionStore {
   private readonly sessions = new Map<string, GatewaySession>();

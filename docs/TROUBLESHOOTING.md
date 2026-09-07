@@ -5,7 +5,7 @@
 Run the check from the same environment that starts your MCP client:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.1/agent-cli-gateway-0.4.1.tgz' doctor
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz' doctor
 ```
 
 For a development checkout, build it first and run its local entry point:
@@ -17,7 +17,7 @@ node /absolute/path/to/agent-cli-gateway/dist/cli.js doctor
 For machine-readable output:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.1/agent-cli-gateway-0.4.1.tgz' doctor --json
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz' doctor --json
 ```
 
 Each provider is reported independently. One missing or logged-out CLI should
@@ -30,7 +30,7 @@ separate checks.
 - Install Node.js 22.13.0 or newer.
 - Prefer the pinned GitHub Release asset `npx` MCP configuration from README.
 - For a global installation, run
-  `npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.1/agent-cli-gateway-0.4.1.tgz'`.
+  `npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz'`.
 - If installed globally, confirm the npm global bin directory is on the MCP
   client's `PATH`.
 
@@ -85,6 +85,12 @@ Check `doctor --json` for the first failed readiness stage:
 `capability_unavailable` means the requested Gateway binding cannot currently
 run. It does not mean other providers are unavailable, and the Gateway does not
 silently switch a manually selected provider.
+
+A request naming `provider: "agy"` that immediately returns `policy_denied`
+("Provider is disabled by configuration") means Antigravity is still off:
+`providers.agy.enabled` defaults to `false`. Set it to `true` in the Gateway
+config and restart before delegating to `agy`; `doctor` does not probe a
+disabled provider either.
 
 `provider_models` is a discovery helper, not a prerequisite for a normal
 request. When an invocation does not explicitly require an exact model, an
@@ -253,6 +259,18 @@ When it is present, use its fixed `executable`, argument array, and `cwd` as a
 direct-CLI handoff. The native `id` is distinct from `gatewaySessionId`. The
 array is not a shell command: any consumer that creates one is responsible for
 shell-quoting each value.
+
+## A session from before the upgrade is missing
+
+The state file is versioned by name (`state-v12.sqlite` for this release).
+There are no in-place migrations and no automatic backups: a 0.5.0 Gateway
+never reads or rewrites an older install's `state.sqlite`, so a global upgrade
+no longer breaks a different install still pinned to an older Gateway version.
+The trade-off is that sessions created before the upgrade are not visible to
+the new version and cannot be continued with `agent_continue`. Start a new
+session, or keep using the old version's binary against its own state file
+until you no longer need that session; delete the old file manually once it is
+no longer needed.
 
 ## Local state uses the wrong directory
 
