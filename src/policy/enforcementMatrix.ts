@@ -69,8 +69,6 @@ function descriptor(
       ambientConfig: options.ambientConfig,
       memory: options.memory,
       sandboxStrength: options.sandboxStrength,
-      providerLocalPersistence: "supported",
-      providerServiceNoRetention: true,
       networkDenial: Object.entries(options.network)
         .filter(([, enforcement]) => enforcement !== "unenforced")
         .map(([domain]) => domain as NetworkDomain),

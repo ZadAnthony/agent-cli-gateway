@@ -11,7 +11,6 @@ export const GatewayErrorCodeSchema = z.enum([
   "host_privilege_acknowledgement_required",
   "persistence_required",
   "ephemeral_containment_unavailable",
-  "provider_persistence_unavailable",
   "idempotency_conflict",
   "provider_busy",
   "orphan_process_unknown",

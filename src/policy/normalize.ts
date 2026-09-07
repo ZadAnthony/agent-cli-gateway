@@ -17,7 +17,6 @@ const NetworkPolicyInputSchema = z.object({
 }).strict();
 
 const ExecutionPolicyInputSchema = z.object({
-  sensitivity: z.enum(["public", "internal", "sensitive", "restricted"]).optional(),
   continuationIntent: z.boolean().optional(),
   context: z.object({
     mode: z.enum(["task_only", "scoped", "handoff", "auto"]).optional(),
@@ -34,18 +33,12 @@ const ExecutionPolicyInputSchema = z.object({
   sideEffectPolicy: z.enum(["read_only", "allow_workspace", "allow_external"]).optional(),
   nativePermissions: z.literal("full_access").optional(),
   gatewayPersistenceMode: z.enum(["auto", "ephemeral", "durable"]).optional(),
-  inputMaterialization: z.enum(["snapshot", "reference"]).optional(),
-  providerLocalPersistencePolicy: z.enum(["native", "suppress_if_supported", "require_suppressed"]).optional(),
-  providerServiceRetentionPolicy: z.enum(["accept_provider_terms", "require_no_retention"]).optional(),
-  acknowledgeSensitiveStorage: z.boolean().optional(),
-  acknowledgeProviderServiceRetention: z.boolean().optional(),
   riskAcknowledgement: z.literal("host_privileged_native_memory").optional(),
   requiresDurablePersistence: z.boolean().optional(),
   network: NetworkPolicyInputSchema.optional()
 }).strict();
 
 const NormalizedExecutionPolicyShapeSchema = z.object({
-  sensitivity: z.enum(["public", "internal", "sensitive", "restricted"]),
   continuationIntent: z.boolean(),
   context: z.object({
     mode: z.enum(["task_only", "scoped", "handoff", "auto"]),
@@ -63,11 +56,6 @@ const NormalizedExecutionPolicyShapeSchema = z.object({
   nativePermissions: z.literal("full_access").optional(),
   gatewayPersistenceMode: z.enum(["auto", "ephemeral", "durable"]),
   gatewayPersistence: z.enum(["ephemeral", "durable"]),
-  inputMaterialization: z.enum(["snapshot", "reference"]),
-  providerLocalPersistencePolicy: z.enum(["native", "suppress_if_supported", "require_suppressed"]),
-  providerServiceRetentionPolicy: z.enum(["accept_provider_terms", "require_no_retention"]),
-  acknowledgeSensitiveStorage: z.boolean(),
-  acknowledgeProviderServiceRetention: z.boolean(),
   riskAcknowledgement: z.literal("host_privileged_native_memory").optional(),
   requiresDurablePersistence: z.boolean(),
   network: z.object({
@@ -96,31 +84,6 @@ const defaultNetworkPolicy: NetworkPolicy = {
   agentToolEgress: "allow"
 };
 
-function defaultsForSensitivity(sensitivity: NormalizedExecutionPolicy["sensitivity"]): Pick<NormalizedExecutionPolicy, "gatewayPersistence" | "inputMaterialization" | "providerLocalPersistencePolicy" | "providerServiceRetentionPolicy"> {
-  if (sensitivity === "sensitive") {
-    return {
-      gatewayPersistence: "ephemeral",
-      inputMaterialization: "reference",
-      providerLocalPersistencePolicy: "suppress_if_supported",
-      providerServiceRetentionPolicy: "accept_provider_terms"
-    };
-  }
-  if (sensitivity === "restricted") {
-    return {
-      gatewayPersistence: "ephemeral",
-      inputMaterialization: "reference",
-      providerLocalPersistencePolicy: "require_suppressed",
-      providerServiceRetentionPolicy: "require_no_retention"
-    };
-  }
-  return {
-    gatewayPersistence: "durable",
-    inputMaterialization: "snapshot",
-    providerLocalPersistencePolicy: "native",
-    providerServiceRetentionPolicy: "accept_provider_terms"
-  };
-}
-
 function defaultMemory(candidate: PolicyCandidate): NormalizedExecutionPolicy["memory"] {
   if (candidate.provider === "agy") return "native";
   return candidate.continuation ? "session_only" : "disabled";
@@ -137,31 +100,20 @@ export function normalizeExecutionPolicy(
   candidate: PolicyCandidate = { provider: "codex" }
 ): NormalizedExecutionPolicy {
   const parsed = ExecutionPolicyInputSchema.parse(input);
-  const sensitivity = parsed.sensitivity ?? candidate.sensitivity ?? "internal";
   const continuationIntent = parsed.continuationIntent ?? candidate.continuation ?? false;
-  const defaults = defaultsForSensitivity(sensitivity);
-  const sensitiveAutomatic = sensitivity === "sensitive" || sensitivity === "restricted";
   const gatewayPersistenceMode = parsed.gatewayPersistenceMode ?? "auto";
-  const gatewayPersistence = gatewayPersistenceMode === "auto"
-    ? defaults.gatewayPersistence
-    : gatewayPersistenceMode;
+  const gatewayPersistence = gatewayPersistenceMode === "auto" ? "durable" : gatewayPersistenceMode;
   const network: NetworkPolicy = { ...defaultNetworkPolicy, ...parsed.network };
-  if (sensitiveAutomatic) {
-    network.agentToolEgress = "deny";
-  }
 
   return {
-    sensitivity,
     continuationIntent,
     context: {
       mode: parsed.context?.mode ?? "auto",
       budgetBytes: parsed.context?.budgetBytes ?? 262_144
     },
     workspaceScope: parsed.workspaceScope ?? "workspace",
-    ambientConfig: sensitiveAutomatic
-      ? parsed.ambientConfig === "isolated" ? "isolated" : "minimal"
-      : parsed.ambientConfig ?? "native",
-    memory: sensitiveAutomatic ? "disabled" : parsed.memory ?? defaultMemory({ ...candidate, continuation: continuationIntent }),
+    ambientConfig: parsed.ambientConfig ?? "native",
+    memory: parsed.memory ?? defaultMemory({ ...candidate, continuation: continuationIntent }),
     toolAllowlist: [...(parsed.toolAllowlist ?? [])],
     toolDenylist: [...(parsed.toolDenylist ?? [])],
     requiredSandboxStrength: parsed.requiredSandboxStrength ?? "none",
@@ -171,11 +123,6 @@ export function normalizeExecutionPolicy(
     ...(parsed.nativePermissions === "full_access" ? { nativePermissions: "full_access" as const } : {}),
     gatewayPersistenceMode,
     gatewayPersistence,
-    inputMaterialization: parsed.inputMaterialization ?? defaults.inputMaterialization,
-    providerLocalPersistencePolicy: parsed.providerLocalPersistencePolicy ?? defaults.providerLocalPersistencePolicy,
-    providerServiceRetentionPolicy: parsed.providerServiceRetentionPolicy ?? defaults.providerServiceRetentionPolicy,
-    acknowledgeSensitiveStorage: parsed.acknowledgeSensitiveStorage ?? false,
-    acknowledgeProviderServiceRetention: parsed.acknowledgeProviderServiceRetention ?? false,
     riskAcknowledgement: parsed.riskAcknowledgement,
     requiresDurablePersistence: parsed.requiresDurablePersistence ?? false,
     network

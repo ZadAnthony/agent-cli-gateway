@@ -1,4 +1,4 @@
-export const CURRENT_SCHEMA_VERSION = 10;
+export const CURRENT_SCHEMA_VERSION = 11;
 
 export const V1_SCHEMA_SQL = `
 CREATE TABLE schema_migrations(

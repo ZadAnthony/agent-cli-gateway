@@ -27,7 +27,6 @@ function claudeSession(overrides: Partial<CreatePersistentSessionInput> = {}): C
     policyRevision: "policy-v1",
     providerFingerprint: FINGERPRINT,
     origin: "gateway_created",
-    sensitivity: "internal",
     ...overrides
   };
 }
@@ -54,7 +53,6 @@ function codexSession(overrides: Partial<CreatePersistentSessionInput> = {}): Cr
     providerFingerprint: FINGERPRINT,
     contextManifestId: "context-v1",
     origin: "gateway_created",
-    sensitivity: "internal",
     ...overrides
   };
 }
@@ -134,26 +132,6 @@ describe("SessionRepository", () => {
       expect(repository.list({ provider: "claude", limit: 1 }).map(session => session.gatewaySessionId))
         .toEqual(["list-claude-z"]);
       expect(() => repository.list({ limit: 0 })).toThrow(RangeError);
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("rejects sensitive/restricted sessions before writing a row", () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const service = new SessionService(new SessionRepository(fixture.store));
-      for (const sensitivity of ["sensitive", "restricted"] as const) {
-        expect(() => service.create(claudeSession({
-          gatewaySessionId: `gated-${sensitivity}`,
-          sensitivity,
-          acknowledgeSensitiveStorage: true
-        } as Partial<CreatePersistentSessionInput>))).toThrowError(expect.objectContaining({
-          code: "capability_gated",
-          details: { reason: "sensitive_execution_gated" }
-        }));
-      }
-      expect(inspectStateRows(fixture.databasePath, "sessions")).toEqual([]);
     } finally {
       fixture.close();
     }

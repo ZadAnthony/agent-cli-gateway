@@ -24,7 +24,6 @@ function session(overrides: Partial<CreatePersistentSessionInput> = {}): CreateP
     policyRevision: "policy-v1",
     providerFingerprint: FINGERPRINT,
     origin: "known_native",
-    sensitivity: "public",
     ...overrides
   };
 }

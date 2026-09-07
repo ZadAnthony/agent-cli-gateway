@@ -46,7 +46,6 @@ function operation(suffix: string, overrides: Record<string, unknown> = {}) {
       argumentDigest: `sha256:${suffix}`
     },
     requestHash: `sha256:request-${suffix}`,
-    sensitivity: "internal" as const,
     payload: { prompt: suffix },
     ...overrides
   };

@@ -340,8 +340,8 @@ describe("MCP unified execution surface", () => {
       expect(driverPreparations).toBe(3);
       expect(providerExecutions).toBe(3);
       driftDiscoveryEvidence = false;
-      // Persistence and sensitivity are not caller-selectable: the facade
-      // rejects them as unknown input before any job exists.
+      // Persistence is not caller-selectable: the facade rejects a policy
+      // object as unknown input before any job exists.
       const retiredPolicy = await client.callTool({
         name: "agent_run",
         arguments: {
@@ -526,7 +526,6 @@ describe("MCP unified execution surface", () => {
         policyRevision: "fixture-policy",
         providerFingerprint: "fixture-agy-descriptor",
         contextManifestId: "fixture-context",
-        sensitivity: "internal",
         origin: "known_native"
       });
       await Promise.all([runtime.server.connect(serverTransport), client.connect(clientTransport)]);

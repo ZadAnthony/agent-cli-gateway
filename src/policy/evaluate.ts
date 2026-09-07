@@ -40,14 +40,6 @@ export function hostPrivilegePolicyPatch(
   return { riskAcknowledgement: "host_privileged_native_memory" };
 }
 
-export const sensitiveExecutionGateReason = "sensitive_execution_gated";
-
-export function isSensitiveExecutionGated(
-  policy: Pick<NormalizedExecutionPolicy, "sensitivity">
-): boolean {
-  return policy.sensitivity === "sensitive" || policy.sensitivity === "restricted";
-}
-
 function enforcementForSandbox(value: NormalizedExecutionPolicy["requiredSandboxStrength"]): EnforcementClass {
   if (value === "os_enforced") return "os_sandbox";
   if (value === "provider_policy") return "provider_policy";
@@ -107,8 +99,6 @@ function denied(policy: NormalizedExecutionPolicy, descriptor: DriverPolicyDescr
     }
   }
   if (policy.sideEffect === "external_write" && policy.sideEffectPolicy !== "allow_external") return true;
-  if (policy.providerLocalPersistencePolicy === "require_suppressed" && descriptor.supports.providerLocalPersistence !== "supported") return true;
-  if (policy.providerServiceRetentionPolicy === "require_no_retention" && !descriptor.supports.providerServiceNoRetention) return true;
   return networkDomains.some(domain => policy.network[domain] === "deny" && (
     !descriptor.supports.networkDenial.includes(domain) ||
     !meetsRequestedBoundary(descriptor.supports.networkEnforcement[domain] ?? "unenforced", policy.requiredSandboxStrength)
@@ -121,9 +111,6 @@ export function evaluateDriverPolicy(
 ): PolicyEvaluation {
   const enforcement = reportFor(descriptor, policy);
   const warnings: ProviderWarning[] = [];
-  if (isSensitiveExecutionGated(policy)) {
-    return { eligible: false, code: "capability_gated", effective: policy, enforcement, warnings };
-  }
   if (denied(policy, descriptor)) {
     return { eligible: false, code: "policy_denied", effective: policy, enforcement, warnings };
   }
@@ -132,12 +119,6 @@ export function evaluateDriverPolicy(
   }
   if (descriptor.hostPrivileged && policy.riskAcknowledgement !== "host_privileged_native_memory") {
     return { eligible: false, code: "host_privilege_acknowledgement_required", effective: policy, enforcement, warnings };
-  }
-  if (policy.providerLocalPersistencePolicy === "suppress_if_supported" && descriptor.supports.providerLocalPersistence !== "supported") {
-    warnings.push({
-      code: "provider_persistence_suppression_unavailable",
-      message: `${descriptor.driverId} cannot prove provider-local persistence suppression.`
-    });
   }
   return { eligible: true, effective: policy, enforcement, warnings };
 }

@@ -129,17 +129,6 @@ export function checkEligibility(
   candidate: ExecutionCandidate,
   input: EligibilityInput
 ): EligibilityRejection | undefined {
-  if (input.policy.sensitivity === "sensitive" || input.policy.sensitivity === "restricted") {
-    const policy = evaluateDriverPolicy(candidate.policyDescriptor, input.policy);
-    if (!policy.eligible) {
-      return reject(
-        candidate,
-        policy.code ?? "policy_denied",
-        driverPolicyReason(policy.code),
-        `Driver policy rejected ${candidate.driverId}.`
-      );
-    }
-  }
   if (candidate.availability !== "available") {
     return reject(
       candidate,

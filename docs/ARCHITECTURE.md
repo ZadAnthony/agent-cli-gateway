@@ -203,7 +203,7 @@ Availability and admission: `binary_not_found`, `authentication_required`,
 
 Policy: `policy_denied`, `host_privilege_acknowledgement_required`,
 `persistence_required`, `ephemeral_containment_unavailable`,
-`provider_persistence_unavailable`, `unsupported_field`.
+`unsupported_field`.
 
 Execution and lifecycle: `provider_failure`, `provider_exit`, `spawn_failed`,
 `provider_busy`, `timeout`, `cancelled`, `orphan_process_unknown`,

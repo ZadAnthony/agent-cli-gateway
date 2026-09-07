@@ -10,7 +10,6 @@ function publicJob(repository: JobRepository, suffix: string) {
     jobId: `job-${suffix}`,
     operationSpec: { version: 2, payloadId: `payload-${suffix}` },
     requestHash: `request-${suffix}`,
-    sensitivity: "internal",
     payload: { fixture: suffix }
   });
 }
@@ -131,30 +130,6 @@ describe("EventRepository", () => {
       const page = events.list({ jobId: job.jobId, afterSequence: 0, limit: 99 });
       expect(page.events).toHaveLength(2);
       expect(page.nextCursor).toBe(page.events.at(-1)?.sequence);
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("gates sensitive event append/list before creating or returning rows", () => {
-    const fixture = openFixtureStateStore();
-    try {
-      fixture.store.transaction(transaction => transaction.createIdempotentJob({
-        jobId: "job-sensitive-event",
-        operationSpec: { version: 1 },
-        requestHash: "sensitive-event-hash",
-        payload: { secret: "never-surface" },
-        sensitivity: "sensitive"
-      }));
-      const events = new EventRepository(fixture.store);
-      expect(() => events.append({
-        jobId: "job-sensitive-event",
-        kind: "status",
-        payload: { status: "running" }
-      })).toThrowError(expect.objectContaining({ code: "capability_gated" }));
-      expect(() => events.list({ jobId: "job-sensitive-event", afterSequence: 0, limit: 10 }))
-        .toThrowError(expect.objectContaining({ code: "capability_gated" }));
-      expect(inspectStateRows(fixture.databasePath, "job_events")).toEqual([]);
     } finally {
       fixture.close();
     }

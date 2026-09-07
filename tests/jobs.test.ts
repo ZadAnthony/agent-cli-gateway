@@ -56,7 +56,6 @@ function createPublicJob(repository: JobRepository) {
       argumentDigest: "fixture-arguments"
     },
     requestHash: "fixture-request",
-    sensitivity: "public",
     payload: { toolName: "codex_exec", arguments: { prompt: "fixture" } }
   });
 }
@@ -91,7 +90,6 @@ function createSessionBoundJob(repository: JobRepository, gatewaySessionId: stri
       argumentDigest: "fixture-arguments"
     },
     requestHash: "fixture-native-resume-request",
-    sensitivity: "public",
     payload: {
       toolName: "codex_exec",
       arguments: { prompt: "fixture" },
@@ -246,8 +244,7 @@ describe("durable job tools", () => {
         executionAccessProfile: {},
         policyRevision: "fixture-policy",
         providerFingerprint: "fixture-fingerprint",
-        origin: "gateway_created",
-        sensitivity: "public"
+        origin: "gateway_created"
       });
       const job = createSessionBoundJob(repository, persisted.gatewaySessionId, cwd);
       const dispatch = repository.claimQueued(job.jobId, "dispatcher-native-resume");

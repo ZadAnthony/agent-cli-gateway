@@ -167,7 +167,6 @@ export interface CodexAppServerTurnInput {
     readonly action: "fresh" | "resume" | "continue" | "fork";
     readonly verifiedNativeThreadId?: string;
   };
-  readonly ephemeral: boolean;
 }
 
 export interface CodexAppServerTurnContext {
@@ -371,12 +370,7 @@ function bindExperimentalParams(
   readonly warnings: readonly ProviderWarning[];
   readonly threadBinding?: ThreadBinding;
 } {
-  const warnings: ProviderWarning[] = policy.providerLocalPersistencePolicy === "suppress_if_supported"
-    ? [{
-        code: "provider_persistence_suppression_unavailable",
-        message: "codex.app_server has no exact persistence-suppression evidence for the active fingerprint."
-      }]
-    : [];
+  const warnings: ProviderWarning[] = [];
   if (method === "account/read" || method === "model/list") {
     return deepFreeze({ params: raw, warnings });
   }
@@ -987,14 +981,8 @@ export function createCodexAppServerTurnExecutor(
       if (input.modelPolicy === "exact" && !input.requestedModel) {
         return fail("model_binding_unverifiable", "Codex exact app-server turn has no requested model");
       }
-      if (typeof input.ephemeral !== "boolean") {
-        return fail("protocol_incompatible", "Codex app-server ephemeral policy is invalid");
-      }
-      if (input.ephemeral && (input.session.action !== "fresh" || !profile.core.ephemeralFresh)) {
-        return fail("provider_persistence_unavailable", "Codex app-server profile cannot suppress this thread's local persistence");
-      }
       if (isFork && (
-        input.ephemeral || input.sandbox.mode !== "read_only" || input.sandbox.networkAccess ||
+        input.sandbox.mode !== "read_only" || input.sandbox.networkAccess ||
         input.structuredSchema !== undefined || (input.images?.length ?? 0) > 0 || input.webSearch === true
       )) {
         return fail("protocol_incompatible", "Codex app-server fork may only use the durable read-only thread contract");
@@ -1181,7 +1169,7 @@ export function createCodexAppServerTurnExecutor(
           );
           if (frame.kind === "thread_started") {
             observeThread(frame.nativeSessionId);
-            if (!input.ephemeral) retainEvent(frame.event);
+            retainEvent(frame.event);
           } else if (frame.kind === "turn_started") {
             observeThread(frame.threadId);
             observeTurn(frame.turnId);
@@ -1234,7 +1222,7 @@ export function createCodexAppServerTurnExecutor(
         };
         const threadParams = threadMethod === "thread/start"
           ? {
-              ephemeral: input.ephemeral,
+              ephemeral: false,
               ...threadPolicy
             }
           : threadMethod === "thread/resume"
@@ -1255,7 +1243,7 @@ export function createCodexAppServerTurnExecutor(
         if (notificationFailure) throw notificationFailure;
         verifyCodexThreadBinding(threadMethod, threadValue, {
           cwd: context.cwd,
-          ephemeral: input.ephemeral,
+          ephemeral: false,
           sandbox: sandbox.threadBinding
         });
         const threadResult = normalizeCodexAppServerResult(threadMethod, threadValue);
@@ -1337,7 +1325,7 @@ export function createCodexAppServerTurnExecutor(
           text: normalized.text!,
           ...(normalized.structured === undefined ? {} : { structured: normalized.structured }),
           actualModel: actualModel!,
-          ...(input.ephemeral ? {} : { nativeSessionId: expectedThreadId }),
+          nativeSessionId: expectedThreadId,
           events: [...events],
           warnings: additiveNotificationObserved
             ? [{

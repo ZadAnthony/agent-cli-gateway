@@ -328,10 +328,10 @@ function validateDescriptor(descriptor: DriverDescriptor): void {
   exactKeys(descriptor.model, ["nativeFallbackControl", "actualModelVerification"], "model");
   exactKeys(descriptor.access, ["provider", "driverId", "hostPrivileged", "supports"], "access", ["provider", "driverId", "supports"]);
   exactKeys(descriptor.access.supports, [
-    "workspaceScope", "ambientConfig", "memory", "sandboxStrength", "providerLocalPersistence",
-    "providerServiceNoRetention", "networkDenial", "networkEnforcement", "toolPolicy", "knownTools", "writableRoots"
+    "workspaceScope", "ambientConfig", "memory", "sandboxStrength",
+    "networkDenial", "networkEnforcement", "toolPolicy", "knownTools", "writableRoots"
   ], "access.supports", [
-    "ambientConfig", "memory", "sandboxStrength", "providerLocalPersistence", "providerServiceNoRetention",
+    "ambientConfig", "memory", "sandboxStrength",
     "networkDenial", "networkEnforcement", "toolPolicy", "knownTools", "writableRoots"
   ]);
   exactKeys(descriptor.sessions, ["callerSuppliedId", "gatewayCreated", "nativeIdCapture", "fork"], "sessions");
@@ -358,8 +358,6 @@ function validateDescriptor(descriptor: DriverDescriptor): void {
   enumArray(supports.ambientConfig, ["isolated", "minimal", "native"], "access.supports.ambientConfig");
   enumArray(supports.memory, ["disabled", "session_only", "native"], "access.supports.memory");
   enumArray(supports.sandboxStrength, ["none", "provider_policy", "os_enforced"], "access.supports.sandboxStrength");
-  enumValue(supports.providerLocalPersistence, ["supported", "unavailable"], "access.supports.providerLocalPersistence");
-  if (typeof supports.providerServiceNoRetention !== "boolean") invalid("access.supports.providerServiceNoRetention is invalid");
   enumArray(supports.networkDenial, ["gatewayDiscoveryEgress", "providerControlEgress", "modelEgress", "agentToolEgress"], "access.supports.networkDenial");
   exactKeys(
     supports.networkEnforcement,

@@ -67,7 +67,6 @@ export interface CreateJobInput {
   requestHash: string;
   idempotencyKey?: string;
   payload?: unknown;
-  sensitivity?: string;
   createdAt?: string;
 }
 
@@ -385,9 +384,9 @@ class StateTransactionImpl implements StateTransaction {
     );
     if (input.payload !== undefined) {
       this.database.prepare(`
-        INSERT INTO job_payloads(payload_id, job_id, payload_json, sensitivity, created_at)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(randomUUID(), jobId, encodeJson(input.payload), input.sensitivity ?? "internal", this.routeTransactionNow);
+        INSERT INTO job_payloads(payload_id, job_id, payload_json, created_at)
+        VALUES (?, ?, ?, ?)
+      `).run(randomUUID(), jobId, encodeJson(input.payload), this.routeTransactionNow);
     }
     if (input.idempotencyKey) {
       requireInputToken(input.idempotencyKey, "idempotencyKey");

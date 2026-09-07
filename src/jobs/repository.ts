@@ -20,7 +20,6 @@ import {
   type JobLeaseClaim,
   type JobLockRecord,
   type JobLockRequest,
-  type JobSensitivity,
   type JobState,
   type ProcessIdentity,
   type StoredExecutionEnvelope
@@ -158,12 +157,6 @@ function processIsConfirmedAbsent(target: number): boolean {
   }
 }
 
-function assertAllowedSensitivity(sensitivity: JobSensitivity): void {
-  if (sensitivity === "sensitive" || sensitivity === "restricted") {
-    throw new JobError("capability_gated", "capability_gated", { reason: "sensitive_execution_gated" });
-  }
-}
-
 function validateDuration(value: number, name: string): number {
   if (!Number.isInteger(value) || value <= 0 || value > 60_000) throw new RangeError(`invalid ${name}`);
   return value;
@@ -190,19 +183,17 @@ export class JobRepository {
   }
 
   create(input: DurableJobRequest): DurableJobRecord {
-    assertAllowedSensitivity(input.sensitivity);
     this.crashInjector?.("before_job_commit", input.jobId);
     const job = this.store[JOB_STATE_ACCESS](({ database, transaction, nowIso }) => {
       const created = transaction.createIdempotentJob({
         ...(input.jobId ? { jobId: input.jobId } : {}),
         operationSpec: input.operationSpec,
-        requestHash: input.requestHash,
-        sensitivity: input.sensitivity
+        requestHash: input.requestHash
       });
       database.prepare(`
-        INSERT INTO job_payloads(payload_id, job_id, payload_json, sensitivity, created_at)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(this.payloadId(input), created.jobId, this.payloadEnvelope(input), input.sensitivity, nowIso);
+        INSERT INTO job_payloads(payload_id, job_id, payload_json, created_at)
+        VALUES (?, ?, ?, ?)
+      `).run(this.payloadId(input), created.jobId, this.payloadEnvelope(input), nowIso);
       database.prepare("UPDATE jobs SET dispatch_intent_at = ?, updated_at = ? WHERE job_id = ?")
         .run(nowIso, nowIso, created.jobId);
       this.crashInjector?.("at_job_commit", created.jobId);
@@ -213,7 +204,6 @@ export class JobRepository {
   }
 
   createIdempotent(input: DurableJobRequest, key: string, requestHash: string): DurableJobRecord {
-    assertAllowedSensitivity(input.sensitivity);
     if (!TOKEN.test(key)) throw new JobError("idempotency_conflict", "invalid idempotency key");
     this.crashInjector?.("before_job_commit", input.jobId);
     let createdNow = false;
@@ -224,8 +214,7 @@ export class JobRepository {
           ...(input.jobId ? { jobId: input.jobId } : {}),
           operationSpec: input.operationSpec,
           requestHash,
-          idempotencyKey: key,
-          sensitivity: input.sensitivity
+          idempotencyKey: key
         });
       } catch (error) {
         if (error instanceof StateStoreError && error.code === "idempotency_conflict") {
@@ -236,9 +225,9 @@ export class JobRepository {
       createdNow = created.created;
       if (created.created) {
         database.prepare(`
-          INSERT INTO job_payloads(payload_id, job_id, payload_json, sensitivity, created_at)
-          VALUES (?, ?, ?, ?, ?)
-        `).run(this.payloadId(input), created.jobId, this.payloadEnvelope(input), input.sensitivity, nowIso);
+          INSERT INTO job_payloads(payload_id, job_id, payload_json, created_at)
+          VALUES (?, ?, ?, ?)
+        `).run(this.payloadId(input), created.jobId, this.payloadEnvelope(input), nowIso);
         database.prepare("UPDATE jobs SET dispatch_intent_at = ?, updated_at = ? WHERE job_id = ?")
           .run(nowIso, nowIso, created.jobId);
         this.crashInjector?.("at_job_commit", created.jobId);
@@ -250,7 +239,6 @@ export class JobRepository {
   }
 
   createBound(input: BoundDurableJobRequest): DurableJobRecord {
-    assertAllowedSensitivity(input.job.sensitivity);
     this.crashInjector?.("before_job_commit", input.job.jobId);
     let createdNow = false;
     const job = this.store[JOB_STATE_ACCESS](({ database, transaction, nowIso }) => {
@@ -262,8 +250,7 @@ export class JobRepository {
           job: {
             ...(input.job.jobId ? { jobId: input.job.jobId } : {}),
             operationSpec: input.job.operationSpec,
-            idempotencyKey: input.job.idempotencyKey,
-            sensitivity: input.job.sensitivity
+            idempotencyKey: input.job.idempotencyKey
           }
         });
       } catch (error) {
@@ -275,9 +262,9 @@ export class JobRepository {
       createdNow = bound.job.created;
       if (bound.job.created) {
         database.prepare(`
-          INSERT INTO job_payloads(payload_id, job_id, payload_json, sensitivity, created_at)
-          VALUES (?, ?, ?, ?, ?)
-        `).run(this.payloadId(input.job), bound.job.jobId, this.payloadEnvelope(input.job), input.job.sensitivity, nowIso);
+          INSERT INTO job_payloads(payload_id, job_id, payload_json, created_at)
+          VALUES (?, ?, ?, ?)
+        `).run(this.payloadId(input.job), bound.job.jobId, this.payloadEnvelope(input.job), nowIso);
         database.prepare("UPDATE jobs SET dispatch_intent_at = ?, updated_at = ? WHERE job_id = ?")
           .run(nowIso, nowIso, bound.job.jobId);
         this.crashInjector?.("at_job_commit", bound.job.jobId);

@@ -476,34 +476,6 @@ describe("ExecutionService", () => {
     }
   });
 
-  it.each(["sensitive", "restricted"] as const)("gates %s before binding or durable side effects", sensitivity => {
-    const fixture = openFixtureStateStore();
-    try {
-      const routingSpy = vi.fn(bindingFacts);
-      const service = new ExecutionService({
-        repository: new JobRepository(fixture.store),
-        bindingRevision: "router-task17",
-        bindingFacts: routingSpy,
-        driverBinding
-      });
-      expect(() => service.createJob(request("auto", {
-        policy: normalizeExecutionPolicy({
-          sensitivity,
-          gatewayPersistenceMode: "durable",
-          acknowledgeSensitiveStorage: true,
-          acknowledgeProviderServiceRetention: true
-        }, { provider: "codex" })
-      }))).toThrowError(expect.objectContaining({ code: "capability_gated" }));
-      expect(routingSpy).not.toHaveBeenCalled();
-      for (const table of ["route_decisions", "jobs", "job_payloads", "idempotency_keys"]) {
-        expect(inspectStateRows(fixture.databasePath, table)).toEqual([]);
-      }
-      expect(inspectStateRows(fixture.databasePath, "policy_denial_daily")).toEqual([]);
-    } finally {
-      fixture.close();
-    }
-  });
-
   it("keeps local denial observability fail-open and free of invocation content", () => {
     const fixture = openFixtureStateStore();
     try {

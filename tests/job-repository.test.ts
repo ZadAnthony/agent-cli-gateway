@@ -25,7 +25,6 @@ function operation(suffix = "1", overrides: Record<string, unknown> = {}) {
   return {
     operationSpec,
     requestHash: `sha256:request-${suffix}`,
-    sensitivity: "internal",
     payload: { prompt: "payload-only secret" },
     locks: [
       { type: "provider", key: "codex" },
@@ -406,24 +405,6 @@ describe("JobRepository durable state machine", () => {
     }
   );
 
-  it.each(["sensitive", "restricted"] as const)(
-    "gates %s before every durable write",
-    sensitivity => {
-      const fixture = openFixtureStateStore();
-      try {
-        const repository = new JobRepository(fixture.store);
-        expect(() => repository.create(operation("gated", { sensitivity }))).toThrowError(
-          expect.objectContaining({ code: "capability_gated", details: { reason: "sensitive_execution_gated" } })
-        );
-        for (const table of ["jobs", "job_payloads", "job_events", "artifacts", "resource_locks"]) {
-          expect(inspectStateRows(fixture.databasePath, table)).toEqual([]);
-        }
-      } finally {
-        fixture.close();
-      }
-    }
-  );
-
   it("returns the original job for the same idempotency key/hash and rejects a conflict", () => {
     const fixture = openFixtureStateStore();
     try {
@@ -792,11 +773,11 @@ describe("JobRepository durable state machine", () => {
     }
   });
 
-  it("completes public/internal durable jobs without mutating retained legacy purge tables", async () => {
+  it("completes durable jobs without mutating retained legacy purge tables", async () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const job = repository.create(operation("public", { sensitivity: "public" }));
+      const job = repository.create(operation("public"));
       const claim = repository.claimQueued(job.jobId, "dispatcher-a");
       repository.exchangeForWorkerLease(job.jobId, claim.fence, "worker-a");
       repository.acquireLocks(job.jobId, claim.fence, "worker-a", operation().locks);

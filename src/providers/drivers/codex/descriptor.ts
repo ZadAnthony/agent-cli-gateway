@@ -44,7 +44,6 @@ export interface CodexAppServerProtocolProfile {
   readonly core: {
     readonly freshTextTurn: true;
     readonly resumeContinue: true;
-    readonly ephemeralFresh: true;
   };
   readonly wire: {
     readonly readOnly: {
@@ -86,7 +85,7 @@ export const STRICT_CODEX_APP_SERVER_01425: CodexAppServerProtocolProfile = deep
     acceptedEvidenceRequired: true
   },
   rpc: { methods: CODEX_APP_SERVER_METHODS, publicNotifications: CODEX_PUBLIC_NOTIFICATIONS },
-  core: { freshTextTurn: true, resumeContinue: true, ephemeralFresh: true },
+  core: { freshTextTurn: true, resumeContinue: true },
   wire: {
     readOnly: { threadSandbox: "readOnly", turnPolicyType: "readOnly", includeNetworkAccess: false },
     structuredOutput: null,
@@ -113,7 +112,7 @@ export const COMPAT_CODEX_APP_SERVER_0146: CodexAppServerProtocolProfile = deepF
     acceptedEvidenceRequired: false
   },
   rpc: { methods: CODEX_APP_SERVER_METHODS, publicNotifications: CODEX_PUBLIC_NOTIFICATIONS },
-  core: { freshTextTurn: true, resumeContinue: true, ephemeralFresh: true },
+  core: { freshTextTurn: true, resumeContinue: true },
   wire: {
     readOnly: { threadSandbox: "read-only", turnPolicyType: "readOnly", includeNetworkAccess: true },
     structuredOutput: { turnField: "outputSchema" },
@@ -309,8 +308,6 @@ function appServerAccess(): DriverDescriptor["access"] {
       ambientConfig: ["isolated", "minimal", "native"],
       memory: ["disabled", "session_only", "native"],
       sandboxStrength: ["none"],
-      providerLocalPersistence: "unavailable",
-      providerServiceNoRetention: false,
       networkDenial: ["gatewayDiscoveryEgress"],
       networkEnforcement: { gatewayDiscoveryEgress: "gateway_enforced" },
       toolPolicy: "provider_policy",

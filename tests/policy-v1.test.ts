@@ -18,8 +18,6 @@ const agyDescriptor = (): DriverPolicyDescriptor => ({
     ambientConfig: ["native"],
     memory: ["native"],
     sandboxStrength: ["none"],
-    providerLocalPersistence: "unavailable",
-    providerServiceNoRetention: false,
     networkDenial: [],
     networkEnforcement: {},
     toolPolicy: "unenforced",
@@ -37,8 +35,6 @@ function verifiedDescriptor(overrides: Partial<DriverPolicyDescriptor["supports"
       ambientConfig: ["isolated", "minimal", "native"],
       memory: ["disabled", "session_only", "native"],
       sandboxStrength: ["none", "provider_policy", "os_enforced"],
-      providerLocalPersistence: "supported",
-      providerServiceNoRetention: true,
       networkDenial: [...networkDomains],
       networkEnforcement: Object.fromEntries(networkDomains.map(domain => [domain, "provider_policy"])),
       toolPolicy: "provider_policy",
@@ -50,26 +46,6 @@ function verifiedDescriptor(overrides: Partial<DriverPolicyDescriptor["supports"
 }
 
 describe("v1 driver policy evaluation", () => {
-  it.each([
-    ["sensitive", "auto"],
-    ["sensitive", "ephemeral"],
-    ["sensitive", "durable"],
-    ["restricted", "auto"],
-    ["restricted", "ephemeral"],
-    ["restricted", "durable"]
-  ] as const)("gates %s execution with %s persistence even when acknowledged", (sensitivity, gatewayPersistenceMode) => {
-    const result = evaluateDriverPolicy(verifiedDescriptor(), normalizeExecutionPolicy({
-      sensitivity,
-      gatewayPersistenceMode,
-      acknowledgeSensitiveStorage: true,
-      acknowledgeProviderServiceRetention: true,
-      providerLocalPersistencePolicy: "native",
-      providerServiceRetentionPolicy: "accept_provider_terms"
-    }, { provider: "codex" }));
-
-    expect(result).toMatchObject({ eligible: false, code: "capability_gated" });
-  });
-
   it("uses candidate-specific defaults for fresh and continuation operations", () => {
     expect(normalizeExecutionPolicy({}, { provider: "codex", continuation: false })).toMatchObject({ memory: "disabled" });
     expect(normalizeExecutionPolicy({}, { provider: "grok", continuation: true })).toMatchObject({ memory: "session_only" });
@@ -136,23 +112,9 @@ describe("v1 driver policy evaluation", () => {
     const policy = normalizeExecutionPolicy({
       gatewayPersistenceMode: "durable",
       network: { agentToolEgress: "deny" }
-    }, { provider: "codex", continuation: false, sensitivity: "sensitive" });
+    }, { provider: "codex", continuation: false });
 
     expect(policy).toMatchObject({ gatewayPersistenceMode: "durable", network: { agentToolEgress: "deny" } });
-  });
-
-  it("does not weaken sensitive automatic isolation defaults", () => {
-    const policy = normalizeExecutionPolicy({
-      ambientConfig: "native",
-      memory: "native",
-      network: { agentToolEgress: "allow" }
-    }, { provider: "codex", continuation: false, sensitivity: "sensitive" });
-
-    expect(policy).toMatchObject({
-      ambientConfig: "minimal",
-      memory: "disabled",
-      network: { agentToolEgress: "deny" }
-    });
   });
 
   it("rejects provider-policy network denial when OS enforcement is required", () => {
@@ -216,28 +178,6 @@ describe("v1 driver policy evaluation", () => {
     expect(evaluateDriverPolicy(agyDescriptor(), policy)).toMatchObject({ eligible: false, code: "policy_denied" });
   });
 
-  it.each(["sensitive", "restricted"] as const)("rejects %s ephemeral snapshots without storage acknowledgement", sensitivity => {
-    const policy = normalizeExecutionPolicy({ sensitivity, inputMaterialization: "snapshot" });
-
-    expect(policy.gatewayPersistence).toBe("ephemeral");
-    expect(evaluateDriverPolicy(verifiedDescriptor(), policy)).toMatchObject({ eligible: false, code: "capability_gated" });
-  });
-
-  it("does not let acknowledgement unlock restricted provider retention", () => {
-    const withoutAcknowledgement = normalizeExecutionPolicy({
-      sensitivity: "restricted",
-      providerServiceRetentionPolicy: "accept_provider_terms"
-    });
-    const acknowledged = normalizeExecutionPolicy({
-      sensitivity: "restricted",
-      providerServiceRetentionPolicy: "accept_provider_terms",
-      acknowledgeProviderServiceRetention: true
-    });
-
-    expect(evaluateDriverPolicy(verifiedDescriptor(), withoutAcknowledgement)).toMatchObject({ eligible: false, code: "capability_gated" });
-    expect(evaluateDriverPolicy(verifiedDescriptor(), acknowledged)).toMatchObject({ eligible: false, code: "capability_gated" });
-  });
-
   it("rejects invalid and unknown runtime network policy input", () => {
     expect(() => normalizeExecutionPolicy({ network: { modelEgress: "local_only" } } as never)).toThrow();
     expect(() => normalizeExecutionPolicy({ network: { agentToolEgress: "invalid" } } as never)).toThrow();
@@ -250,10 +190,6 @@ describe("v1 driver policy evaluation", () => {
     expect(() => parseNormalizedExecutionPolicy({
       ...normalized,
       gatewayPersistence: "durable"
-    })).toThrow();
-    expect(() => parseNormalizedExecutionPolicy({
-      ...normalizeExecutionPolicy({ sensitivity: "sensitive" }),
-      memory: "native"
     })).toThrow();
     expect(parseNormalizedExecutionPolicy(normalized)).toEqual(normalized);
   });

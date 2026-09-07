@@ -102,7 +102,6 @@ function makeWorkerFixture(
     jobId: `parity-${mode}-${Math.random().toString(16).slice(2)}`,
     operationSpec: spec,
     requestHash: `parity-request-${mode}`,
-    sensitivity: "public",
     payload: { toolName: "claude_request", arguments: arguments_ }
   });
   vi.spyOn(repository, "executionEnvelope").mockReturnValue({

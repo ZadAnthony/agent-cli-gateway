@@ -89,7 +89,6 @@ function codexForkSource(overrides: Partial<CreatePersistentSessionInput> = {}):
     providerFingerprint: "fixture-descriptor",
     contextManifestId: "fixture-context",
     origin: "known_native",
-    sensitivity: "internal",
     ...overrides
   };
 }
@@ -256,7 +255,6 @@ function setup(input: {
     jobId: input.jobId ?? `job-${Math.random().toString(16).slice(2)}`,
     operationSpec: spec,
     requestHash: "fixture-request",
-    sensitivity: "public",
     payload: {
       toolName: "claude_request",
       arguments: args,
@@ -594,7 +592,7 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
     });
     const job = repository.create({
       jobId: "patch-only-recovery", operationSpec: spec, requestHash: "patch-only-request",
-      sensitivity: "public", payload: { toolName: "claude_request", arguments: args },
+      payload: { toolName: "claude_request", arguments: args },
       locks: canonicalOperationLocks(spec.provider, args, spec.cwdIdentity)
     });
     vi.spyOn(repository, "executionEnvelope").mockReturnValue({

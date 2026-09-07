@@ -22,7 +22,6 @@ import {
   runtimeBindingForDriver
 } from "../jobs/runtimeRevisions.js";
 import { JobError, type DurableJobRecord, type OperationSpec } from "../jobs/types.js";
-import { isSensitiveExecutionGated, sensitiveExecutionGateReason } from "../policy/evaluate.js";
 import {
   PolicyDenialRepository,
   policyDenialOperationId,
@@ -484,15 +483,6 @@ export class ExecutionService {
     let trustedOperationId: string | undefined;
     try {
       input = this.withProviderDefaults(input);
-      if (isSensitiveExecutionGated(input.policy)) {
-        throw new ExecutionServiceError(
-          "capability_gated",
-          "policy",
-          "Sensitive and restricted execution is gated for v1.",
-          provider,
-          { reason: sensitiveExecutionGateReason }
-        );
-      }
       assertDurableExternalProcessExecution(input.policy);
       if (input.responseMode === "async" && input.policy.gatewayPersistence !== "durable") {
         throw new ExecutionServiceError("persistence_required", "persistence", "Asynchronous execution requires durable persistence.", provider);
@@ -642,7 +632,6 @@ export class ExecutionService {
           job: {
             operationSpec: spec,
             requestHash,
-            sensitivity: input.policy.sensitivity,
             payload: {
               toolName,
               arguments: boundArguments,
@@ -670,17 +659,10 @@ export class ExecutionService {
       return { job, provider: selected.provider, operationId: selected.operationId };
     } catch (error) {
       const failure = serviceError(error, provider);
-      if (input.policy.sensitivity !== "sensitive" && input.policy.sensitivity !== "restricted") {
-        try {
-          this.policyDenials.record(policyDenialInput(
-            input,
-            failure,
-            trustedProvider,
-            trustedOperationId
-          ));
-        } catch {
-          // Diagnostics must never change the execution result.
-        }
+      try {
+        this.policyDenials.record(policyDenialInput(input, failure, trustedProvider, trustedOperationId));
+      } catch {
+        // Diagnostics must never change the execution result.
       }
       throw failure;
     }

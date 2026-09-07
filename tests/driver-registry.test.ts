@@ -31,8 +31,7 @@ function descriptor(overrides: Partial<DriverDescriptor> = {}): DriverDescriptor
       driverId: "codex.fixture",
       supports: {
         workspaceScope: ["workspace"], ambientConfig: ["minimal"], memory: ["disabled", "session_only"],
-        sandboxStrength: ["os_enforced"], providerLocalPersistence: "supported",
-        providerServiceNoRetention: false, networkDenial: ["agentToolEgress"],
+        sandboxStrength: ["os_enforced"], networkDenial: ["agentToolEgress"],
         networkEnforcement: { agentToolEgress: "os_sandbox" }, toolPolicy: "provider_policy",
         knownTools: ["request"], writableRoots: "os_sandbox"
       }

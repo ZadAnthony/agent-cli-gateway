@@ -28,7 +28,6 @@ export interface OperationSpec {
   argumentDigest: string;
 }
 
-export type JobSensitivity = "public" | "internal" | "sensitive" | "restricted";
 export const JOB_FAILURE_STAGES = Object.freeze([
   "runtime_binding",
   "provider_process",
@@ -97,7 +96,6 @@ export interface JobLockRecord extends JobLockRequest {
 export interface DurableJobRequest {
   operationSpec: OperationSpec | Record<string, unknown>;
   requestHash: string;
-  sensitivity: JobSensitivity;
   payload: unknown;
   locks?: readonly JobLockRequest[];
   jobId?: string;
@@ -160,7 +158,7 @@ export type JobCrashPoint =
 export type JobCrashInjector = (point: JobCrashPoint, jobId?: string) => void;
 
 export type JobErrorCode =
-  | "capability_gated" | "idempotency_conflict" | "stale_fence"
+  | "idempotency_conflict" | "stale_fence"
   | "provider_busy" | "resource_busy" | "job_not_found" | "job_state_invalid"
   | "operation_incompatible";
 

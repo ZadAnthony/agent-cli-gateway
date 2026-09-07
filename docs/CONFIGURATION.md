@@ -75,8 +75,9 @@ back to the requested access scope instead of failing.
 
 `access` is the only permission control on the public surface. Memory follows
 the same rule automatically: a continuation selects session-only memory for
-Claude, Codex, and Grok, while Antigravity uses its native default. Provider-local
-retention is a separate persistence policy the Gateway manages itself.
+Claude, Codex, and Grok, while Antigravity uses its native default. There is no
+data-classification tier: every request runs under one policy, and provider
+CLIs keep their own sessions under their own terms.
 
 ### Model and effort selection
 

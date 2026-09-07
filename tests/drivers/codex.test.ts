@@ -383,7 +383,6 @@ function appTurnInput(
     requestedModel: "gpt-5.4",
     sandbox: { mode: "read_only", networkAccess: false },
     session: { action: "fresh" },
-    ephemeral: true,
     ...overrides
   };
 }
@@ -484,11 +483,11 @@ describe("Codex app-server subset", () => {
       text: JSON.stringify({ answer: "yes" }), structured: { answer: "yes" },
       actualModel: "gpt-5.4"
     });
-    expect(result.nativeSessionId).toBeUndefined();
+    expect(result.nativeSessionId).toBe("thread-1");
     expect(lifecycle.calls.map(call => call.method)).toEqual(["thread/start", "turn/start"]);
     expect(lifecycle.calls).not.toContainEqual(expect.objectContaining({ method: "thread/resume" }));
     expect(lifecycle.calls[0]?.params).toMatchObject({
-      cwd: "/fixture/workspace", approvalPolicy: "never", sandbox: "read-only", ephemeral: true,
+      cwd: "/fixture/workspace", approvalPolicy: "never", sandbox: "read-only", ephemeral: false,
       model: "gpt-5.4", config: { web_search: "live" }
     });
     expect(lifecycle.calls[1]?.params).toMatchObject({
@@ -496,10 +495,6 @@ describe("Codex app-server subset", () => {
       input: expect.arrayContaining([{ type: "localImage", path: "/fixture/workspace/image.png", detail: "high" }])
     });
     expect(lifecycle.close).toHaveBeenCalledOnce();
-
-    const durable = lifecycleTurnExecutor({}, COMPAT_CODEX_APP_SERVER_0146);
-    await expect(durable.executor.execute(appTurnInput({ ephemeral: false }), appTurnContext()))
-      .resolves.toMatchObject({ nativeSessionId: "thread-1" });
   });
 
   it("keeps multiline redacted deltas through the complete app-server turn lifecycle", async () => {
@@ -600,7 +595,7 @@ describe("Codex app-server subset", () => {
     const lifecycle = lifecycleTurnExecutor({
       userAgent: "agent-cli-gateway/0.153.4 (Mac OS fixture; arm64) dumb (agent-cli-gateway; 1.0)"
     }, COMPAT_CODEX_APP_SERVER_0146);
-    await expect(lifecycle.executor.execute(appTurnInput({ ephemeral: false }), appTurnContext())).resolves.toMatchObject({
+    await expect(lifecycle.executor.execute(appTurnInput(), appTurnContext())).resolves.toMatchObject({
       text: "done",
       actualModel: "gpt-5.4",
       nativeSessionId: "thread-1"
@@ -636,8 +631,7 @@ describe("Codex app-server subset", () => {
       operationId: "codex.fork_session",
       prompt: undefined,
       sandbox: { mode: "read_only", networkAccess: false },
-      session: { action: "fork", verifiedNativeThreadId: "source-thread" },
-      ephemeral: false
+      session: { action: "fork", verifiedNativeThreadId: "source-thread" }
     });
     for (const profile of [STRICT_CODEX_APP_SERVER_01425, COMPAT_CODEX_APP_SERVER_0146] as const) {
       const success = lifecycleTurnExecutor({}, profile);
@@ -700,8 +694,7 @@ describe("Codex app-server subset", () => {
       operationId: "codex.fork_session",
       prompt: undefined,
       sandbox: { mode: "read_only", networkAccess: false },
-      session: { action: "fork", verifiedNativeThreadId: "source-thread" },
-      ephemeral: false
+      session: { action: "fork", verifiedNativeThreadId: "source-thread" }
     });
     const compatibleFork = lifecycleTurnExecutor({ frames: [additive] }, COMPAT_CODEX_APP_SERVER_0146);
     await expect(compatibleFork.executor.execute(forkInput, appTurnContext())).resolves.toMatchObject({
@@ -946,7 +939,7 @@ describe("Codex app-server subset", () => {
       profile: STRICT_CODEX_APP_SERVER_01425,
       monotonicNow: () => monotonic
     });
-    await expect(executor.execute(appTurnInput({ ephemeral: false }), {
+    await expect(executor.execute(appTurnInput(), {
       ...appTurnContext(), requestTimeoutMs: 10
     })).rejects.toMatchObject({ code: "timeout" });
     expect(calls).toEqual(["thread/start"]);
@@ -1122,7 +1115,7 @@ describe("Codex app-server subset", () => {
         createdAt: 1783879200,
         updatedAt: 1783879200,
         status: { type: "idle" },
-        ephemeral: true,
+        ephemeral: false,
         source: "appServer",
         cliVersion: "0.142.5",
         cwd: "/fixture/workspace",

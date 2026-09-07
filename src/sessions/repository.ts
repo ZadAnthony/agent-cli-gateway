@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 
-import { ProviderIdSchema, SensitivitySchema } from "../contracts/common.js";
+import { ProviderIdSchema } from "../contracts/common.js";
 import { SESSION_EVENT_STATE_ACCESS, STATE_READ_ACCESS, StateStore, StateStoreError } from "../state/store.js";
 import type { Lease } from "../state/leases.js";
 import type { ProviderId } from "../types.js";
@@ -49,8 +49,7 @@ const CreateSessionSchema = StoredSessionSchema.omit({
   lastUsedAt: true,
   closedAt: true
 }).extend({
-  gatewaySessionId: TokenSchema.optional(),
-  sensitivity: SensitivitySchema
+  gatewaySessionId: TokenSchema.optional()
 }).strict();
 
 export type PersistentSession = z.infer<typeof StoredSessionSchema>;
@@ -66,7 +65,6 @@ export interface AcquiredSessionContinuation {
 }
 
 export type SessionErrorCode =
-  | "capability_gated"
   | "session_not_found"
   | "session_state_invalid"
   | "session_continuation_unavailable"
@@ -107,12 +105,6 @@ function row(database: DatabaseSync, gatewaySessionId: string): SessionRow | und
   return database.prepare(`
     SELECT gateway_session_id, payload_json, updated_at FROM sessions WHERE gateway_session_id = ?
   `).get(gatewaySessionId) as SessionRow | undefined;
-}
-
-function assertAllowed(sensitivity: CreatePersistentSessionInput["sensitivity"]): void {
-  if (sensitivity === "sensitive" || sensitivity === "restricted") {
-    throw new SessionError("capability_gated", "capability_gated", { reason: "sensitive_execution_gated" });
-  }
 }
 
 function nativeId(
@@ -192,14 +184,10 @@ export class SessionRepository {
   constructor(readonly store: StateStore) {}
 
   create(input: CreatePersistentSessionInput): PersistentSession {
-    if (input?.sensitivity === "sensitive" || input?.sensitivity === "restricted") {
-      assertAllowed(input.sensitivity);
-    }
     const parsed = CreateSessionSchema.parse(input);
-    assertAllowed(parsed.sensitivity);
     return this.store[SESSION_EVENT_STATE_ACCESS](({ database, nowIso }) => {
       const gatewaySessionId = parsed.gatewaySessionId ?? randomUUID();
-      const { sensitivity: _sensitivity, ...identity } = parsed;
+      const { ...identity } = parsed;
       const session = StoredSessionSchema.parse({
         version: 1,
         ...identity,
@@ -401,7 +389,6 @@ export class SessionRepository {
       return this.store[SESSION_EVENT_STATE_ACCESS](({ database, transaction, nowIso }) => {
         const leasedSource = StoredSessionSchema.parse(continuation.session);
         const parsedTarget = CreateSessionSchema.parse(target);
-        assertAllowed(parsedTarget.sensitivity);
         const gatewaySessionId = parsedTarget.gatewaySessionId;
         if (!gatewaySessionId) {
           throw new SessionError("session_state_invalid", "fork child requires a deterministic Gateway session id");
@@ -423,7 +410,7 @@ export class SessionRepository {
             nativeId(parsedTarget) === nativeId(currentSource)) {
           throw new SessionError("session_continuation_unavailable", "fork child identity is unavailable or invalid");
         }
-        const { sensitivity: _sensitivity, ...targetIdentity } = parsedTarget;
+        const { ...targetIdentity } = parsedTarget;
         const child = StoredSessionSchema.parse({
           version: 1,
           ...targetIdentity,

@@ -10,7 +10,6 @@ export type GatewayDiscoveryEgressPolicy = "deny" | "allow" | "require" | "local
 export type ProviderEgressPolicy = "deny" | "allow" | "require";
 export type NetworkDomain = "gatewayDiscoveryEgress" | "providerControlEgress" | "modelEgress" | "agentToolEgress";
 export type EnforcementClass = "gateway_enforced" | "os_sandbox" | "provider_policy" | "unenforced";
-export type ProviderLocalPersistence = "supported" | "unavailable";
 
 export interface NetworkPolicy {
   gatewayDiscoveryEgress: GatewayDiscoveryEgressPolicy;
@@ -27,7 +26,6 @@ export interface NetworkPolicyInput {
 }
 
 export interface ExecutionPolicyInput {
-  sensitivity?: "public" | "internal" | "sensitive" | "restricted";
   continuationIntent?: boolean;
   context?: Partial<{ mode: ContextTransferMode; budgetBytes: number }>;
   workspaceScope?: WorkspaceScope;
@@ -42,11 +40,6 @@ export interface ExecutionPolicyInput {
   /** Provider-native permission mode. It is intentionally absent unless requested. */
   nativePermissions?: "full_access";
   gatewayPersistenceMode?: "auto" | "ephemeral" | "durable";
-  inputMaterialization?: "snapshot" | "reference";
-  providerLocalPersistencePolicy?: "native" | "suppress_if_supported" | "require_suppressed";
-  providerServiceRetentionPolicy?: "accept_provider_terms" | "require_no_retention";
-  acknowledgeSensitiveStorage?: boolean;
-  acknowledgeProviderServiceRetention?: boolean;
   riskAcknowledgement?: "host_privileged_native_memory";
   requiresDurablePersistence?: boolean;
   network?: NetworkPolicyInput;
@@ -55,11 +48,9 @@ export interface ExecutionPolicyInput {
 export interface PolicyCandidate {
   provider: ProviderId;
   continuation?: boolean;
-  sensitivity?: "public" | "internal" | "sensitive" | "restricted";
 }
 
 export interface NormalizedExecutionPolicy {
-  sensitivity: "public" | "internal" | "sensitive" | "restricted";
   continuationIntent: boolean;
   context: { mode: ContextTransferMode; budgetBytes: number };
   workspaceScope: WorkspaceScope;
@@ -75,11 +66,6 @@ export interface NormalizedExecutionPolicy {
   nativePermissions?: "full_access";
   gatewayPersistenceMode: "auto" | "ephemeral" | "durable";
   gatewayPersistence: "ephemeral" | "durable";
-  inputMaterialization: "snapshot" | "reference";
-  providerLocalPersistencePolicy: "native" | "suppress_if_supported" | "require_suppressed";
-  providerServiceRetentionPolicy: "accept_provider_terms" | "require_no_retention";
-  acknowledgeSensitiveStorage: boolean;
-  acknowledgeProviderServiceRetention: boolean;
   riskAcknowledgement?: "host_privileged_native_memory";
   requiresDurablePersistence: boolean;
   network: NetworkPolicy;
@@ -94,8 +80,6 @@ export interface DriverPolicyDescriptor {
     ambientConfig: readonly AmbientConfig[];
     memory: readonly MemoryPolicy[];
     sandboxStrength: readonly SandboxStrength[];
-    providerLocalPersistence: ProviderLocalPersistence;
-    providerServiceNoRetention: boolean;
     networkDenial: readonly NetworkDomain[];
     networkEnforcement: Partial<Record<NetworkDomain, EnforcementClass>>;
     toolPolicy: EnforcementClass;
@@ -117,7 +101,7 @@ export interface DriverEnforcementReport {
 
 export interface PolicyEvaluation {
   eligible: boolean;
-  code?: "capability_gated" | "policy_denied" | "host_privilege_acknowledgement_required" | "persistence_required";
+  code?: "policy_denied" | "host_privilege_acknowledgement_required" | "persistence_required";
   effective: NormalizedExecutionPolicy;
   enforcement: DriverEnforcementReport;
   warnings: ProviderWarning[];

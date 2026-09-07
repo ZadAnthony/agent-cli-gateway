@@ -959,7 +959,6 @@ describe("cli", () => {
           policyRevision: "policy-doctor-cli", payloadId: "payload-doctor-cli", argumentDigest: "sha256:doctor-cli"
         },
         requestHash: "sha256:doctor-cli",
-        sensitivity: "internal",
         payload: { prompt: "x" },
         locks: [{ type: "provider", key: "codex" }]
       });

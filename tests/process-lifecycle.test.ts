@@ -762,7 +762,6 @@ describe("owned process lifecycle", () => {
           policyRevision: "policy-1", payloadId: "payload-owner-loss", argumentDigest: "sha256:owner-loss"
         },
         requestHash: "sha256:owner-loss",
-        sensitivity: "internal",
         payload: { prompt: "x" },
         locks: [{ type: "provider", key: "codex" }]
       });

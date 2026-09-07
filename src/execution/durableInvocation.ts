@@ -286,7 +286,6 @@ export class DurableInvocationAdapter {
             policyRevision: spec.policyRevision,
             providerFingerprint: verified.binding.descriptorHash,
             contextManifestId: spec.contextManifestId,
-            sensitivity: policy.sensitivity,
             origin: "gateway_created"
           }).gatewaySessionId;
         } else {
@@ -329,7 +328,6 @@ export class DurableInvocationAdapter {
           policyRevision: spec.policyRevision,
           providerFingerprint: verified.binding.descriptorHash,
           contextManifestId: spec.contextManifestId,
-          sensitivity: policy.sensitivity,
           origin: "gateway_created"
         }).gatewaySessionId;
       }

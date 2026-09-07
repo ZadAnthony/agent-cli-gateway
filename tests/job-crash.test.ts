@@ -34,7 +34,6 @@ function operation() {
       argumentDigest: "sha256:crash"
     },
     requestHash: "sha256:crash",
-    sensitivity: "internal" as const,
     payload: { prompt: "crash fixture" },
     locks: [{ type: "provider", key: "codex" }]
   };

@@ -11,6 +11,7 @@ import { migration007 } from "./migrations/007-session-projections-event-receipt
 import { migration008 } from "./migrations/008-job-event-queue-cap.js";
 import { migration009 } from "./migrations/009-policy-denial-observability.js";
 import { migration010 } from "./migrations/010-drop-route-plans.js";
+import { migration011 } from "./migrations/011-drop-payload-sensitivity.js";
 import { CURRENT_SCHEMA_VERSION } from "./schema.js";
 
 const IDEMPOTENCY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
@@ -34,7 +35,7 @@ export class MigrationError extends Error {
 
 const migrations = [
   migration001, migration002, migration003, migration004, migration005, migration006, migration007, migration008,
-  migration009, migration010
+  migration009, migration010, migration011
 ] as const;
 const APPLICATION_TABLES = [
   "route_decisions", "jobs", "job_payloads",

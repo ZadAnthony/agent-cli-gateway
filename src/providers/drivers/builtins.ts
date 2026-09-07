@@ -268,8 +268,6 @@ function policyDescriptor(
       memory: ["disabled", "session_only", "native"],
       // These are provider-native controls, not an OS sandbox claim.
       sandboxStrength: ["none", "provider_policy"],
-      providerLocalPersistence: "supported",
-      providerServiceNoRetention: true,
       networkDenial: [],
       networkEnforcement: {
         gatewayDiscoveryEgress: "unenforced",
@@ -899,12 +897,6 @@ function compatibilityCodexTurn(
   const images = optionalPaths(data.arguments.images, "images", spec.executionCwd).map(path =>
     Object.freeze({ type: "localImage" as const, path })
   );
-  const persistence = context.policy?.providerLocalPersistencePolicy ?? "native";
-  if (resumed && persistence === "require_suppressed") {
-    throw new Error("provider_persistence_unavailable: an existing Codex thread cannot be resumed ephemerally");
-  }
-  const ephemeral = !resumed &&
-    (persistence === "suppress_if_supported" || persistence === "require_suppressed");
   const session: CodexAppServerTurnInput["session"] = resumed
     ? {
         action: spec.operationId === "codex.continue_session" ? "continue" : "resume",
@@ -920,8 +912,7 @@ function compatibilityCodexTurn(
     images: Object.freeze(images),
     sandbox: compatibilityCodexSandbox(spec, context),
     webSearch: spec.operationId === "codex.web_search",
-    session,
-    ephemeral
+    session
   });
 }
 

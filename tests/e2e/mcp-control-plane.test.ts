@@ -205,7 +205,6 @@ describe("MCP control plane", () => {
       const job = repository.create({
         operationSpec: { provider: "codex", operationId: "codex.request" },
         requestHash: "incompatible-public-mcp",
-        sensitivity: "public",
         payload: { toolName: "codex_exec", arguments: { prompt: "fixture" } }
       });
       const dispatch = repository.claimQueued(job.jobId, "dispatcher-public-mcp");

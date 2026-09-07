@@ -139,17 +139,8 @@ export class EventRepository {
   }
 
   private assertAllowedJob(database: DatabaseSync, jobId: string): void {
-    const row = database.prepare(`
-      SELECT j.job_id, p.sensitivity FROM jobs j
-      LEFT JOIN job_payloads p ON p.job_id = j.job_id WHERE j.job_id = ?
-    `).get(jobId) as { job_id: string; sensitivity: string | null } | undefined;
+    const row = database.prepare("SELECT job_id FROM jobs WHERE job_id = ?").get(jobId);
     if (!row) throw new EventError("job_not_found");
-    if (row.sensitivity === "sensitive" || row.sensitivity === "restricted") {
-      throw new EventError("capability_gated", "capability_gated", { reason: "sensitive_execution_gated" });
-    }
-    if (row.sensitivity !== "public" && row.sensitivity !== "internal") {
-      throw new EventError("invalid_event", "job persistence policy is unavailable");
-    }
   }
 }
 

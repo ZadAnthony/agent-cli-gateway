@@ -1073,7 +1073,6 @@ describe("built-in execution driver assembly", () => {
         policyRevision: "fixture-policy",
         providerFingerprint: driversByProvider[provider].descriptor.evidence.descriptorHash,
         contextManifestId: "fixture-context",
-        sensitivity: "internal",
         origin: "known_native"
       });
       const workspaceSessionAccess = {

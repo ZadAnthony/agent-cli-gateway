@@ -429,7 +429,6 @@ async function runClientSmokeServer(): Promise<void> {
       policyRevision: "task18-smoke-policy",
       providerFingerprint: "agy.headless-task18-smoke-descriptor",
       contextManifestId: "task18-smoke-context",
-      sensitivity: "internal",
       origin: "known_native"
     });
   }
@@ -454,7 +453,6 @@ async function runClientSmokeServer(): Promise<void> {
       policyRevision: "task18-smoke-policy",
       providerFingerprint: "agy.headless-task18-smoke-descriptor",
       contextManifestId: "task18-smoke-context",
-      sensitivity: "internal",
       origin: "known_native"
     });
   }
@@ -479,7 +477,6 @@ async function runClientSmokeServer(): Promise<void> {
       policyRevision: "task18-smoke-policy",
       providerFingerprint: "codex.exec_review-task18-smoke-descriptor",
       contextManifestId: "task18-smoke-context",
-      sensitivity: "internal",
       origin: "known_native"
     });
   }

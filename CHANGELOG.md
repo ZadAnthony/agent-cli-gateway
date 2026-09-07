@@ -28,6 +28,17 @@ continue the conversation — is unchanged.
 - Corrected documentation that advertised gated sensitivity tiers and native
   operations the published tools cannot request. `access` is the only
   permission control the public surface accepts.
+- Removed the sensitive/restricted data-classification tier. No published tool
+  or CLI flag could ever select it, so its gates protected an input nobody
+  could supply: the per-request classification, the storage and retention
+  acknowledgements, the provider-local suppression and no-retention policies,
+  the input-materialization mode, and the whole `persistence/policy.ts` module
+  that nothing in the Gateway called. Schema 11 drops the payload
+  classification column; the payloads it labelled are untouched.
+- Codex turns always start a durable thread. The ephemeral-thread path existed
+  only to serve the restricted tier, and resuming a thread was refused when it
+  was requested, so `provider_persistence_unavailable` left the error taxonomy
+  with it.
 - Retired the v0.2 roadmap document from the published package.
 
 ## 0.3.0 - 2026-09-06

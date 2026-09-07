@@ -30,7 +30,6 @@ function session(overrides: Partial<CreatePersistentSessionInput> = {}): CreateP
     policyRevision: "policy-v1",
     providerFingerprint: FINGERPRINT,
     origin: "known_native",
-    sensitivity: "internal",
     ...overrides
   };
 }
@@ -40,7 +39,6 @@ function publicJob(repository: JobRepository, suffix: string) {
     jobId: `job-${suffix}`,
     operationSpec: { version: 2, payloadId: `payload-${suffix}` },
     requestHash: `request-${suffix}`,
-    sensitivity: "internal",
     payload: { fixture: suffix }
   });
 }

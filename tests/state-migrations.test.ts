@@ -17,6 +17,8 @@ import { migration005 } from "../src/state/migrations/005-durable-jobs.js";
 import { migration006 } from "../src/state/migrations/006-sessions-events.js";
 import { migration007 } from "../src/state/migrations/007-session-projections-event-receipts.js";
 import { migration008 } from "../src/state/migrations/008-job-event-queue-cap.js";
+import { migration009 } from "../src/state/migrations/009-policy-denial-observability.js";
+import { migration010 } from "../src/state/migrations/010-drop-route-plans.js";
 import { CURRENT_SCHEMA_VERSION } from "../src/state/schema.js";
 import { StateStore } from "../src/state/store.js";
 import { createFixtureDirectory, inspectStateRows } from "../src/state/testing.js";
@@ -30,8 +32,8 @@ function rawDatabase(path: string): DatabaseSyncType {
 }
 
 const LEGACY_MIGRATIONS = [
-  migration001, migration002, migration003, migration004,
-  migration005, migration006, migration007, migration008
+  migration001, migration002, migration003, migration004, migration005,
+  migration006, migration007, migration008, migration009, migration010
 ] as const;
 
 /** Builds a database at an exact historical schema version from its own migrations. */
@@ -202,6 +204,39 @@ describe("StateStore migrations", () => {
       } finally {
         upgraded.close();
       }
+    }
+  });
+
+  it("drops the payload classification from a populated v10 database without losing the payload", () => {
+    const path = join(createFixtureDirectory(), "state-v10.sqlite");
+    const legacy = createAtVersion(path, 10);
+    legacy.prepare(`
+      INSERT INTO jobs(job_id, state, operation_spec_json, request_hash, created_at, updated_at)
+      VALUES (?, 'queued', ?, ?, ?, ?)
+    `).run("v10-job", JSON.stringify({ version: 1 }), "request-v10", NOW, NOW);
+    legacy.prepare(`
+      INSERT INTO job_payloads(payload_id, job_id, payload_json, sensitivity, created_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run("payload-v10", "v10-job", JSON.stringify({ toolName: "codex_request" }), "internal", NOW);
+    legacy.close();
+
+    const upgraded = StateStore.open({ path, clock: () => new Date(NOW) });
+    try {
+      expect(upgraded.schemaVersion()).toBe(CURRENT_SCHEMA_VERSION);
+    } finally {
+      upgraded.close();
+    }
+
+    const inspected = rawDatabase(path);
+    try {
+      const columns = (inspected.prepare("PRAGMA table_info(job_payloads)").all() as Array<{ name: string }>)
+        .map(column => column.name);
+      expect(columns).not.toContain("sensitivity");
+      // The classification was the only thing dropped; the payload it labelled survives.
+      expect(inspected.prepare("SELECT payload_json FROM job_payloads WHERE job_id = ?").get("v10-job"))
+        .toEqual({ payload_json: JSON.stringify({ toolName: "codex_request" }) });
+    } finally {
+      inspected.close();
     }
   });
 

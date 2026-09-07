@@ -15,7 +15,6 @@ export type CodexDriverErrorCode =
   | "policy_denied"
   | "host_privilege_acknowledgement_required"
   | "persistence_required"
-  | "provider_persistence_unavailable"
   | "model_binding_unverifiable"
   | "session_continuation_unavailable"
   | "protocol_method_gated"

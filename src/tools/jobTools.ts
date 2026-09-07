@@ -4,11 +4,9 @@ import { z } from "zod";
 
 import { CONTRACT_VERSION, toMcpToolResult } from "../contracts/index.js";
 import { EventRepository } from "../events/repository.js";
-import { EventError } from "../events/types.js";
 import { JobRepository } from "../jobs/repository.js";
 import type { DurableJobRecord } from "../jobs/types.js";
 import { JOB_FAILURE_REASONS, JOB_FAILURE_STAGES, type JobFailureStage } from "../jobs/types.js";
-import { PersistencePolicyError } from "../persistence/policy.js";
 import { normalizeExecutionPolicy } from "../policy/normalize.js";
 import type { NormalizedExecutionPolicy } from "../policy/types.js";
 import { makeGatewayError } from "../process/errors.js";
@@ -538,14 +536,6 @@ export async function callJobTool(name: string, args: unknown, options: JobToolO
     }
     return jsonResult(makeGatewayError({ code: "unsupported_field", message: `Unknown tool: ${name}` }), true);
   } catch (error) {
-    if (error instanceof EventError && error.code === "capability_gated") {
-      if (stable) return stableJobError(name, "Sensitive execution is gated in initial v1.", "capability_gated");
-      return jsonResult(makeGatewayError({
-        code: "capability_gated",
-        message: "Sensitive execution is gated in initial v1.",
-        details: error.details
-      }), true);
-    }
     if (stable) {
       return stableJobError(name, error instanceof Error ? error.message : String(error), "unsupported_field");
     }

@@ -94,6 +94,12 @@ const TABLE_COLUMNS_V10: Record<string, readonly string[]> = (() => {
   };
 })();
 
+/** The sensitive/restricted tier left the product: payloads carry no class. */
+const TABLE_COLUMNS_V11: Record<string, readonly string[]> = {
+  ...TABLE_COLUMNS_V10,
+  job_payloads: TABLE_COLUMNS_V10.job_payloads!.filter(column => column !== "sensitivity")
+};
+
 export type BackupErrorCode =
   | "backup_schema_mismatch"
   | "backup_invalid_metadata"
@@ -248,7 +254,9 @@ function validateSchema(database: DatabaseSync, version: number): void {
                     ? TABLE_COLUMNS_V9
                     : version === 10
                       ? TABLE_COLUMNS_V10
-                      : undefined;
+                      : version === 11
+                        ? TABLE_COLUMNS_V11
+                        : undefined;
   if (!expected) throw new BackupError("backup_schema_mismatch", `unsupported backup schema version: ${version}`);
   for (const [table, columns] of Object.entries(expected)) {
     const actual = actualColumns(database, table);

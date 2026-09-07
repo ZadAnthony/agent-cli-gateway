@@ -48,16 +48,6 @@ describe("baseline access enforcement matrix", () => {
       .toMatchObject({ eligible: true });
   });
 
-  it("makes sensitive automatic access fail closed for drivers without minimal config, disabled memory, and denied tool egress", () => {
-    for (const driverId of drivers) {
-      const policy = normalizeExecutionPolicy({ sensitivity: "sensitive" }, { provider: driverEnforcementMatrix[driverId].provider });
-      const result = driverEligibilityForAccess(driverId, policy);
-
-      expect(policy).toMatchObject({ ambientConfig: "minimal", memory: "disabled", network: { agentToolEgress: "deny" } });
-      expect(result).toMatchObject({ eligible: false, code: "capability_gated" });
-    }
-  });
-
   it("rejects Gated and unenforceable access cells for OS-enforced boundaries", () => {
     const policy = normalizeExecutionPolicy({ requiredSandboxStrength: "os_enforced" });
 

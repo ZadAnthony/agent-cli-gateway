@@ -36,7 +36,6 @@ export interface CreateSessionInput {
   policyRevision?: string;
   providerFingerprint?: string;
   contextManifestId?: string;
-  sensitivity?: "public" | "internal" | "sensitive" | "restricted";
   origin?: "gateway_created" | "known_native" | "handoff";
 }
 
@@ -54,7 +53,6 @@ export type SessionRecordMetadata = Pick<CreateSessionInput,
   | "executionAccessProfile"
   | "policyRevision"
   | "providerFingerprint"
-  | "sensitivity"
 >;
 
 export interface ContinueLease {
@@ -333,8 +331,7 @@ export class SessionStore {
       policyRevision: input.policyRevision ?? "policy-compat-v1",
       providerFingerprint: input.providerFingerprint ?? "fingerprint-compat-v1",
       origin: input.origin ?? (hasNativeIdentity ? "known_native" : "gateway_created"),
-      ...(input.contextManifestId ? { contextManifestId: input.contextManifestId } : {}),
-      sensitivity: input.sensitivity ?? "internal"
+      ...(input.contextManifestId ? { contextManifestId: input.contextManifestId } : {})
     };
   }
 

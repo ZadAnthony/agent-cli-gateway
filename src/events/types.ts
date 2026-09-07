@@ -30,7 +30,6 @@ export interface JobEventPage {
 }
 
 export type EventErrorCode =
-  | "capability_gated"
   | "job_not_found"
   | "job_terminal"
   | "invalid_event"
