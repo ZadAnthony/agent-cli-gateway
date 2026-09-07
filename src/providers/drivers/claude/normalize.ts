@@ -347,6 +347,26 @@ function assertIdentityHasNoSecret(
  * separate from the verified headless parser below: exact callers still get
  * the complete event and tool-lifecycle proof contract.
  */
+/**
+ * Report the model Claude actually billed. Its terminal frame carries no
+ * `model` field of its own, but `modelUsage` is keyed by model id — the same
+ * observation Grok and Codex already return. A turn that billed more than one
+ * model has no single answer, so report none rather than guess one.
+ */
+function terminalModelIdentity(frame: PlainRecord): string | undefined {
+  const declared = optionalString(frame, "model", MAX_MODEL_LENGTH, "model identity");
+  if (declared !== undefined) return declared;
+  const usage = own(frame, "modelUsage");
+  if (usage === null || typeof usage !== "object" || Array.isArray(usage)) return undefined;
+  const models = Object.keys(usage);
+  if (models.length !== 1) return undefined;
+  const model = models[0]!;
+  if (model.length === 0 || model.length > MAX_MODEL_LENGTH || /[\u0000-\u001f\u007f]/u.test(model)) {
+    return undefined;
+  }
+  return model;
+}
+
 function normalizeClaudeCompatibilityOutput(
   values: readonly unknown[],
   options: ClaudeNormalizeOptions,
@@ -381,11 +401,7 @@ function normalizeClaudeCompatibilityOutput(
       secrets,
       "session identity"
     );
-    actualModel = assertIdentityHasNoSecret(
-      optionalString(frame, "model", MAX_MODEL_LENGTH, "model identity"),
-      secrets,
-      "model identity"
-    );
+    actualModel = assertIdentityHasNoSecret(terminalModelIdentity(frame), secrets, "model identity");
     const publicResult = own(frame, "result");
     if (typeof publicResult !== "string") {
       return failure("protocol_incompatible", "provider result text is invalid");

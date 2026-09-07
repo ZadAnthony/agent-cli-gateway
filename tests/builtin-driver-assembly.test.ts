@@ -440,7 +440,9 @@ describe("built-in execution driver assembly", () => {
             subtype: "success",
             is_error: false,
             session_id: sessionId,
-            result: "ordinary Claude response"
+            result: "ordinary Claude response",
+            // Claude names the model it billed here, not in a `model` field.
+            modelUsage: { "claude-sonnet-5": { inputTokens: 2, outputTokens: 4 } }
           })
         ].join("\n")
       };
@@ -457,7 +459,8 @@ describe("built-in execution driver assembly", () => {
 
     const raw = await claude.execute(invocation, { emit() {} }, new AbortController().signal);
     await expect(claude.normalize(raw, "claude.request")).resolves.toMatchObject({
-      text: "ordinary Claude response"
+      text: "ordinary Claude response",
+      actualModel: "claude-sonnet-5"
     });
     expect(JSON.stringify(raw)).not.toMatch(/future_notification_private_payload|private_hook_stdout/u);
   });

@@ -6,7 +6,7 @@
 four installed provider CLIs through one job and session contract: `claude`,
 `codex`, `grok`, and `agy`. There is no separate Gemini CLI provider.
 
-This document describes the v0.4.0 release target.
+This document describes the v0.4.1 release target.
 
 ```text
 MCP client

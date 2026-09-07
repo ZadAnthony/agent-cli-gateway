@@ -2,6 +2,15 @@
 
 All notable user-visible changes are recorded here.
 
+## 0.4.1 - 2026-09-07
+
+- Claude results now report the model the turn actually billed, the way Grok
+  and Codex already did. The code that read Claude's model sat behind an
+  exact-model mode the published tools can no longer select, so `actualModel`
+  came back empty for Claude alone. It is an observation of what the CLI ran,
+  not a Gateway guarantee: a turn that billed more than one model still
+  reports none.
+
 ## 0.4.0 - 2026-09-07
 
 Breaking. This release removes machinery that never reached a caller. The

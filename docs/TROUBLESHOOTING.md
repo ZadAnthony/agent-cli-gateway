@@ -5,7 +5,7 @@
 Run the check from the same environment that starts your MCP client:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.0/agent-cli-gateway-0.4.0.tgz' doctor
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.1/agent-cli-gateway-0.4.1.tgz' doctor
 ```
 
 For a development checkout, build it first and run its local entry point:
@@ -17,7 +17,7 @@ node /absolute/path/to/agent-cli-gateway/dist/cli.js doctor
 For machine-readable output:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.0/agent-cli-gateway-0.4.0.tgz' doctor --json
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.1/agent-cli-gateway-0.4.1.tgz' doctor --json
 ```
 
 Each provider is reported independently. One missing or logged-out CLI should
@@ -30,7 +30,7 @@ separate checks.
 - Install Node.js 22.13.0 or newer.
 - Prefer the pinned GitHub Release asset `npx` MCP configuration from README.
 - For a global installation, run
-  `npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.0/agent-cli-gateway-0.4.0.tgz'`.
+  `npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.4.1/agent-cli-gateway-0.4.1.tgz'`.
 - If installed globally, confirm the npm global bin directory is on the MCP
   client's `PATH`.
 

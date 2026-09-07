@@ -15,7 +15,7 @@ against — it is engineering provenance, not a runtime pin or a success gate.
 
 ## Runtime
 
-- The v0.4.0 release target formally supports macOS.
+- The v0.4.1 release target formally supports macOS.
 - Current exact live provider evidence: `darwin/arm64`.
 - Linux runs package and deterministic CI checks, but is not a formally
   supported user platform in this release.
@@ -45,7 +45,7 @@ still run, with degraded warnings.
 
 ## Notes
 
-- The v0.4.0 release target supports only `claude`, `codex`, `grok`, and `agy`.
+- The v0.4.1 release target supports only `claude`, `codex`, `grok`, and `agy`.
 - The gateway is local stdio MCP only.
 - Missing config is valid. A binary resolving from `PATH` proves only binary
   presence; authentication, catalog, model, policy, and request eligibility are
