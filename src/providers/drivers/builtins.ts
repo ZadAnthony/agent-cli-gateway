@@ -241,43 +241,12 @@ function isResumeOperation(operationId: string): boolean {
   return RESUME_OPS.has(operationId);
 }
 
-function policyDescriptor(
-  provider: ProviderId,
-  driverId: string,
-  hostPrivileged = false
-): DriverDescriptor["access"] {
-  return {
-    provider,
-    driverId,
-    ...(hostPrivileged ? { hostPrivileged: true as const } : {}),
-    supports: {
-      workspaceScope: ["none", "explicit_paths", "workspace", "workspace_plus"],
-      // The thin compatibility path only owns native CLI controls. It does
-      // not parse or synchronize ambient role/configuration state.
-      ambientConfig: ["native"],
-      memory: ["disabled", "session_only", "native"],
-      // These are provider-native controls, not an OS sandbox claim.
-      sandboxStrength: ["none", "provider_policy"],
-      networkDenial: [],
-      networkEnforcement: {
-        gatewayDiscoveryEgress: "unenforced",
-        providerControlEgress: "unenforced",
-        modelEgress: "unenforced",
-        agentToolEgress: "unenforced"
-      },
-      toolPolicy: "unenforced",
-      knownTools: ["request"],
-      writableRoots: "unenforced"
-    }
-  };
-}
-
 function descriptorFor(
   provider: ProviderId,
   driverId: string,
   revision: string,
   operations: readonly string[],
-  hostPrivileged = false
+  fullAccess = false
 ): DriverDescriptor {
   return Object.freeze({
     provider,
@@ -304,15 +273,13 @@ function descriptorFor(
         : "unknown" as const,
       actualModelVerification: provider === "claude" || provider === "codex"
     }),
-    persistenceSuppression: "unknown" as const,
-    access: policyDescriptor(provider, driverId, hostPrivileged),
+    access: Object.freeze({ fullAccess }),
     sessions: Object.freeze({
       callerSuppliedId: true,
       gatewayCreated: true,
       nativeIdCapture: true,
       fork: false
     }),
-    ephemeralCrashContainment: "unverified" as const,
     evidence: Object.freeze({
       descriptorHash: `compat:${provider}:${driverId}:${revision}`,
       observedAt: new Date(0).toISOString()
@@ -425,11 +392,9 @@ export interface CompatArgvOptions {
   resumeId?: string | null;
   /** When true, keep provider-local session (no --ephemeral). */
   durableSession?: boolean;
-  /** Provider-native ambient configuration boundary selected by policy. */
-  ambientConfig?: "isolated" | "minimal" | "native";
-  /** Normalized memory policy; native memory must not be silently disabled. */
+  /** Native memory stays on only for Antigravity and resumed turns. */
   memory?: "disabled" | "session_only" | "native";
-  /** Normalized side-effect policy used to apply Grok's native tool controls. */
+  /** Side-effect scope derived from the caller's access; drives each CLI's native permission mode. */
   sideEffect?: "read_only" | "workspace_write" | "external_write";
   /** Agy-only: explicit native automatic approval of all permission requests. */
   nativePermissions?: "full_access";
@@ -691,13 +656,10 @@ function compatibilityCodexSandbox(
   spec: OperationSpec,
   context: DriverExecutionContext
 ): CodexAppServerTurnSandbox {
-  if (context.policy?.sideEffect !== "workspace_write") {
+  if (context.access !== "workspace_write") {
     return Object.freeze({ mode: "read_only", networkAccess: false });
   }
-  const roots = [spec.executionCwd, ...(context.policy.writableRoots ?? [])]
-    .map(root => resolve(spec.executionCwd, root));
-  const writableRoots = [...new Set(roots)].sort((left, right) => left.localeCompare(right));
-  return Object.freeze({ mode: "workspace_write", networkAccess: false, writableRoots });
+  return Object.freeze({ mode: "workspace_write", networkAccess: false, writableRoots: [spec.executionCwd] });
 }
 
 function compatibilityCodexTurn(
@@ -738,11 +700,11 @@ function createSimpleDriver(
   driverId: string,
   revision: string,
   operations: readonly string[],
-  hostPrivileged = false
+  fullAccess = false
 ): ProviderDriver {
   const primaryOperation = operations[0]!;
   const allowed = new Set(operations);
-  const descriptor = descriptorFor(provider, driverId, revision, operations, hostPrivileged);
+  const descriptor = descriptorFor(provider, driverId, revision, operations, fullAccess);
   const executable = options.config.providers[provider].binary;
   const timeoutMs = options.config.timeouts.requestMs;
   const maxOutputBytes = options.config.output.maxBytes;
@@ -792,18 +754,12 @@ function createSimpleDriver(
       if (spec.provider !== provider || spec.driverId !== driverId || !allowed.has(spec.operationId)) {
         throw new Error(`capability_unavailable: operation is not bound to ${driverId}`);
       }
-      if (hostPrivileged) {
-        const policy = context.policy;
-        const trusted = options.config.sideEffects.hostPrivilegedRouting === "trusted_workspace";
-        if (policy?.riskAcknowledgement !== "host_privileged_native_memory" && !trusted) {
-          throw new Error("host_privilege_acknowledgement_required: Antigravity requires riskAcknowledgement");
-        }
+      const access = context.access ?? "read_only";
+      if (access === "full_access" && !fullAccess) {
+        throw new Error(`policy_denied: ${driverId} has no native full-access mode`);
       }
       const data = binding(spec);
       const resume = isResumeOperation(spec.operationId);
-      if (resume && context.policy && !context.policy.continuationIntent) {
-        throw new Error("policy_denied: multi-turn resume requires continuation intent");
-      }
       const agentPrompt = promptOf(spec);
       const resumeId = resume ? resumeNativeId(data, provider) : undefined;
       if (resume && !resumeId) {
@@ -835,12 +791,11 @@ function createSimpleDriver(
               sessionId: captureSessionId,
               resumeId: resumeId ?? null,
               durableSession: resume || provider === "codex" || provider === "agy",
-              ambientConfig: context.policy?.ambientConfig ?? "native",
-              memory: context.policy?.memory ?? "disabled",
-              sideEffect: context.policy?.sideEffect ?? "read_only",
-              ...(context.policy?.nativePermissions === "full_access"
-                ? { nativePermissions: "full_access" as const }
-                : {}),
+              memory: provider === "agy" ? "native" : resume ? "session_only" : "disabled",
+              sideEffect: access === "read_only" ? "read_only"
+                : access === "workspace_write" ? "workspace_write"
+                : "external_write",
+              ...(access === "full_access" ? { nativePermissions: "full_access" as const } : {}),
               logFile: agyLogFile ?? null
             }),
         cwd: spec.executionCwd,

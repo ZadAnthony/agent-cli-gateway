@@ -3,13 +3,11 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { normalizeJobEvent } from "../src/events/normalize.js";
-import { EventRepository } from "../src/events/repository.js";
 import { JobRepository } from "../src/jobs/repository.js";
 import { SessionRepository } from "../src/sessions/repository.js";
-import { SessionService, type CreatePersistentSessionInput } from "../src/sessions/service.js";
+import type { CreatePersistentSessionInput } from "../src/sessions/service.js";
 import { StateStore } from "../src/state/store.js";
-import { createFixtureDirectory, inspectStateRows, openFixtureStateStore } from "../src/state/testing.js";
+import { createFixtureDirectory } from "../src/state/testing.js";
 
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
 const WORKSPACE = `sha256:${"a".repeat(64)}`;
@@ -26,8 +24,7 @@ function session(overrides: Partial<CreatePersistentSessionInput> = {}): CreateP
     requestedModel: null,
     actualModel: null,
     effort: null,
-    executionAccessProfile: {},
-    policyRevision: "policy-v1",
+    access: "workspace_write",
     providerFingerprint: FINGERPRINT,
     origin: "known_native",
     ...overrides
@@ -43,144 +40,6 @@ function publicJob(repository: JobRepository, suffix: string) {
   });
 }
 
-describe("Task 11 important event regressions", () => {
-  it("retains stable native-id receipts after output eviction", () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const jobs = new JobRepository(fixture.store);
-      const job = publicJob(jobs, "receipt");
-      const events = new EventRepository(fixture.store, { maxEventsPerJob: 2 });
-      const first = events.append({
-        jobId: job.jobId, nativeEventId: "native-1", kind: "status", payload: { status: "one" }
-      });
-      events.append({ jobId: job.jobId, nativeEventId: "native-2", kind: "status", payload: { status: "two" } });
-      events.append({ jobId: job.jobId, nativeEventId: "native-3", kind: "status", payload: { status: "three" } });
-      expect(inspectStateRows(fixture.databasePath, "job_events").map(row => row.sequence)).toEqual([2, 3]);
-
-      const replay = events.append({
-        jobId: job.jobId, nativeEventId: "native-1", kind: "status", payload: { status: "changed" }
-      });
-      expect(replay).toEqual(first);
-      expect(inspectStateRows(fixture.databasePath, "job_events").map(row => row.sequence)).toEqual([2, 3]);
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("uses one queue cap for repository terminal events, protects terminal, and rejects late events", () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const jobs = new JobRepository(fixture.store, { maxEventsPerJob: 2 });
-      const job = publicJob(jobs, "terminal-cap");
-      const events = new EventRepository(fixture.store, { maxEventsPerJob: 2 });
-      for (const value of ["one", "two", "three"]) {
-        events.append({ jobId: job.jobId, kind: "status", payload: { status: value } });
-      }
-      jobs.requestCancellationById(job.jobId);
-
-      const page = events.list({ jobId: job.jobId });
-      expect(page.events).toHaveLength(2);
-      expect(page.events.at(-1)).toMatchObject({ kind: "completed", payload: { state: "cancelled" } });
-      expect(() => events.append({ jobId: job.jobId, kind: "status", payload: { status: "late" } }))
-        .toThrowError(expect.objectContaining({ code: "job_terminal" }));
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("persists the effective queue cap across repository options, instances, and restart", () => {
-    const directory = createFixtureDirectory();
-    const path = join(directory, "state.sqlite");
-    const firstStore = StateStore.open({ path });
-    let jobId = "";
-    try {
-      const jobs = new JobRepository(firstStore);
-      const job = publicJob(jobs, "persisted-cap");
-      jobId = job.jobId;
-      const events = new EventRepository(firstStore, { maxEventsPerJob: 2 });
-      for (const value of ["one", "two", "three"]) {
-        events.append({ jobId, kind: "status", payload: { status: value } });
-      }
-    } finally {
-      firstStore.close();
-    }
-
-    const secondStore = StateStore.open({ path });
-    try {
-      new JobRepository(secondStore).requestCancellationById(jobId);
-      const page = new EventRepository(secondStore).list({ jobId });
-      expect(page.events).toHaveLength(2);
-      expect(page.events.at(-1)?.kind).toBe("completed");
-    } finally {
-      secondStore.close();
-    }
-  });
-
-  it("compacts adjacent batch deltas before sequence allocation without rewriting published rows", () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const jobs = new JobRepository(fixture.store);
-      const job = publicJob(jobs, "batch-compaction");
-      const events = new EventRepository(fixture.store, { maxTextDeltaBytes: 8 });
-      const published = events.append({
-        jobId: job.jobId, kind: "message_delta", payload: { text: "published" }
-      });
-      const compacted = events.appendBatch([
-        { jobId: job.jobId, kind: "message_delta", payload: { text: "abcd" } },
-        { jobId: job.jobId, kind: "message_delta", payload: { text: "efgh" } },
-        { jobId: job.jobId, kind: "message_delta", payload: { text: "ijkl" } }
-      ]);
-
-      expect(compacted).toHaveLength(2);
-      expect(compacted.map(event => event.payload.text)).toEqual(["abcdefgh", "ijkl"]);
-      expect(compacted.map(event => event.sequence)).toEqual([published.sequence + 1, published.sequence + 2]);
-      expect(events.list({ jobId: job.jobId }).events[0]).toEqual(published);
-
-      const redacted = new EventRepository(fixture.store, {
-        maxTextDeltaBytes: 8,
-        knownSecrets: ["secret-value"]
-      }).appendBatch([
-        { jobId: job.jobId, kind: "message_delta", payload: { text: "secret-" } },
-        { jobId: job.jobId, kind: "message_delta", payload: { text: "value" } }
-      ]);
-      expect(redacted.map(event => event.payload.text).join("")).toBe("[REDACTED]");
-    } finally {
-      fixture.close();
-    }
-  });
-});
-
-describe("Task 11 important session regressions", () => {
-  it("accepts only the normalized execution access-profile allowlist", () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const service = new SessionService(new SessionRepository(fixture.store));
-      expect(() => service.create(session({
-        gatewaySessionId: "unsafe-profile",
-        executionAccessProfile: { prompt: "do not persist", nested: { credential: "secret" } }
-      }))).toThrow();
-      expect(inspectStateRows(fixture.databasePath, "sessions")).toEqual([]);
-
-      expect(service.create(session({
-        gatewaySessionId: "safe-profile",
-        executionAccessProfile: {
-          workspaceScope: "workspace",
-          memory: "session_only",
-          sandboxStrength: "provider_policy",
-          sideEffect: "read_only"
-        }
-      })).executionAccessProfile).toEqual({
-        workspaceScope: "workspace",
-        memory: "session_only",
-        sandboxStrength: "provider_policy",
-        sideEffect: "read_only"
-      });
-    } finally {
-      fixture.close();
-    }
-  });
-});
-
 describe("Task 11 important state and normalization regressions", () => {
   it("allows WAL readers during a writer and uses projected indexed session latest fields", () => {
     const directory = createFixtureDirectory();
@@ -189,14 +48,12 @@ describe("Task 11 important state and normalization regressions", () => {
     const secondStore = StateStore.open({ path, busyTimeoutMs: 20 });
     try {
       const jobs = new JobRepository(firstStore);
-      const job = publicJob(jobs, "wal-read");
+      publicJob(jobs, "wal-read");
       const firstSessions = new SessionRepository(firstStore);
       firstSessions.create(session({ gatewaySessionId: "projected-latest" }));
-      const secondEvents = new EventRepository(secondStore);
       const secondSessions = new SessionRepository(secondStore);
 
       firstStore.transaction(() => {
-        expect(secondEvents.list({ jobId: job.jobId })).toEqual({ events: [], nextCursor: null });
         expect(secondSessions.findLatest("claude", WORKSPACE)).toMatchObject({
           gatewaySessionId: "projected-latest"
         });
@@ -209,7 +66,7 @@ describe("Task 11 important state and normalization regressions", () => {
           "provider", "workspace_identity", "state", "last_used_at"
         ]));
         const indexes = database.prepare("PRAGMA index_list(sessions)").all() as Array<{ name: string }>;
-        expect(indexes.map(index => index.name)).toContain("sessions_latest_identity");
+        expect(indexes.map(index => index.name)).toContain("sessions_latest");
       } finally {
         database.close();
       }
@@ -217,40 +74,5 @@ describe("Task 11 important state and normalization regressions", () => {
       secondStore.close();
       firstStore.close();
     }
-  });
-
-  it("truncates UTF-8 safely in linear work and rejects oversized input before normalization", () => {
-    const event = normalizeJobEvent({
-      jobId: "job-utf8",
-      kind: "message_delta",
-      payload: { text: "🙂x🙂tail" }
-    }, 1, "2026-07-12T00:00:00.000Z", { maxTextDeltaBytes: 5 });
-    expect(event.payload.text).toBe("🙂x");
-    expect(String(event.payload.text)).not.toContain("�");
-    expect(Buffer.byteLength(String(event.payload.text), "utf8")).toBeLessThanOrEqual(5);
-
-    expect(() => normalizeJobEvent({
-      jobId: "job-utf8",
-      kind: "message_delta",
-      payload: { text: "x".repeat(300_000) }
-    }, 2, "2026-07-12T00:00:00.000Z", { maxTextDeltaBytes: 16 * 1024 }))
-      .toThrowError(expect.objectContaining({ code: "event_payload_too_large" }));
-  });
-
-  it("rejects oversized raw text before inspecting redaction secrets", () => {
-    const secrets = new Proxy([] as string[], {
-      get(target, property, receiver) {
-        if (property === "some" || property === Symbol.iterator) {
-          throw new Error("redaction inspected before raw-size gate");
-        }
-        return Reflect.get(target, property, receiver);
-      }
-    });
-    expect(() => normalizeJobEvent({
-      jobId: "job-raw-gate",
-      kind: "message_delta",
-      payload: { text: "🙂".repeat(70_000), ignored: "structurally dropped" }
-    }, 1, "2026-07-12T00:00:00.000Z", { knownSecrets: secrets }))
-      .toThrowError(expect.objectContaining({ code: "event_payload_too_large" }));
   });
 });

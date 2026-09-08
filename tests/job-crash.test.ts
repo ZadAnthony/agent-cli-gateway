@@ -3,13 +3,11 @@ import { describe, expect, it, vi } from "vitest";
 
 import { defaultGatewayConfig } from "../src/config/schema.js";
 import { ExecutionService, type ExecutionCreateRequest } from "../src/execution/service.js";
-import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
 import { JobDispatcher } from "../src/jobs/dispatcher.js";
 import type { OperationRegistry, ResolvedOperation } from "../src/jobs/operationRegistry.js";
 import { JobRepository } from "../src/jobs/repository.js";
 import type { JobLockRequest, OperationSpec } from "../src/jobs/types.js";
 import { JobWorker, type JobCrashPoint } from "../src/jobs/worker.js";
-import { driverEnforcementMatrix } from "../src/policy/enforcementMatrix.js";
 import type { BindingFacts } from "../src/execution/service.js";
 import { openFixtureStateStore } from "../src/state/testing.js";
 
@@ -27,9 +25,7 @@ function operation() {
       operationId: "codex.request",
       provider: "codex" as const,
       driverId: "codex.exec",
-      routeDecisionId: "decision-crash",
       contextManifestId: "context-crash",
-      policyRevision: "policy-1",
       payloadId: "payload-crash",
       argumentDigest: "sha256:crash"
     },
@@ -45,7 +41,7 @@ function resolvingRegistry(locks: readonly JobLockRequest[]): OperationRegistry 
     requestToolName: "codex_exec",
     arguments: { prompt: "worker lock fixture" },
     locks,
-    revisions: { catalog: "fixture-catalog", router: "fixture-router", policy: "fixture-policy" }
+    binding: { access: "workspace_write", modelPolicy: "provider_default", requestedModel: null, effort: null }
   };
   return { resolve: vi.fn(() => resolved) } as unknown as OperationRegistry;
 }
@@ -75,35 +71,21 @@ const crashPoints: Array<{
 ];
 
 const durableConfig = defaultGatewayConfig();
-const durablePolicy = normalizeExecutionPolicy({
-  gatewayPersistenceMode: "durable",
-  sideEffect: "read_only",
-  memory: "disabled"
-}, { provider: "codex" });
 
 function durableRouting(): BindingFacts {
   return {
-    catalogRevision: "crash-catalog",
-    policyRevision: "crash-policy",
     candidates: [{
       provider: "codex",
       operationId: "codex.request",
       driverId: "codex.exec_review",
       availability: "available",
-      maturity: "stable",
-      driverMaturity: "stable",
-      disposition: "exposed",
-      registered: true,
       authentication: "ready",
       requestedModelEligibility: "eligible",
-      inputModalities: ["text"],
-      operationRequirements: { sideEffect: "read_only", workspaceScope: "workspace", networkDomains: [], tools: [] },
-      policyDescriptor: driverEnforcementMatrix["codex.exec_review"].descriptor,
+      access: { fullAccess: false },
       nativeFallbackControl: "verified_absent",
       actualModelVerification: true
     }],
-    enabledProviders: ["codex"],
-    experimentalOperationOptIns: []
+    enabledProviders: ["codex"]
   };
 }
 
@@ -111,7 +93,6 @@ function canonicalJob(repository: JobRepository, suffix: string) {
   const service = new ExecutionService({
     repository,
     config: durableConfig,
-    bindingRevision: "crash-router",
     bindingFacts: durableRouting,
     driverBinding: () => ({
       descriptorHash: "crash-descriptor",
@@ -125,7 +106,7 @@ function canonicalJob(repository: JobRepository, suffix: string) {
     responseMode: "async",
     route: { provider: "codex", operationId: "codex.request" },
     arguments: { prompt: suffix, cwd: process.cwd() },
-    policy: durablePolicy,
+    access: "read_only",
     modelPolicy: "provider_default",
     idempotencyKey: `canonical-${suffix}`
   }).job;
@@ -243,16 +224,6 @@ describe("durable job crash recovery", () => {
       const row = database.prepare("SELECT operation_spec_json AS value FROM jobs WHERE job_id = ?").get(jobId) as { value: string };
       database.prepare("UPDATE jobs SET operation_spec_json = ? WHERE job_id = ?")
         .run(JSON.stringify({ ...JSON.parse(row.value), argumentDigest: "sha256:corrupt" }), jobId);
-    }],
-    ["routeDecision", (database: InstanceType<typeof DatabaseSync>, jobId: string) => {
-      const row = database.prepare(`
-        SELECT d.route_decision_id AS id, d.payload_json AS value
-        FROM route_decisions d JOIN jobs j ON j.route_decision_id = d.route_decision_id WHERE j.job_id = ?
-      `).get(jobId) as { id: string; value: string };
-      const decision = JSON.parse(row.value);
-      decision.revisions.policy = "policy-corrupt";
-      database.prepare("UPDATE route_decisions SET payload_json = ? WHERE route_decision_id = ?")
-        .run(JSON.stringify(decision), row.id);
     }]
   ] as const)("rejects a persisted %s mismatch before provider spawn", async (_field, corrupt) => {
     const fixture = openFixtureStateStore();

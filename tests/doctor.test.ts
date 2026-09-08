@@ -9,11 +9,8 @@ import { FileDiscoveryCache, MemoryDiscoveryCache } from "../src/discovery/cache
 import { DiscoveryManager } from "../src/discovery/manager.js";
 import type { DiscoverySnapshot } from "../src/discovery/types.js";
 import { runDoctor, doctorText } from "../src/doctor.js";
-import { JobRepository } from "../src/jobs/repository.js";
 import { GATEWAY_PACKAGE_VERSION } from "../src/jobs/runtimeRevisions.js";
-import { PolicyDenialRepository } from "../src/policy/denials.js";
 import type { CommandRunner } from "../src/process/runner.js";
-import { openFixtureStateStore } from "../src/state/testing.js";
 
 function cachedSnapshot(config: NormalizedGatewayConfig): DiscoverySnapshot {
   const snapshot = structuredClone(unknownDiscoverySnapshot(config));
@@ -99,51 +96,6 @@ describe("doctor", () => {
     } finally {
       vi.unstubAllEnvs();
       await rm(directory, { recursive: true, force: true });
-    }
-  });
-
-  it("surfaces only bounded aggregate policy-denial diagnostics", async () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const denials = new PolicyDenialRepository(fixture.store);
-      const input = {
-        publicOperation: "grok_x_search",
-        operationId: "grok.x_search",
-        provider: "grok" as const,
-        phase: "routing",
-        code: "policy_denied",
-        reason: "experimental_opt_in_required",
-        responseMode: "sync" as const
-      };
-      denials.record(input);
-      denials.record(input);
-      const config = normalizeGatewayConfig({});
-      const result = await runDoctor({
-        config,
-        configPath: "/tmp/config.json",
-        loaded: false,
-        valid: true,
-        discoveryCache: await cacheWith(cachedSnapshot(config)),
-        nodeVersion: "22.0.0",
-        platform: "linux",
-        liveProbe: false,
-        jobRepository: new JobRepository(fixture.store)
-      });
-
-      expect(result.report.policyDenials).toEqual({
-        windowDays: 7,
-        total: 2,
-        top: [{
-          ...input,
-          count: 2,
-          firstSeenAt: "2026-07-11T00:00:00.000Z",
-          lastSeenAt: "2026-07-11T00:00:00.000Z"
-        }]
-      });
-      expect(JSON.stringify(result.report.policyDenials)).not.toContain("prompt");
-      expect(doctorText(result.report)).toContain("Policy denials (7d): 2");
-    } finally {
-      fixture.close();
     }
   });
 
@@ -237,26 +189,30 @@ describe("doctor", () => {
 
   it("marks stale cache explicitly when a requested live probe fails", async () => {
     const config = normalizeGatewayConfig({});
-    class RejectRefreshCache extends MemoryDiscoveryCache {
-      failReplace = false;
-
-      override async replace(snapshot: Parameters<MemoryDiscoveryCache["replace"]>[0]): Promise<void> {
-        if (this.failReplace) throw new Error("cache write failed");
-        await super.replace(snapshot);
-      }
-    }
-    const cache = new RejectRefreshCache();
-    await cache.replace(cachedSnapshot(config));
-    cache.failReplace = true;
+    const cache = await cacheWith(cachedSnapshot(config));
+    const enabledProviders = (Object.keys(config.providers) as Array<keyof typeof config.providers>)
+      .filter(provider => config.providers[provider].enabled);
+    // A generic runner error is absorbed as ordinary probe evidence (still
+    // "live"); only a required probe that actually times out makes the
+    // per-provider refresh itself fail, which is what triggers doctor's
+    // fallback to that provider's cached facts.
     const result = await runDoctor({
       config,
       configPath: "/tmp/config.json",
       loaded: false,
       valid: true,
       discoveryCache: cache,
-      runner: async () => {
-        throw new Error("probe failed");
-      },
+      runner: async command => ({
+        command,
+        exitCode: null,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        durationMs: 1,
+        timedOut: true
+      }),
       nodeVersion: "22.13.0",
       platform: "linux",
       liveProbe: true
@@ -264,12 +220,17 @@ describe("doctor", () => {
 
     expect(result.report.catalogs).toMatchObject({
       source: "cache",
-      observedAt: "2026-07-11T00:00:00.000Z",
-      refreshFailure: { code: "catalog_unavailable", reason: "catalog_publication_failed" }
+      refreshFailure: { code: "catalog_unavailable", reason: "refresh_deadline_exceeded" }
     });
-    expect(result.report.warnings).toEqual([
-      expect.stringContaining("cached snapshot from 2026-07-11T00:00:00.000Z")
-    ]);
+    expect(result.report.providers.filter(provider => provider.enabled).every(provider => provider.source === "cache"))
+      .toBe(true);
+    expect(result.report.warnings).toHaveLength(enabledProviders.length);
+    for (const provider of enabledProviders) {
+      expect(result.report.warnings.some(warning =>
+        warning.startsWith(`${provider}: live CLI probe timed out or failed`) &&
+        warning.includes("cached state from 2026-07-11T00:00:00.000Z")
+      )).toBe(true);
+    }
   });
 
   it("forces a fresh refresh when a manager already has current data and clears its deadline timer", async () => {

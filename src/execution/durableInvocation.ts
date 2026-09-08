@@ -2,13 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { isNodeTimerDelayMs, type NormalizedGatewayConfig } from "../config/schema.js";
 import type { DiscoveryManager } from "../discovery/manager.js";
-import { EventRepository } from "../events/repository.js";
 import { JobRepository } from "../jobs/repository.js";
 import { JobError, type DurableJobRecord, type OperationSpec } from "../jobs/types.js";
 import type { OperationRegistry } from "../jobs/operationRegistry.js";
 import { JobWorker, type JobExecutionContext, type JobPreflightContext } from "../jobs/worker.js";
-import { NormalizedExecutionPolicySchema } from "../policy/normalize.js";
-import type { NormalizedExecutionPolicy } from "../policy/types.js";
+import type { Access } from "../policy/access.js";
 import { SessionService } from "../sessions/service.js";
 import { knownSecrets } from "../security/redact.js";
 import { sanitizeOutputReferences, sanitizeStructuredOutput } from "./resultProjection.js";
@@ -76,7 +74,6 @@ export interface DurableInvocationAdapterOptions {
   readonly acquireFreshness?: (provider: ProviderId) => Promise<DiscoveryDriverGeneration>;
   readonly config: NormalizedGatewayConfig;
   readonly sessionService?: SessionService;
-  readonly eventRepository?: EventRepository;
   readonly runtime?: InvocationRuntime;
   /** Explicitly test-only: production execution always proves all_closed. */
   readonly allowProcessFreeSuccessForTest?: boolean;
@@ -92,7 +89,6 @@ export interface DurableInvocationWorkerRequest {
   readonly jobId: string;
   readonly fence: number;
   readonly ownerId: string;
-  readonly policyRevision?: string;
   readonly repository: JobRepository;
   readonly discovery: Pick<DiscoveryManager, "current">;
   readonly catalog: Pick<VerifiedDriverCatalog, "resolveBound">;
@@ -101,7 +97,6 @@ export interface DurableInvocationWorkerRequest {
   /** Keeps OperationRegistry bound to the unscoped runtime config when drivers use a persisted job budget. */
   readonly registryConfig?: NormalizedGatewayConfig;
   readonly sessionService?: SessionService;
-  readonly eventRepository?: EventRepository;
   /** Isolated test fixture only; production resolves the canonical registry. */
   readonly registry?: OperationRegistry;
   /** Isolated test fixtures only; production calls must prove all_closed. */
@@ -112,8 +107,7 @@ interface PreparedDurableInvocation {
   readonly spec: OperationSpec;
   readonly bound: BoundInvocationV1;
   readonly verified: VerifiedExecutionDriver;
-  readonly policy: NormalizedExecutionPolicy;
-  readonly contextTransferMode: "task_only" | "scoped" | "handoff";
+  readonly access: Access;
   readonly modelPolicy: "exact" | "provider_default";
   readonly requestedModel: string | null;
   readonly effort: string | null;
@@ -151,8 +145,7 @@ export class DurableInvocationAdapter {
       spec,
       bound,
       verified,
-      policy,
-      contextTransferMode,
+      access,
       modelPolicy,
       requestedModel,
       effort,
@@ -209,20 +202,6 @@ export class DurableInvocationAdapter {
           authorizeSpawn: context.authorizeProviderSpawn,
           authorizeControlStage: context.authorizeProcessControl,
           onSpawn: context.recordSpawnedProcess
-        },
-        events: {
-          emit: event => {
-            // A provider terminal frame is evidence, not authority to publish
-            // a durable terminal result before normalization/session commits.
-            if (event.kind === "completed") return;
-            this.options.eventRepository?.append({
-              jobId: context.job.jobId,
-              kind: event.kind,
-              observedAt: event.observedAt,
-              ...(event.nativeEventId ? { nativeEventId: event.nativeEventId } : {}),
-              payload: structuredClone(event.payload) as Record<string, unknown>
-            });
-          }
         }
       });
       if (!outcome.ok) {
@@ -275,15 +254,7 @@ export class DurableInvocationAdapter {
             requestedModel,
             actualModel: normalized.actualModel ?? null,
             effort,
-            executionAccessProfile: {
-              workspaceScope: policy.workspaceScope,
-              memory: policy.memory,
-              sandboxStrength: policy.requiredSandboxStrength,
-              sideEffect: policy.sideEffect,
-              ...(policy.nativePermissions === "full_access" ? { nativePermissions: "full_access" as const } : {}),
-              writableRoots: [...policy.writableRoots]
-            },
-            policyRevision: spec.policyRevision,
+            access,
             providerFingerprint: verified.binding.descriptorHash,
             contextManifestId: spec.contextManifestId,
             origin: "gateway_created"
@@ -317,15 +288,7 @@ export class DurableInvocationAdapter {
           requestedModel,
           actualModel: normalized.actualModel ?? null,
           effort,
-          executionAccessProfile: {
-            workspaceScope: policy.workspaceScope,
-            memory: policy.memory,
-            sandboxStrength: policy.requiredSandboxStrength,
-            sideEffect: policy.sideEffect,
-            ...(policy.nativePermissions === "full_access" ? { nativePermissions: "full_access" as const } : {}),
-            writableRoots: [...policy.writableRoots]
-          },
-          policyRevision: spec.policyRevision,
+          access,
           providerFingerprint: verified.binding.descriptorHash,
           contextManifestId: spec.contextManifestId,
           origin: "gateway_created"
@@ -380,27 +343,8 @@ export class DurableInvocationAdapter {
   private async resolveBoundInvocation(context: JobPreflightContext): Promise<PreparedDurableInvocation> {
     const spec = context.operation.spec;
     const envelope = this.options.repository.executionEnvelope(context.job.jobId);
-    if (!isRecord(envelope.routeDecision)) incompatible("legacy_binding_incomplete");
-    const route = envelope.routeDecision;
-    const accessProfile = route.executionAccessProfile;
-    if (!isRecord(accessProfile) || Object.keys(accessProfile).length === 0) {
-      incompatible("legacy_binding_incomplete");
-    }
-    const parsedPolicy = NormalizedExecutionPolicySchema.safeParse(accessProfile);
-    if (!parsedPolicy.success) incompatible("legacy_binding_incomplete");
-    const contextTransferMode = route.contextTransferMode;
-    if (contextTransferMode !== "task_only" && contextTransferMode !== "scoped" && contextTransferMode !== "handoff") {
-      incompatible("legacy_binding_incomplete");
-    }
-    const modelPolicy = route.modelPolicy;
-    const requestedModel = route.requestedModel;
-    const effort = route.effort;
-    if ((modelPolicy !== "exact" && modelPolicy !== "provider_default") ||
-        (requestedModel !== null && typeof requestedModel !== "string") ||
-        (effort !== null && typeof effort !== "string") ||
-        (modelPolicy === "exact" && typeof requestedModel !== "string")) {
-      incompatible("legacy_binding_incomplete");
-    }
+    // OperationRegistry already proved the persisted binding is well-formed.
+    const { access, modelPolicy, requestedModel, effort } = context.operation.binding;
     if (!isRecord(envelope.payload)) incompatible("legacy_binding_incomplete");
     const executionTimeoutMs = storedExecutionTimeoutMs(envelope.payload);
     const continuationOperation = isContinuationOperation(spec.operationId);
@@ -451,8 +395,7 @@ export class DurableInvocationAdapter {
       : await this.options.catalog.resolveBound(spec, snapshot);
     if (!verified) incompatible("verified_binding_unavailable");
     const expectedManifest = executionContextManifestId({
-      contextTransferMode,
-      policy: parsedPolicy.data,
+      access,
       modelPolicy,
       ...(requestedModel ? { requestedModel } : {}),
       ...(effort ? { effort } : {}),
@@ -480,22 +423,17 @@ export class DurableInvocationAdapter {
       },
       arguments: structuredClone(context.operation.arguments),
       cwd: { executionCwd: spec.executionCwd, cwdIdentity: spec.cwdIdentity },
-      policy: parsedPolicy.data,
+      access,
       model: { policy: modelPolicy, requestedModel, effort },
       session: sessionBinding ? structuredClone(sessionBinding) : null,
       context: {
         contractVersion: spec.contractVersion,
         stateSchemaVersion: spec.stateSchemaVersion,
         operationSpecVersion: spec.version,
-        catalogRevision: spec.catalogRevision,
-        routerRevision: spec.routerRevision,
-        routeDecisionId: spec.routeDecisionId,
         contextManifestId: spec.contextManifestId,
-        policyRevision: spec.policyRevision,
         executionConfigRevision: spec.executionConfigRevision,
         payloadId: spec.payloadId,
-        argumentDigest: spec.argumentDigest,
-        contextTransferMode
+        argumentDigest: spec.argumentDigest
       },
       limits: {
         timeoutMs: executionTimeoutMs ?? this.options.config.timeouts.requestMs,
@@ -509,8 +447,7 @@ export class DurableInvocationAdapter {
       spec,
       bound,
       verified,
-      policy: parsedPolicy.data,
-      contextTransferMode,
+      access,
       modelPolicy,
       requestedModel,
       effort,
@@ -534,12 +471,10 @@ export async function runDurableInvocationWorker(
     ...(request.acquireFreshness ? { acquireFreshness: request.acquireFreshness } : {}),
     config: request.config,
     ...(request.sessionService ? { sessionService: request.sessionService } : {}),
-    ...(request.eventRepository ? { eventRepository: request.eventRepository } : {}),
     ...(request.allowProcessFreeSuccessForTest ? { allowProcessFreeSuccessForTest: true } : {})
   });
   return await new JobWorker(request.repository, {
     ownerId: request.ownerId,
-    ...(request.policyRevision ? { policyRevision: request.policyRevision } : {}),
     config: request.registryConfig ?? request.config,
     ...(request.registry ? { registry: request.registry } : {}),
     preflight: context => adapter.preflight(context),

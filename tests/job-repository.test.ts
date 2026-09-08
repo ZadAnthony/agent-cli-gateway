@@ -1,24 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
 
 import { JobRepository } from "../src/jobs/repository.js";
-import type { OperationSpec } from "../src/jobs/types.js";
 import { JOB_STATE_ACCESS } from "../src/state/store.js";
 import {
-  fixtureRouteDecision,
   inspectStateRows,
   openFixtureStateStore
 } from "../src/state/testing.js";
 
 function operation(suffix = "1", overrides: Record<string, unknown> = {}) {
-  const operationSpec: OperationSpec = {
+  const operationSpec = {
     version: 1,
     operationId: "codex.request",
     provider: "codex",
     driverId: "codex.exec",
-    routeDecisionId: `decision-${suffix}`,
     contextManifestId: `context-${suffix}`,
-    policyRevision: "policy-1",
     payloadId: `payload-${suffix}`,
     argumentDigest: `sha256:arguments-${suffix}`
   };
@@ -272,9 +267,6 @@ describe("JobRepository durable state machine", () => {
         }
       });
       expect(repository.claimNextQueued("dispatcher-after-spawn-failed")).toBeUndefined();
-      expect(inspectStateRows(fixture.databasePath, "job_events").at(-1)).toMatchObject({
-        event_kind: "completed", event_json: expect.stringContaining('"state":"failed"')
-      });
       expect(() => repository.failDispatchSpawn(job.jobId, claim.fence, "dispatcher-spawn-failed"))
         .toThrowError(expect.objectContaining({ code: "stale_fence" }));
     } finally {
@@ -324,9 +316,6 @@ describe("JobRepository durable state machine", () => {
       }
       expect(repository.get(unrelated.jobId)).toMatchObject({ state: "queued" });
       expect(repository.get(active.jobId)).toMatchObject({ state: "running", fence: activeClaim.fence });
-      expect(inspectStateRows(fixture.databasePath, "job_events").filter(event =>
-        [first.jobId, second.jobId, third.jobId].includes(event.job_id as string)
-      )).toHaveLength(3);
 
       const fresh = repository.create(operation("dispatch-failure-fresh", {
         payload: sessionPayload("gateway-failure-fresh", "dispatch-failure-native"), locks: []
@@ -338,23 +327,17 @@ describe("JobRepository durable state machine", () => {
     }
   });
 
-  it("atomically commits decision, payload, idempotency, and dispatch intent", () => {
+  it("atomically commits payload, idempotency, and dispatch intent", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
       const request = operation("atomic");
       const job = repository.createBound({
         requestHash: request.requestHash,
-        decision: fixtureRouteDecision("atomic", {
-          routeDecisionId: request.operationSpec.routeDecisionId
-        }),
         job: { ...request, idempotencyKey: "key-atomic" }
       });
 
       expect(job.state).toBe("queued");
-      expect(inspectStateRows(fixture.databasePath, "route_decisions")[0]).toMatchObject({
-        route_decision_id: request.operationSpec.routeDecisionId
-      });
       const [jobRow] = inspectStateRows(fixture.databasePath, "jobs");
       expect(jobRow).toMatchObject({ state: "queued", dispatch_intent_at: expect.any(String) });
       expect(String(jobRow.operation_spec_json)).toContain(request.operationSpec.payloadId);
@@ -365,16 +348,8 @@ describe("JobRepository durable state machine", () => {
       expect(JSON.stringify(inspectStateRows(fixture.databasePath, "job_payloads"))).toContain("payload-only secret");
       expect(inspectStateRows(fixture.databasePath, "idempotency_keys")[0]).toMatchObject({
         key: "key-atomic",
-        job_id: job.jobId,
-        route_decision_id: request.operationSpec.routeDecisionId
+        job_id: job.jobId
       });
-      const backup = readFileSync(fixture.store.createSanitizedBackup(fixture.backupDirectory), "utf8");
-      expect(backup).not.toContain(request.operationSpec.payloadId);
-      expect(backup).not.toContain(request.operationSpec.contextManifestId);
-      expect(JSON.parse(backup)).toMatchObject({
-        jobs: [expect.objectContaining({ operationVersion: null, operationPayloadId: null })]
-      });
-      expect(backup).not.toContain("payload-only secret");
     } finally {
       fixture.close();
     }
@@ -391,14 +366,11 @@ describe("JobRepository durable state machine", () => {
         });
         expect(() => repository.createBound({
           requestHash: request.requestHash,
-          decision: fixtureRouteDecision(point, {
-            routeDecisionId: request.operationSpec.routeDecisionId
-          }),
           job: { ...request, idempotencyKey: `key-${point}` }
         })).toThrow(`crash:${point}`);
-        for (const table of [
-          "route_decisions", "jobs", "job_payloads", "idempotency_keys"
-        ]) expect(inspectStateRows(fixture.databasePath, table)).toEqual([]);
+        for (const table of ["jobs", "job_payloads", "idempotency_keys"]) {
+          expect(inspectStateRows(fixture.databasePath, table)).toEqual([]);
+        }
       } finally {
         fixture.close();
       }
@@ -522,10 +494,6 @@ describe("JobRepository durable state machine", () => {
       expect(repository.locksFor(job.jobId)).toEqual(
         expect.arrayContaining(request.locks.map(lock => expect.objectContaining({ ...lock, quarantined: true })))
       );
-      expect(inspectStateRows(fixture.databasePath, "job_events").at(-1)).toMatchObject({
-        job_id: job.jobId,
-        event_json: expect.stringContaining("orphan_process_unknown")
-      });
     } finally {
       fixture.close();
     }
@@ -543,7 +511,6 @@ describe("JobRepository durable state machine", () => {
         );
       });
       const jobBefore = inspectStateRows(fixture.databasePath, "jobs");
-      const eventsBefore = inspectStateRows(fixture.databasePath, "job_events");
       fixture.setNow("2026-07-11T00:00:00.001Z");
       killSpy.mockImplementation((pid, signal) => {
         expect(signal).toBe(0);
@@ -566,7 +533,6 @@ describe("JobRepository durable state machine", () => {
       });
       expect(resolved).not.toHaveProperty("quarantined");
       expect(repository.locksFor(job.jobId)).toEqual([]);
-      expect(inspectStateRows(fixture.databasePath, "job_events")).toEqual(eventsBefore);
       expect(inspectStateRows(fixture.databasePath, "jobs")).toEqual([
         expect.objectContaining({
           state: jobBefore[0]!.state,
@@ -603,7 +569,6 @@ describe("JobRepository durable state machine", () => {
       const { job, orphan, identity } = orphanedJob(repository, `resolve-${pidResult}-${groupResult}`);
       const jobsBefore = inspectStateRows(fixture.databasePath, "jobs");
       const locksBefore = inspectStateRows(fixture.databasePath, "resource_locks");
-      const eventsBefore = inspectStateRows(fixture.databasePath, "job_events");
       killSpy.mockImplementation((pid, signal) => {
         expect(signal).toBe(0);
         const result = pid === identity.pid ? pidResult : groupResult;
@@ -619,7 +584,6 @@ describe("JobRepository durable state machine", () => {
       expect(killSpy).toHaveBeenCalledTimes(2);
       expect(inspectStateRows(fixture.databasePath, "jobs")).toEqual(jobsBefore);
       expect(inspectStateRows(fixture.databasePath, "resource_locks")).toEqual(locksBefore);
-      expect(inspectStateRows(fixture.databasePath, "job_events")).toEqual(eventsBefore);
     } finally {
       killSpy.mockRestore();
       fixture.close();
@@ -642,7 +606,6 @@ describe("JobRepository durable state machine", () => {
       const queued = repository.create(operation("resolve-queued"));
       const jobsBefore = inspectStateRows(fixture.databasePath, "jobs");
       const locksBefore = inspectStateRows(fixture.databasePath, "resource_locks");
-      const eventsBefore = inspectStateRows(fixture.databasePath, "job_events");
       killSpy.mockImplementation(() => { throw new Error("process probe must not run"); });
 
       expect(() => repository.resolveOrphanProcessExit(orphaned.jobId, orphan.fence + 1))
@@ -657,7 +620,6 @@ describe("JobRepository durable state machine", () => {
       expect(killSpy).not.toHaveBeenCalled();
       expect(inspectStateRows(fixture.databasePath, "jobs")).toEqual(jobsBefore);
       expect(inspectStateRows(fixture.databasePath, "resource_locks")).toEqual(locksBefore);
-      expect(inspectStateRows(fixture.databasePath, "job_events")).toEqual(eventsBefore);
     } finally {
       killSpy.mockRestore();
       fixture.close();
@@ -773,7 +735,7 @@ describe("JobRepository durable state machine", () => {
     }
   });
 
-  it("completes durable jobs without mutating retained legacy purge tables", async () => {
+  it("completes durable jobs and releases their locks", async () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
@@ -785,7 +747,6 @@ describe("JobRepository durable state machine", () => {
 
       expect(repository.get(job.jobId)).toMatchObject({ state: "succeeded" });
       expect(repository.locksFor(job.jobId)).toEqual([]);
-      expect(inspectStateRows(fixture.databasePath, "purge_audit")).toEqual([]);
     } finally {
       fixture.close();
     }

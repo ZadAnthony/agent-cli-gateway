@@ -11,18 +11,16 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { normalizeGatewayConfig } from "../config/schema.js";
 import type { BinaryIdentity, DiscoverySnapshot, ProviderDiscovery } from "../discovery/types.js";
 import { runInternalDurableWorkerForTest } from "../execution/internalWorkerRuntime.js";
-import { EventRepository } from "../events/repository.js";
-import { computeJobPolicyRevision } from "../jobs/bootstrap.js";
 import { JobRepository } from "../jobs/repository.js";
 import { PROVIDER_ADAPTER_REVISION } from "../jobs/runtimeRevisions.js";
 import type { WorkerSpawnRequest } from "../jobs/types.js";
-import { driverEnforcementMatrix } from "../policy/enforcementMatrix.js";
 import { runOwnedProcess } from "../process/runner.js";
 import type { ProviderDriver } from "../providers/drivers/types.js";
 import { createGatewayServer, type ExecutionBoundProviderSpec } from "../server.js";
 import { workspaceIdentity } from "../sessions/nativeResume.js";
 import { SessionRepository } from "../sessions/repository.js";
 import { SessionService } from "../sessions/service.js";
+import { stateDatabasePath } from "../state/schema.js";
 import { StateStore } from "../state/store.js";
 import type { ProviderId, PreparedCommand } from "../types.js";
 import { VerifiedDriverCatalog } from "../execution/verifiedDriverCatalog.js";
@@ -128,15 +126,6 @@ function smokeDriver(
   const revision = `${driverId}-v1`;
   const descriptorHash = `${driverId}-task18-smoke-descriptor`;
   const operationIds = isAgy ? ["agy.resume_session"] : [`${provider}.request`];
-  const access = structuredClone(driverEnforcementMatrix[driverId].descriptor);
-  if (isCodex) {
-    access.supports = {
-      ...access.supports,
-      workspaceScope: ["workspace", "workspace_plus"],
-      sandboxStrength: ["none", "provider_policy", "os_enforced"],
-      writableRoots: "os_sandbox"
-    };
-  }
   return {
     descriptor: {
       provider,
@@ -151,15 +140,13 @@ function smokeDriver(
         adapterRevision: PROVIDER_ADAPTER_REVISION
       }],
       model: { nativeFallbackControl: isAgy ? "unknown" : "suppressed", actualModelVerification: false },
-      persistenceSuppression: isAgy ? "unavailable" : "unknown",
-      access,
+      access: { fullAccess: isAgy },
       sessions: {
         callerSuppliedId: true,
         gatewayCreated: !isAgy,
         nativeIdCapture: isCodex,
         fork: false
       },
-      ephemeralCrashContainment: "unverified",
       evidence: { descriptorHash, observedAt: "2026-07-14T00:00:00.000Z" }
     },
     discover: async context => ({
@@ -254,7 +241,8 @@ async function smokeRuntimeFixture(): Promise<SmokeRuntimeFixture> {
       claude: { binary: process.execPath },
       codex: { binary: process.execPath },
       grok: { binary: process.execPath },
-      agy: { binary: process.execPath }
+      // 0.5.0 起 agy 默认关闭；smoke 夹具显式启用它。
+      agy: { binary: process.execPath, enabled: true }
     }
   });
   const rendezvousPath = process.env[CLIENT_SMOKE_RENDEZVOUS_ENV];
@@ -313,10 +301,7 @@ async function runClientSmokeWorker(): Promise<void> {
     throw new Error("client_smoke_worker_arguments_invalid");
   }
   const fixture = await smokeRuntimeFixture();
-  const store = StateStore.open({
-    path: join(fixture.stateBaseDir, "state.sqlite"),
-    backupDirectory: join(fixture.stateBaseDir, "backups")
-  });
+  const store = StateStore.open({ path: stateDatabasePath(fixture.stateBaseDir) });
   try {
     const repository = new JobRepository(store);
     const catalog = new VerifiedDriverCatalog({
@@ -328,14 +313,12 @@ async function runClientSmokeWorker(): Promise<void> {
       jobId,
       fence,
       config: fixture.config,
-      policyRevision: computeJobPolicyRevision(fixture.config),
       repository,
       ownerId: `client-smoke-worker:${process.pid}`
     }, {
       discovery: { current: () => fixture.snapshot },
       catalog,
-      sessionService: new SessionService(new SessionRepository(store)),
-      eventRepository: new EventRepository(store)
+      sessionService: new SessionService(new SessionRepository(store))
     });
   } finally {
     store.close();
@@ -366,13 +349,7 @@ async function runClientSmokeServer(): Promise<void> {
       requestedModel: null,
       actualModel: null,
       effort: null,
-      executionAccessProfile: {
-        workspaceScope: "workspace",
-        memory: "native",
-        sandboxStrength: "none",
-        sideEffect: "external_write"
-      },
-      policyRevision: "task18-smoke-policy",
+      access: "workspace_write",
       providerFingerprint: "agy.headless-task18-smoke-descriptor",
       contextManifestId: "task18-smoke-context",
       origin: "known_native"
@@ -390,13 +367,7 @@ async function runClientSmokeServer(): Promise<void> {
       requestedModel: null,
       actualModel: null,
       effort: null,
-      executionAccessProfile: {
-        workspaceScope: "workspace",
-        memory: "native",
-        sandboxStrength: "none",
-        sideEffect: "external_write"
-      },
-      policyRevision: "task18-smoke-policy",
+      access: "workspace_write",
       providerFingerprint: "agy.headless-task18-smoke-descriptor",
       contextManifestId: "task18-smoke-context",
       origin: "known_native"
@@ -414,13 +385,7 @@ async function runClientSmokeServer(): Promise<void> {
       requestedModel: null,
       actualModel: null,
       effort: null,
-      executionAccessProfile: {
-        workspaceScope: "workspace",
-        memory: "session_only",
-        sandboxStrength: "provider_policy",
-        sideEffect: "workspace_write"
-      },
-      policyRevision: "task18-smoke-policy",
+      access: "workspace_write",
       providerFingerprint: "codex.exec_review-task18-smoke-descriptor",
       contextManifestId: "task18-smoke-context",
       origin: "known_native"

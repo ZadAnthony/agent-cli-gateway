@@ -3,7 +3,6 @@ import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
 import { CONTRACT_VERSION, toMcpToolResult } from "../contracts/index.js";
-import { EventRepository } from "../events/repository.js";
 import { JobRepository } from "../jobs/repository.js";
 import type { DurableJobRecord } from "../jobs/types.js";
 import { JOB_FAILURE_REASONS, JOB_FAILURE_STAGES, type JobFailureStage } from "../jobs/types.js";
@@ -30,8 +29,6 @@ export interface JobToolOptions {
   resolveExecutionService?: () => Pick<ExecutionService, "execute"> | undefined;
   jobRepository?: JobRepository;
   resolveJobRepository?: () => JobRepository | undefined;
-  eventRepository?: EventRepository;
-  resolveEventRepository?: () => EventRepository | undefined;
   sessionService?: Pick<SessionService, "get">;
   resolveSessionService?: () => Pick<SessionService, "get"> | undefined;
 }
@@ -137,36 +134,13 @@ function publicIncompatibleReason(result: unknown): string {
 function publicIncompatibleResult(result: unknown): Record<string, unknown> {
   return {
     ok: false,
-    code: "incompatible_job_version",
+    code: "capability_drift",
     message: "This queued job is incompatible with the current verified execution generation.",
     retryable: false,
     details: { reason: publicIncompatibleReason(result) },
     guidance: "Do not retry this job. Re-submit the request so Gateway can bind it to the current CLI and execution generation."
   };
 }
-
-const eventPayloadSchema = {
-  type: "object",
-  properties: {
-    status: { type: "string" }, message: { type: "string" }, text: { type: "string" },
-    toolName: { type: "string" }, phase: { type: "string" }, manifestId: { type: "string" },
-    mimeType: { type: "string" }, size: { type: "number" }, sha256: { type: "string" },
-    retentionClass: { type: "string" }, code: { type: "string" }, retryable: { type: "boolean" },
-    state: { type: "string" }, reason: { type: "string" }, terminationConfirmed: { type: "boolean" }
-  },
-  additionalProperties: false
-} as const;
-
-const publicEventSchema = {
-  type: "object",
-  properties: {
-    version: { type: "integer", const: 1 }, jobId: { type: "string" }, sequence: { type: "integer" },
-    kind: { type: "string", enum: ["status", "message_delta", "tool", "artifact", "warning", "error", "completed"] },
-    observedAt: { type: "string" }, payload: eventPayloadSchema
-  },
-  required: ["version", "jobId", "sequence", "kind", "observedAt", "payload"],
-  additionalProperties: false
-} as const;
 
 function stableJobOutputSchema(name: string): Tool["outputSchema"] {
   const values: Record<string, unknown> = {
@@ -187,14 +161,6 @@ function stableJobOutputSchema(name: string): Tool["outputSchema"] {
     job_wait: {
       type: "object", properties: { job: publicJobSchema, result: publicStoredResultSchema },
       required: ["job", "result"], additionalProperties: false
-    },
-    job_events: {
-      type: "object",
-      properties: {
-        events: { type: "array", items: publicEventSchema },
-        nextCursor: { anyOf: [{ type: "integer" }, { type: "null" }] }
-      },
-      required: ["events", "nextCursor"], additionalProperties: false
     }
   };
   const base = {
@@ -455,9 +421,6 @@ export async function callJobTool(name: string, args: unknown, options: JobToolO
     const repository = options.resolveJobRepository
       ? options.resolveJobRepository()
       : options.jobRepository;
-    const eventRepository = options.resolveEventRepository
-      ? options.resolveEventRepository()
-      : options.eventRepository;
     const sessionService = options.resolveSessionService?.() ??
       options.sessionService ?? options.sessionStore?.persistentService();
     if (name === "job_list") {

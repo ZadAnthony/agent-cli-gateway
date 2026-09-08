@@ -7,7 +7,6 @@ import {
 } from "../config/schema.js";
 import { fingerprint } from "../discovery/fingerprint.js";
 import { canonicalJson } from "./idempotency.js";
-import { POLICY_REVISION_SEED } from "./runtimeRevisions.js";
 
 export const INTERNAL_WORKER_STATE_PATH_ENV = "AGENT_CLI_GATEWAY_INTERNAL_STATE_PATH";
 export const INTERNAL_WORKER_CONFIG_ENV = "AGENT_CLI_GATEWAY_INTERNAL_EXECUTION_CONFIG";
@@ -17,7 +16,6 @@ const MAX_INTERNAL_WORKER_CONFIG_BYTES = 64 * 1024;
 export interface InternalWorkerBootstrap {
   statePath: string;
   config: NormalizedGatewayConfig;
-  policyRevision: string;
 }
 
 export type InternalWorkerBootstrapEnv = Record<
@@ -52,7 +50,6 @@ export function executionConfigProjection(config: NormalizedGatewayConfig): Reco
       binary: value.binary
     }])),
     tools: config.tools,
-    sideEffects: { hostPrivilegedRouting: config.sideEffects.hostPrivilegedRouting },
     timeouts: config.timeouts,
     output: config.output
   };
@@ -78,25 +75,12 @@ function internalWorkerStatePath(value: string): string {
   return value;
 }
 
-export function computeJobPolicyRevision(config: NormalizedGatewayConfig): string {
-  return fingerprint({
-    revision: POLICY_REVISION_SEED,
-    access: config.access,
-    network: config.network,
-    sideEffects: config.sideEffects,
-    persistence: config.persistence
-  });
-}
-
 export function createInternalWorkerBootstrapEnv(
   config: NormalizedGatewayConfig,
-  policyRevision: string,
   databasePath: string
 ): InternalWorkerBootstrapEnv {
-  if (!/^[a-f0-9]{64}$/u.test(policyRevision)) throw new Error("Invalid internal worker policy revision");
-  if (computeJobPolicyRevision(config) !== policyRevision) throw new Error("Internal worker policy revision mismatch");
   const statePath = canonicalStatePath(databasePath);
-  const serialized = canonicalJson({ version: 1, statePath, policyRevision, config: executionConfigProjection(config) });
+  const serialized = canonicalJson({ version: 2, statePath, config: executionConfigProjection(config) });
   if (Buffer.byteLength(serialized, "utf8") > MAX_INTERNAL_WORKER_CONFIG_BYTES) {
     throw new Error("Internal worker bootstrap exceeds size limit");
   }
@@ -120,25 +104,17 @@ export function parseInternalWorkerBootstrap(env: NodeJS.ProcessEnv): InternalWo
   const statePath = internalWorkerStatePath(stateValue!);
   let parsed: unknown;
   try { parsed = JSON.parse(configValue!); } catch { throw new Error("Invalid internal worker bootstrap"); }
-  if (!isRecord(parsed) || Object.keys(parsed).sort().join(",") !== "config,policyRevision,statePath,version" ||
-      parsed.version !== 1 || typeof parsed.statePath !== "string" ||
-      typeof parsed.policyRevision !== "string" || !isRecord(parsed.config)) {
+  if (!isRecord(parsed) || Object.keys(parsed).sort().join(",") !== "config,statePath,version" ||
+      parsed.version !== 2 || typeof parsed.statePath !== "string" || !isRecord(parsed.config)) {
     throw new Error("Invalid internal worker bootstrap");
   }
   const config = normalizeGatewayConfig(parsed.config);
-  const policyRevision = computeJobPolicyRevision(config);
-  if (policyRevision !== parsed.policyRevision) throw new Error("Internal worker policy revision mismatch");
-  const expectedSerialized = canonicalJson({
-    version: 1,
-    statePath,
-    policyRevision,
-    config: executionConfigProjection(config)
-  });
+  const expectedSerialized = canonicalJson({ version: 2, statePath, config: executionConfigProjection(config) });
   if (!equalFingerprint(fingerprintValue!, digest(expectedSerialized))) {
     throw new Error("Invalid internal worker bootstrap fingerprint");
   }
   if (configValue !== expectedSerialized || parsed.statePath !== statePath) {
     throw new Error("Non-canonical internal worker bootstrap config");
   }
-  return { statePath, config, policyRevision };
+  return { statePath, config };
 }

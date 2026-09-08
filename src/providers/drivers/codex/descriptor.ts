@@ -1,6 +1,5 @@
 import { fingerprint } from "../../../discovery/fingerprint.js";
 import { PROVIDER_ADAPTER_REVISION } from "../../../jobs/runtimeRevisions.js";
-import { driverEnforcementMatrix } from "../../../policy/enforcementMatrix.js";
 import type { DriverDescriptor, DriverOperationDescriptor } from "../types.js";
 
 export const CODEX_BASELINE_VERSION = "codex-cli 0.142.5" as const;
@@ -285,24 +284,6 @@ export function computeCodexAppServerSchemaHash(
     generatedV2SchemaHash
   });
 }
-function appServerAccess(): DriverDescriptor["access"] {
-  const access = structuredClone(driverEnforcementMatrix["codex.app_server"].descriptor);
-  return {
-    ...access,
-    supports: {
-      ...access.supports,
-      workspaceScope: ["workspace"],
-      ambientConfig: ["isolated", "minimal", "native"],
-      memory: ["disabled", "session_only", "native"],
-      sandboxStrength: ["none"],
-      networkDenial: ["gatewayDiscoveryEgress"],
-      networkEnforcement: { gatewayDiscoveryEgress: "gateway_enforced" },
-      toolPolicy: "provider_policy",
-      knownTools: [],
-      writableRoots: "unenforced"
-    }
-  };
-}
 const APP_SERVER_OPERATIONS: readonly DriverOperationDescriptor[] = Object.freeze([
   Object.freeze({
     operationId: "codex.app_server_driver",
@@ -357,10 +338,8 @@ export function createCodexAppServerDescriptor(evidence: CodexAppServerAcceptedE
       configHash: evidence.configHash
     }],
     model: { nativeFallbackControl: "unknown", actualModelVerification: false },
-    persistenceSuppression: "unavailable",
-    access: appServerAccess(),
+    access: { fullAccess: false },
     sessions: { callerSuppliedId: true, gatewayCreated: true, nativeIdCapture: true, fork: true },
-    ephemeralCrashContainment: "unverified",
     evidence: {
       descriptorHash: "",
       nativeSurfaceHash: evidence.nativeSurfaceHash,

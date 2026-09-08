@@ -6,7 +6,6 @@ import { describe, expect, it } from "vitest";
 
 import { normalizeGatewayConfig } from "../src/config/schema.js";
 import type { OperationSpec, ProcessIdentity } from "../src/jobs/types.js";
-import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
 import { InvocationProcessHost } from "../src/process/invocationProcessHost.js";
 import { createBuiltInExecutionDrivers } from "../src/providers/drivers/builtins.js";
 
@@ -76,11 +75,7 @@ describe.skipIf(process.platform === "win32")("Grok compatibility process lifecy
         provider: "grok",
         driverId: driver.descriptor.driverId,
         driverRevision: driver.descriptor.revision,
-        catalogRevision: "catalog-v1",
-        routerRevision: "router-v1",
-        routeDecisionId: "route-grok-timeout",
         contextManifestId: "context-grok-timeout",
-        policyRevision: "policy-v1",
         executionConfigRevision: "execution-v1",
         executionCwd: directory,
         cwdIdentity: "cwd-grok-timeout",
@@ -95,13 +90,7 @@ describe.skipIf(process.platform === "win32")("Grok compatibility process lifecy
           session: null
         }
       } as OperationSpec;
-      const invocation = await driver.prepare(spec, {
-        policy: normalizeExecutionPolicy({
-          gatewayPersistenceMode: "durable",
-          sideEffect: "read_only",
-          memory: "disabled"
-        }, { provider: "grok" })
-      });
+      const invocation = await driver.prepare(spec, { access: "read_only" });
 
       const execution = driver.execute(
         invocation,

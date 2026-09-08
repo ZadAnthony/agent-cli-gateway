@@ -400,6 +400,11 @@ export class DiscoveryManager {
     return await this.buildRefresh(options.providers, budget);
   }
 
+  /** Assemble a snapshot from per-provider results gathered independently (doctor's per-CLI probes). */
+  assemble(providers: Record<ProviderId, ProviderDiscovery>): DiscoverySnapshot {
+    return this.snapshotOf(providers, this.now().toISOString());
+  }
+
   /** Publish a previously built candidate through the configured cache. */
   async publish(snapshot: DiscoverySnapshot): Promise<DiscoverySnapshot> {
     await this.cache.replace(snapshot);
@@ -418,14 +423,18 @@ export class DiscoveryManager {
     if (this.remainingMs(budget) === 0) throw new DiscoveryDeadlineExceededError();
   }
 
-  private stepTimeoutMs(budget: RefreshBudget, remainingSteps: number): number {
+  /**
+   * A step may spend the whole remaining budget. Splitting the budget evenly
+   * across the remaining steps pre-empted slow-but-healthy probes (a catalog
+   * probe that needs a network round trip) even when the provider had time
+   * left; a hung probe now costs the provider its own budget once and the
+   * required-probe rule below still fails that provider alone.
+   */
+  private stepTimeoutMs(budget: RefreshBudget): number {
     const remainingMs = this.remainingMs(budget);
     if (remainingMs === undefined) return this.timeoutMs;
     const reserveMs = Math.min(50, Math.max(0, remainingMs - 1));
-    return Math.max(
-      1,
-      Math.min(this.timeoutMs, Math.floor((remainingMs - reserveMs) / Math.max(1, remainingSteps)))
-    );
+    return Math.max(1, Math.min(this.timeoutMs, remainingMs - reserveMs));
   }
 
   private async executePlan(plan: ProviderProbePlan, budget: RefreshBudget): Promise<ProviderRun> {
@@ -449,10 +458,7 @@ export class DiscoveryManager {
       const command = await runCommandProbe(plan.executable, definition, {
         runner: this.runner,
         cwd: this.cwd,
-        timeoutMs: this.stepTimeoutMs(
-          budget,
-          plan.commands.length - index + plan.nativeControls.length
-        ),
+        timeoutMs: this.stepTimeoutMs(budget),
         now: this.now
       });
       commands.set(definition.probeId, command);
@@ -468,7 +474,7 @@ export class DiscoveryManager {
           new Promise<never>((_, reject) => {
             controlTimer = setTimeout(
               () => reject(new DiscoveryDeadlineExceededError()),
-              this.stepTimeoutMs(budget, plan.nativeControls.length - index)
+              this.stepTimeoutMs(budget)
             );
             controlTimer.unref?.();
           })
@@ -597,19 +603,23 @@ export class DiscoveryManager {
     this.assertWithinBudget(budget);
     const selectedPlans = this.selectedPlans(providerIds);
     const previous = this.current();
-    if (selectedPlans.length !== this.plans.length && !previous) {
-      throw new Error("provider-scoped discovery refresh requires a published startup snapshot");
-    }
     const providerRuns = await Promise.all(selectedPlans.map(plan => this.executePlan(plan, budget)));
 
     if (previous) this.assertRequiredProbesDidNotTimeout(providerRuns);
     this.assertWithinBudget(budget);
     const discoveries = await Promise.all(providerRuns.map(run => this.providerDiscovery(run)));
     this.assertWithinBudget(budget);
+    // A provider-scoped first refresh leaves the other CLIs unprobed rather
+    // than probing every installed CLI for one request.
     const providers = previous
       ? structuredClone(previous.providers)
-      : {} as Record<ProviderId, ProviderDiscovery>;
+      : Object.fromEntries(PROVIDER_IDS.map(provider => [provider, this.unprobedProvider(provider)])) as
+        Record<ProviderId, ProviderDiscovery>;
     for (const discovery of discoveries) providers[discovery.provider] = discovery;
+    return this.snapshotOf(providers, observedAt);
+  }
+
+  private snapshotOf(providers: Record<ProviderId, ProviderDiscovery>, observedAt: string): DiscoverySnapshot {
     const revision = fingerprint({
       providers: Object.fromEntries(PROVIDER_IDS.map(provider => [provider, {
         provider,
@@ -619,6 +629,23 @@ export class DiscoveryManager {
       }]))
     });
     return { revision, observedAt, providers };
+  }
+
+  private unprobedProvider(provider: ProviderId): ProviderDiscovery {
+    const enabled = Boolean(this.enabled[provider]);
+    return {
+      provider,
+      binary: "unknown",
+      authentication: "unknown",
+      catalog: "unknown",
+      requestedModel: "unknown",
+      policy: enabled ? "eligible" : "blocked",
+      requestEligibility: enabled ? "unknown" : "blocked",
+      fingerprints: {},
+      models: [],
+      evidence: [],
+      warnings: []
+    };
   }
 
   private async performRefresh(budget: RefreshBudget): Promise<DiscoverySnapshot> {

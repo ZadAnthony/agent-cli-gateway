@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from "vitest";
 import { normalizeGatewayConfig } from "../src/config/schema.js";
 import { JobRepository } from "../src/jobs/repository.js";
 import { createGatewayServer } from "../src/server.js";
+import { stateDatabasePath } from "../src/state/schema.js";
 import { StateStore } from "../src/state/store.js";
 import type { CommandRunner } from "../src/process/runner.js";
 import type { CompletedProcess, PreparedCommand } from "../src/types.js";
@@ -76,7 +77,7 @@ describe("Gateway durable lifecycle", () => {
       discoveryRunner
     });
     try {
-      const snapshot = await runtime.startup();
+      const snapshot = await runtime.discovery.startup();
 
       expect(runtime.discovery.current()).toBe(snapshot);
       expect(snapshot.providers.codex.binary).toBe("present");
@@ -107,7 +108,6 @@ describe("Gateway durable lifecycle", () => {
       expect(runtime.jobRepository).toBeUndefined();
       expect(runtime.jobDispatcher).toBeUndefined();
       expect(runtime.sessionService).toBeUndefined();
-      expect(runtime.eventRepository).toBeUndefined();
 
       const unavailable = await client.callTool({
         name: "agent_run",
@@ -126,8 +126,7 @@ describe("Gateway durable lifecycle", () => {
       expect(runtime.jobRepository).toBeDefined();
       expect(runtime.jobDispatcher).toBeDefined();
       expect(runtime.sessionService?.repository.store).toBe(runtime.stateStore);
-      expect(runtime.eventRepository?.store).toBe(runtime.stateStore);
-      await expect(stat(join(stateBaseDir, "state.sqlite"))).resolves.toBeDefined();
+      await expect(stat(stateDatabasePath(stateBaseDir))).resolves.toBeDefined();
 
       const started = await client.callTool({
         name: "agent_run",
@@ -145,8 +144,7 @@ describe("Gateway durable lifecycle", () => {
       await runtime.close();
       await runtime.close();
       expect(runtime.sessionService).toBeUndefined();
-      expect(runtime.eventRepository).toBeUndefined();
-      expect(() => StateStore.open({ path: join(stateBaseDir, "state.sqlite") }).close()).not.toThrow();
+      expect(() => StateStore.open({ path: stateDatabasePath(stateBaseDir) }).close()).not.toThrow();
       await expect(runtime.startup()).rejects.toThrow("closed");
     } finally {
       await client.close().catch(() => undefined);
@@ -197,7 +195,6 @@ describe("Gateway durable lifecycle", () => {
       await fromStore.startup();
       expect(fromStore.jobRepository?.store).toBe(injected);
       expect(fromStore.sessionService?.repository.store).toBe(injected);
-      expect(fromStore.eventRepository?.store).toBe(injected);
       await fromStore.close();
       expect(repository.list()).toEqual([]);
 

@@ -122,7 +122,6 @@ export interface JobPreflightContext {
 
 export interface JobWorkerOptions {
   ownerId: string;
-  policyRevision?: string;
   config?: NormalizedGatewayConfig;
   runtimeRevisions?: JobRuntimeRevisions;
   registry?: OperationRegistry;
@@ -171,13 +170,6 @@ export class JobWorker {
     this.crash("after_worker_lease", jobId);
     let operation: ResolvedOperation | undefined;
     try {
-      const persistedRevision = leased.operationSpec && typeof leased.operationSpec === "object" &&
-        !Array.isArray(leased.operationSpec)
-        ? (leased.operationSpec as Record<string, unknown>).policyRevision
-        : undefined;
-      if (this.options.policyRevision !== undefined && persistedRevision !== this.options.policyRevision) {
-        throw new JobError("operation_incompatible");
-      }
       operation = this.registry.resolve(leased.operationSpec, this.repository.executionEnvelope(jobId));
     } catch (error) {
       if (!(error instanceof JobError) || error.code !== "operation_incompatible") throw error;

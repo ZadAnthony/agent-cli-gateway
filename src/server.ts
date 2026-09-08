@@ -10,11 +10,9 @@ import { fingerprint } from "./discovery/fingerprint.js";
 import { DiscoveryManager } from "./discovery/manager.js";
 import type { DiscoverySnapshot, NativeControlProbe } from "./discovery/types.js";
 import type { CommandRunner } from "./process/runner.js";
-import { driverEnforcementMatrix } from "./policy/enforcementMatrix.js";
 import { SessionStore } from "./sessions/store.js";
 import { SessionRepository } from "./sessions/repository.js";
 import { SessionService } from "./sessions/service.js";
-import { EventRepository } from "./events/repository.js";
 import {
   ExecutionService,
   ExecutionServiceError,
@@ -32,14 +30,8 @@ import {
   type DiscoveryDriverGeneration
 } from "./execution/freshnessGeneration.js";
 import { detachedWorkerSpawner, JobDispatcher } from "./jobs/dispatcher.js";
-import { computeJobPolicyRevision } from "./jobs/bootstrap.js";
 import { JobRepository } from "./jobs/repository.js";
-import {
-  CATALOG_REVISION_SEED,
-  DEFAULT_ROUTER_REVISION,
-  GATEWAY_PACKAGE_VERSION,
-  PROVIDER_ADAPTER_REVISION
-} from "./jobs/runtimeRevisions.js";
+import { GATEWAY_PACKAGE_VERSION, PROVIDER_ADAPTER_REVISION } from "./jobs/runtimeRevisions.js";
 import type { OperationSpec, WorkerSpawner } from "./jobs/types.js";
 import {
   createBuiltInExecutionDrivers,
@@ -48,6 +40,7 @@ import {
 } from "./providers/drivers/builtins.js";
 import { createCodexNativeControlProbe } from "./providers/drivers/codex/appServer.js";
 import type { ProviderDriver } from "./providers/drivers/types.js";
+import { stateDatabasePath } from "./state/schema.js";
 import { StateStore } from "./state/store.js";
 import { registerTools } from "./tools/registerTools.js";
 import type { ProviderId } from "./types.js";
@@ -59,7 +52,6 @@ export interface ExecutionBoundProviderSpec extends OperationSpec {
     modelPolicy: "exact" | "provider_default";
     requestedModel: string | null;
     effort: string | null;
-    contextTransferMode: "task_only" | "scoped" | "handoff";
     session: ExecutionSessionBinding | null;
   }>;
 }
@@ -68,13 +60,11 @@ export interface GatewayServerOptions {
   config?: NormalizedGatewayConfig;
   sessionStore?: SessionStore;
   sessionService?: SessionService;
-  eventRepository?: EventRepository;
   runner?: CommandRunner;
   discoveryRunner?: CommandRunner;
   discovery?: DiscoveryManager;
   nativeControlProbe?: NativeControlProbe;
   clock?: () => Date;
-  routerRevision?: string;
   stateStore?: StateStore;
   jobRepository?: JobRepository;
   /** Explicit test seam. Product assembly uses the detached internal worker. */
@@ -89,31 +79,16 @@ export interface GatewayServer {
   server: Server;
   sessionStore: SessionStore;
   readonly sessionService: SessionService | undefined;
-  readonly eventRepository: EventRepository | undefined;
   config: NormalizedGatewayConfig;
   discovery: DiscoveryManager;
   readonly stateStore: StateStore | undefined;
   readonly jobRepository: JobRepository | undefined;
   readonly jobDispatcher: JobDispatcher | undefined;
   readonly executionService: ExecutionService | undefined;
-  startup(): Promise<DiscoverySnapshot>;
+  /** Opens durable state and the dispatcher. Provider discovery stays lazy: the first request for a CLI probes only that CLI. */
+  startup(): Promise<void>;
   cancelActiveWorkers(): Promise<void>;
   close(): Promise<void>;
-}
-
-// These are the ordinary prompt/continuation entrypoints.  Their route fact
-// is the minimum capability needed to begin a turn; the normalized policy and
-// provider argv remain the authority for actual workspace access.
-const ORDINARY_AGENT_OPERATION_IDS = new Set([
-  "claude.request", "codex.request", "grok.request", "agy.request",
-  "claude.resume_session", "codex.resume_session", "grok.resume_session", "agy.resume_session"
-]);
-
-export function nativeToolRequirementsForOperation(operationId: string): string[] {
-  if (operationId === "codex.web_search" || operationId === "grok.web_search") {
-    return ["web_search"];
-  }
-  return [];
 }
 
 function frozenData<T>(value: T, seen = new Set<object>()): T {
@@ -136,13 +111,6 @@ function createGatewayServerInternal(
     throw new Error("Configure executionDrivers or resolveExecutionDrivers, not both");
   }
   const config = options.config ?? defaultGatewayConfig();
-  const routerRevision = options.routerRevision ?? DEFAULT_ROUTER_REVISION;
-  const policyRevision = computeJobPolicyRevision(config);
-  const catalogRevision = fingerprint({
-    revision: CATALOG_REVISION_SEED,
-    providers: config.providers,
-    tools: config.tools
-  });
   const sessionStore = options.sessionStore ?? new SessionStore();
   const suppliedSessionService = options.sessionService ?? options.sessionStore?.persistentService();
   if (options.sessionService && options.sessionStore?.persistentService() &&
@@ -152,8 +120,7 @@ function createGatewayServerInternal(
   const suppliedStores = [
     options.stateStore,
     options.jobRepository?.store,
-    suppliedSessionService?.repository.store,
-    options.eventRepository?.store
+    suppliedSessionService?.repository.store
   ].filter((store): store is StateStore => Boolean(store));
   if (new Set(suppliedStores).size > 1) {
     throw new Error("Gateway durable services use different StateStore instances");
@@ -162,7 +129,6 @@ function createGatewayServerInternal(
   let stateStore: StateStore | undefined = suppliedStores[0];
   let jobRepository = options.jobRepository;
   let sessionService = suppliedSessionService;
-  let eventRepository = options.eventRepository;
   if (sessionService) sessionStore.useService(sessionService);
   let jobDispatcher: JobDispatcher | undefined;
   const activeWorkerJobs = new Set<string>();
@@ -170,7 +136,6 @@ function createGatewayServerInternal(
   let executionService: ExecutionService | undefined;
   type LifecycleState = "new" | "starting" | "started" | "closing" | "closed";
   let lifecycleState: LifecycleState = "new";
-  let startupSnapshot: DiscoverySnapshot | undefined;
   let lifecycleTail: Promise<void> = Promise.resolve();
   const nativeControlProbe = options.nativeControlProbe ?? (
     options.discoveryRunner || options.runner
@@ -330,13 +295,11 @@ function createGatewayServerInternal(
       if (!descriptor || descriptor.provider !== driver.descriptor.provider ||
           descriptor.maturity !== operation.maturity || descriptor.disposition !== operation.disposition) continue;
       const providerDiscovery = snapshot.providers[descriptor.provider];
-      const ordinaryOperation = ORDINARY_AGENT_OPERATION_IDS.has(descriptor.operationId);
       const candidate: ExecutionCandidate = {
         provider: descriptor.provider,
         operationId: descriptor.operationId,
         driverId: driver.descriptor.driverId,
         availability: "available",
-        maturity: operation.maturity,
         // Antigravity 1.1.0 has no accepted auth-status probe. Exact driver
         // verification already treats that absence as no auth prerequisite;
         // preserve the same fact at the router boundary.
@@ -346,14 +309,7 @@ function createGatewayServerInternal(
           ? "not_required"
           : providerDiscovery.authentication,
         requestedModelEligibility: providerDiscovery.requestedModel,
-        inputModalities: descriptor.provider === "codex" ? ["text", "image"] : ["text"],
-        operationRequirements: {
-          sideEffect: ordinaryOperation ? "read_only" : descriptor.sideEffect,
-          workspaceScope: ordinaryOperation || descriptor.sideEffect === "read_only" ? "none" : "workspace",
-          networkDomains: ["modelEgress", "agentToolEgress"],
-          tools: nativeToolRequirementsForOperation(descriptor.operationId)
-        },
-        policyDescriptor: driver.descriptor.access,
+        access: driver.descriptor.access,
         nativeFallbackControl: driver.descriptor.model.nativeFallbackControl,
         actualModelVerification: driver.descriptor.model.actualModelVerification
       };
@@ -374,8 +330,6 @@ function createGatewayServerInternal(
     const snapshot = currentGeneration?.snapshot;
     if (!snapshot) throw new Error("capability_unavailable: discovery has not started");
     return {
-      catalogRevision: snapshot.revision,
-      policyRevision,
       candidates: exactCandidates(snapshot, new Set([input.route.operationId]), currentGeneration),
       enabledProviders: enabledProviderIds()
     };
@@ -386,7 +340,6 @@ function createGatewayServerInternal(
     sessionStore,
     discovery: discoveryFacade,
     resolveJobRepository: () => lifecycleState === "started" ? jobRepository : undefined,
-    resolveEventRepository: () => lifecycleState === "started" ? eventRepository : undefined,
     resolveExecutionService: () => lifecycleState === "started" ? executionService : undefined,
     resolveSessionService: () => lifecycleState === "started" ? sessionService : undefined,
     controlServices: () => {
@@ -413,9 +366,7 @@ function createGatewayServerInternal(
               capability: fingerprint({
                 discovery: current.revision,
                 capabilities: currentCapabilities.list()
-              }),
-              router: routerRevision,
-              policy: policyRevision
+              })
             },
             diagnostics: {
               // A discovery-eligible CLI is not sufficient for execution. This
@@ -429,8 +380,7 @@ function createGatewayServerInternal(
               verifiedExecutionProviders: verifiedProviders,
               availability: verified.length > 0 ? "available" : "unavailable",
               ...(executionUnavailabilityReason ? { unavailabilityReason: executionUnavailabilityReason } : {}),
-              ...(lastRefreshFailure ? { lastRefreshFailure } : {}),
-              matrixRevision: fingerprint(driverEnforcementMatrix)
+              ...(lastRefreshFailure ? { lastRefreshFailure } : {})
             }
           };
         }
@@ -480,14 +430,12 @@ function createGatewayServerInternal(
         jobId: request.jobId,
         fence: request.fence,
         ownerId: `exact-worker:${process.pid}:${randomUUID()}`,
-        policyRevision,
         repository: jobRepository,
         discovery: discoveryFacade,
         catalog: currentGenerationCatalog,
         acquireFreshness: async provider => await acquireGeneration([provider]),
         config,
         ...(sessionService ? { sessionService } : {}),
-        ...(eventRepository ? { eventRepository } : {}),
         // Test-only injected executors may be process-free. Product assembly
         // never enables this escape hatch.
         ...(builtInTestRuntime ? { allowProcessFreeSuccessForTest: true } : {})
@@ -550,19 +498,17 @@ function createGatewayServerInternal(
     }
   }
 
-  async function startup(): Promise<DiscoverySnapshot> {
+  async function startup(): Promise<void> {
     return serialized(async () => {
       if (lifecycleState === "closed" || lifecycleState === "closing") {
         throw new Error("Gateway runtime is closed");
       }
-      if (lifecycleState === "started") return startupSnapshot!;
+      if (lifecycleState === "started") return;
       lifecycleState = "starting";
       try {
-        const snapshot = (await startupGeneration()).snapshot;
         if (!stateStore) {
           stateStore = StateStore.open({
-            path: join(config.stateBaseDir, "state.sqlite"),
-            backupDirectory: join(config.stateBaseDir, "backups"),
+            path: stateDatabasePath(config.stateBaseDir),
             clock: options.clock
           });
         }
@@ -577,7 +523,6 @@ function createGatewayServerInternal(
         );
         executionService = new ExecutionService({
           repository: jobRepository,
-          bindingRevision: routerRevision,
           acquireFreshness: async input => await acquireGeneration(freshnessProvidersFor(input)),
           bindingFacts,
           driverBinding: (candidate, generation) => {
@@ -590,13 +535,10 @@ function createGatewayServerInternal(
           ...(options.signal ? { signal: options.signal } : {})
         });
         sessionService ??= new SessionService(new SessionRepository(stateStore));
-        eventRepository ??= new EventRepository(stateStore);
         if (!workersCancelled) await jobDispatcher.startupScan();
         if (!workersCancelled) jobDispatcher.start();
         sessionStore.useService(sessionService);
-        startupSnapshot = snapshot;
         lifecycleState = "started";
-        return snapshot;
       } catch (error) {
         await jobDispatcher?.stop();
         jobDispatcher = undefined;
@@ -606,7 +548,6 @@ function createGatewayServerInternal(
           stateStore = undefined;
           jobRepository = undefined;
           sessionService = undefined;
-          eventRepository = undefined;
         }
         lifecycleState = "new";
         throw error;
@@ -657,7 +598,6 @@ function createGatewayServerInternal(
             stateStore = undefined;
             jobRepository = undefined;
             sessionService = undefined;
-            eventRepository = undefined;
           }
         } finally {
           try {
@@ -678,7 +618,6 @@ function createGatewayServerInternal(
     get stateStore() { return stateStore; },
     get jobRepository() { return jobRepository; },
     get sessionService() { return sessionService; },
-    get eventRepository() { return eventRepository; },
     get jobDispatcher() { return jobDispatcher; },
     get executionService() { return executionService; },
     startup,

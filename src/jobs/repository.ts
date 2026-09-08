@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
-import { appendPublicJobEventInDatabase } from "../events/persistence.js";
 import { JOB_STATE_ACCESS, StateStore, StateStoreError } from "../state/store.js";
 import type { Lease } from "../state/leases.js";
 import { validateLockRequests } from "./locks.js";
@@ -31,7 +30,6 @@ export interface JobRepositoryOptions {
   dispatchLeaseMs?: number;
   workerLeaseMs?: number;
   scannerLeaseMs?: number;
-  maxEventsPerJob?: number;
   crashInjector?: JobCrashInjector;
 }
 
@@ -40,7 +38,6 @@ interface JobRow {
   state: string;
   operation_spec_json: string;
   request_hash: string;
-  route_decision_id: string | null;
   fence: number;
   lease_owner: string | null;
   lease_kind: string | null;
@@ -121,7 +118,6 @@ function record(row: JobRow): DurableJobRecord {
     state,
     operationSpec: parseJson(row.operation_spec_json),
     requestHash: row.request_hash,
-    ...(row.route_decision_id ? { routeDecisionId: row.route_decision_id } : {}),
     fence: row.fence,
     ...(row.lease_owner ? { leaseOwner: row.lease_owner } : {}),
     ...(row.lease_kind === "dispatch" || row.lease_kind === "worker" ? { leaseKind: row.lease_kind } : {}),
@@ -160,23 +156,16 @@ function validateDuration(value: number, name: string): number {
   return value;
 }
 
-function validateEventCap(value: number): number {
-  if (!Number.isInteger(value) || value < 1 || value > 100_000) throw new RangeError("invalid event queue cap");
-  return value;
-}
-
 export class JobRepository {
   readonly dispatchLeaseMs: number;
   readonly workerLeaseMs: number;
   readonly scannerLeaseMs: number;
-  readonly maxEventsPerJob: number;
   private readonly crashInjector?: JobCrashInjector;
 
   constructor(readonly store: StateStore, options: JobRepositoryOptions = {}) {
     this.dispatchLeaseMs = validateDuration(options.dispatchLeaseMs ?? 5_000, "dispatch lease");
     this.workerLeaseMs = validateDuration(options.workerLeaseMs ?? 15_000, "worker lease");
     this.scannerLeaseMs = validateDuration(options.scannerLeaseMs ?? 1_000, "scanner lease");
-    this.maxEventsPerJob = validateEventCap(options.maxEventsPerJob ?? 10_000);
     this.crashInjector = options.crashInjector;
   }
 
@@ -240,16 +229,13 @@ export class JobRepository {
     this.crashInjector?.("before_job_commit", input.job.jobId);
     let createdNow = false;
     const job = this.store[JOB_STATE_ACCESS](({ database, transaction, nowIso }) => {
-      let bound;
+      let created;
       try {
-        bound = transaction.createBoundJob({
+        created = transaction.createIdempotentJob({
+          ...(input.job.jobId ? { jobId: input.job.jobId } : {}),
+          operationSpec: input.job.operationSpec,
           requestHash: input.requestHash,
-          decision: input.decision,
-          job: {
-            ...(input.job.jobId ? { jobId: input.job.jobId } : {}),
-            operationSpec: input.job.operationSpec,
-            idempotencyKey: input.job.idempotencyKey
-          }
+          idempotencyKey: input.job.idempotencyKey
         });
       } catch (error) {
         if (error instanceof StateStoreError && error.code === "idempotency_conflict") {
@@ -257,17 +243,17 @@ export class JobRepository {
         }
         throw error;
       }
-      createdNow = bound.job.created;
-      if (bound.job.created) {
+      createdNow = created.created;
+      if (created.created) {
         database.prepare(`
           INSERT INTO job_payloads(payload_id, job_id, payload_json, created_at)
           VALUES (?, ?, ?, ?)
-        `).run(this.payloadId(input.job), bound.job.jobId, this.payloadEnvelope(input.job), nowIso);
+        `).run(this.payloadId(input.job), created.jobId, this.payloadEnvelope(input.job), nowIso);
         database.prepare("UPDATE jobs SET dispatch_intent_at = ?, updated_at = ? WHERE job_id = ?")
-          .run(nowIso, nowIso, bound.job.jobId);
-        this.crashInjector?.("at_job_commit", bound.job.jobId);
+          .run(nowIso, nowIso, created.jobId);
+        this.crashInjector?.("at_job_commit", created.jobId);
       }
-      return this.getInDatabase(database, bound.job.jobId);
+      return this.getInDatabase(database, created.jobId);
     });
     if (createdNow) this.crashInjector?.("after_job_commit", job.jobId);
     return job;
@@ -440,13 +426,10 @@ export class JobRepository {
     return this.mutateWithFence(jobId, fence, ({ database, nowIso, nowMs }) => {
       const changed = database.prepare(`
         UPDATE jobs SET state = 'running', lease_owner = ?, lease_kind = 'worker',
-          lease_expires_at = ?, lease_expires_at_ms = ?, updated_at = ?
+          lease_expires_at_ms = ?, updated_at = ?
         WHERE job_id = ? AND fence = ? AND state = 'dispatching' AND lease_kind = 'dispatch'
           AND lease_expires_at_ms > ?
-      `).run(
-        owner, new Date(nowMs + this.workerLeaseMs).toISOString(), nowMs + this.workerLeaseMs,
-        nowIso, jobId, fence, nowMs
-      ).changes;
+      `).run(owner, nowMs + this.workerLeaseMs, nowIso, jobId, fence, nowMs).changes;
       if (Number(changed) !== 1) throw new JobError("stale_fence");
     });
   }
@@ -455,13 +438,10 @@ export class JobRepository {
     return this.mutateAsWorker(jobId, fence, owner, ({ database, nowIso, nowMs }) => {
       const candidateExpiry = nowMs + this.workerLeaseMs;
       const changed = database.prepare(`
-        UPDATE jobs SET
-          lease_expires_at = CASE WHEN lease_expires_at_ms >= ? THEN lease_expires_at ELSE ? END,
-          lease_expires_at_ms = MAX(lease_expires_at_ms, ?), updated_at = ?
+        UPDATE jobs SET lease_expires_at_ms = MAX(lease_expires_at_ms, ?), updated_at = ?
         WHERE job_id = ? AND fence = ? AND lease_kind = 'worker' AND lease_owner = ?
           AND lease_expires_at_ms > ?
-      `).run(candidateExpiry, new Date(candidateExpiry).toISOString(), candidateExpiry,
-        nowIso, jobId, fence, owner, nowMs).changes;
+      `).run(candidateExpiry, nowIso, jobId, fence, owner, nowMs).changes;
       if (Number(changed) !== 1) throw new JobError("stale_fence");
     });
   }
@@ -501,14 +481,13 @@ export class JobRepository {
       });
       const changed = database.prepare(`
         UPDATE jobs SET state = 'failed', terminal_result_json = ?, termination_confirmed = 1,
-          lease_owner = NULL, lease_kind = NULL, lease_expires_at = NULL, lease_expires_at_ms = NULL,
+          lease_owner = NULL, lease_kind = NULL, lease_expires_at_ms = NULL,
           updated_at = ?
         WHERE job_id = ? AND fence = ? AND state = 'dispatching' AND lease_owner = ?
           AND lease_kind = 'dispatch' AND lease_expires_at_ms > ?
           AND spawn_intent_at IS NULL AND process_identity_json IS NULL
       `).run(result, nowIso, jobId, fence, owner, nowMs).changes;
       if (Number(changed) !== 1) throw new JobError("stale_fence");
-      this.appendEventInDatabase(database, jobId, { type: "terminal", state: "failed", at: nowIso });
       this.releaseLocksInDatabase(database, jobId, fence);
 
       // A failed detached handoff cannot safely advance its native session.
@@ -525,12 +504,11 @@ export class JobRepository {
           if (sessionIdentityForRow(peer) !== sessionIdentity) continue;
           const terminalized = database.prepare(`
             UPDATE jobs SET state = 'failed', terminal_result_json = ?, termination_confirmed = 1,
-              lease_owner = NULL, lease_kind = NULL, lease_expires_at = NULL, lease_expires_at_ms = NULL,
+              lease_owner = NULL, lease_kind = NULL, lease_expires_at_ms = NULL,
               updated_at = ?
             WHERE job_id = ? AND state = 'queued' AND fence = ?
           `).run(result, nowIso, peer.job_id, peer.fence).changes;
           if (Number(terminalized) !== 1) continue;
-          this.appendEventInDatabase(database, peer.job_id, { type: "terminal", state: "failed", at: nowIso });
           this.releaseLocksInDatabase(database, peer.job_id, peer.fence);
         }
       }
@@ -549,15 +527,12 @@ export class JobRepository {
     return this.store[JOB_STATE_ACCESS](({ database, nowIso, nowMs }) => {
       const candidateExpiry = nowMs + renewalMs;
       const changed = database.prepare(`
-        UPDATE jobs SET
-          lease_expires_at = CASE WHEN lease_expires_at_ms >= ? THEN lease_expires_at ELSE ? END,
-          lease_expires_at_ms = MAX(lease_expires_at_ms, ?), updated_at = ?
+        UPDATE jobs SET lease_expires_at_ms = MAX(lease_expires_at_ms, ?), updated_at = ?
         WHERE job_id = ? AND fence = ? AND lease_owner = ? AND lease_kind = 'worker'
           AND lease_expires_at_ms > ? AND ${requireRunning
             ? "state = 'running' AND cancellation_requested_at IS NULL"
             : "state IN ('running', 'cancelling')"}
-      `).run(candidateExpiry, new Date(candidateExpiry).toISOString(), candidateExpiry,
-        nowIso, jobId, fence, owner, nowMs).changes;
+      `).run(candidateExpiry, nowIso, jobId, fence, owner, nowMs).changes;
       return Number(changed) === 1;
     });
   }
@@ -577,7 +552,7 @@ export class JobRepository {
     return this.mutateAsWorker(jobId, fence, owner, ({ database, nowIso }) => {
       const changed = database.prepare(`
         UPDATE jobs SET state = 'queued', fence = fence + 1,
-          lease_owner = NULL, lease_kind = NULL, lease_expires_at = NULL, lease_expires_at_ms = NULL,
+          lease_owner = NULL, lease_kind = NULL, lease_expires_at_ms = NULL,
           updated_at = ?
         WHERE job_id = ? AND fence = ? AND state = 'running'
           AND spawn_intent_at IS NULL AND cancellation_requested_at IS NULL
@@ -629,22 +604,20 @@ export class JobRepository {
     return this.mutateAsWorker(jobId, fence, owner, ({ database, nowIso }) => {
       const succeeded = database.prepare(`
         UPDATE jobs SET state = 'succeeded', terminal_result_json = ?, lease_owner = NULL,
-          lease_kind = NULL, lease_expires_at = NULL, lease_expires_at_ms = NULL, updated_at = ?
+          lease_kind = NULL, lease_expires_at_ms = NULL, updated_at = ?
         WHERE job_id = ? AND fence = ? AND state = 'running' AND cancellation_requested_at IS NULL
       `).run(JSON.stringify(result), nowIso, jobId, fence).changes;
       if (Number(succeeded) === 1) {
-        this.appendEventInDatabase(database, jobId, { type: "terminal", state: "succeeded", at: nowIso });
         this.releaseLocksInDatabase(database, jobId, fence);
         return;
       }
       const cancelled = database.prepare(`
         UPDATE jobs SET state = 'cancelled', terminal_result_json = NULL, termination_confirmed = 1,
-          lease_owner = NULL, lease_kind = NULL, lease_expires_at = NULL, lease_expires_at_ms = NULL,
+          lease_owner = NULL, lease_kind = NULL, lease_expires_at_ms = NULL,
           updated_at = ?
         WHERE job_id = ? AND fence = ? AND state = 'cancelling' AND cancellation_requested_at IS NOT NULL
       `).run(nowIso, jobId, fence).changes;
       if (Number(cancelled) !== 1) throw new JobError("stale_fence");
-      this.appendEventInDatabase(database, jobId, { type: "terminal", state: "cancelled", at: nowIso });
       this.releaseLocksInDatabase(database, jobId, fence);
     });
   }
@@ -710,9 +683,9 @@ export class JobRepository {
     return this.terminal(jobId, fence, owner, "incompatible", {
       ok: false,
       // Publicly, an incompatible durable job means its persisted execution
-      // binding cannot be reused by this Gateway generation. Keep the worker's
+      // binding drifted from what this Gateway can run. Keep the worker's
       // internal operation_incompatible sentinel private to the state machine.
-      code: "incompatible_job_version",
+      code: "capability_drift",
       ...(reason ? { details: { reason } } : {})
     });
   }
@@ -736,12 +709,10 @@ export class JobRepository {
           UPDATE jobs SET state = 'cancelled',
             cancellation_requested_at = COALESCE(cancellation_requested_at, ?),
             terminal_result_json = NULL, termination_confirmed = 1,
-            lease_owner = NULL, lease_kind = NULL, lease_expires_at = NULL,
-            lease_expires_at_ms = NULL, updated_at = ?
+            lease_owner = NULL, lease_kind = NULL, lease_expires_at_ms = NULL, updated_at = ?
           WHERE job_id = ? AND state IN ('queued', 'dispatching')
         `).run(nowIso, nowIso, jobId).changes;
         if (Number(changed) !== 1) throw new JobError("job_state_invalid");
-        this.appendEventInDatabase(database, jobId, { type: "terminal", state: "cancelled", at: nowIso });
         this.releaseLocksInDatabase(database, jobId, current.fence);
         return this.getInDatabase(database, jobId);
       }
@@ -769,11 +740,9 @@ export class JobRepository {
       const candidateExpiry = nowMs + budgetMs;
       const changed = database.prepare(`
         UPDATE jobs SET state = 'cancelling', cancellation_requested_at = COALESCE(cancellation_requested_at, ?),
-          lease_expires_at = CASE WHEN lease_expires_at_ms >= ? THEN lease_expires_at ELSE ? END,
           lease_expires_at_ms = MAX(lease_expires_at_ms, ?), updated_at = ?
         WHERE job_id = ? AND fence = ? AND state IN ('running', 'cancelling')
-      `).run(nowIso, candidateExpiry, new Date(candidateExpiry).toISOString(), candidateExpiry,
-        nowIso, jobId, fence).changes;
+      `).run(nowIso, candidateExpiry, nowIso, jobId, fence).changes;
       if (Number(changed) !== 1) throw new JobError("stale_fence");
     });
   }
@@ -783,11 +752,10 @@ export class JobRepository {
     const cancelled = this.mutateAsWorker(jobId, fence, owner, ({ database, nowIso }) => {
       const changed = database.prepare(`
         UPDATE jobs SET state = 'cancelled', terminal_result_json = NULL, termination_confirmed = ?,
-          lease_owner = NULL, lease_kind = NULL, lease_expires_at = NULL, lease_expires_at_ms = NULL,
+          lease_owner = NULL, lease_kind = NULL, lease_expires_at_ms = NULL,
           updated_at = ? WHERE job_id = ? AND fence = ? AND state = 'cancelling'
       `).run(1, nowIso, jobId, fence).changes;
       if (Number(changed) !== 1) throw new JobError("stale_fence");
-      this.appendEventInDatabase(database, jobId, { type: "terminal", state: "cancelled", at: nowIso });
       this.releaseLocksInDatabase(database, jobId, fence);
     });
     this.crashInjector?.("after_cancellation", jobId);
@@ -799,11 +767,10 @@ export class JobRepository {
       const changed = database.prepare(`
         UPDATE jobs SET state = 'cancelled', cancellation_requested_at = COALESCE(cancellation_requested_at, ?),
           terminal_result_json = NULL, termination_confirmed = 1, lease_owner = NULL, lease_kind = NULL,
-          lease_expires_at = NULL, lease_expires_at_ms = NULL, updated_at = ?
+          lease_expires_at_ms = NULL, updated_at = ?
         WHERE job_id = ? AND fence = ? AND state IN ('queued', 'dispatching')
       `).run(nowIso, nowIso, jobId, fence).changes;
       if (Number(changed) !== 1) throw new JobError("stale_fence");
-      this.appendEventInDatabase(database, jobId, { type: "terminal", state: "cancelled", at: nowIso });
       this.releaseLocksInDatabase(database, jobId, fence);
     });
   }
@@ -815,16 +782,12 @@ export class JobRepository {
       const changed = database.prepare(`
         UPDATE jobs SET state = 'orphan_process_unknown', fence = fence + 1,
           terminal_result_json = NULL, termination_confirmed = 0,
-          lease_owner = NULL, lease_kind = NULL, lease_expires_at = NULL,
-          lease_expires_at_ms = NULL, updated_at = ?
+          lease_owner = NULL, lease_kind = NULL, lease_expires_at_ms = NULL, updated_at = ?
         WHERE job_id = ? AND fence = ? AND state IN ('running', 'cancelling')
           AND spawn_intent_at IS NOT NULL
       `).run(nowIso, jobId, fence).changes;
       if (Number(changed) !== 1) throw new JobError("job_state_invalid");
       database.prepare("UPDATE resource_locks SET quarantined = 1 WHERE job_id = ?").run(jobId);
-      this.appendEventInDatabase(database, jobId, {
-        type: "terminal", state: "orphan_process_unknown", reason, at: nowIso
-      });
       return this.getInDatabase(database, jobId);
     });
   }
@@ -860,17 +823,14 @@ export class JobRepository {
       if (current.spawnIntentAt) {
         database.prepare(`
           UPDATE jobs SET state = 'orphan_process_unknown', fence = fence + 1,
-            lease_owner = NULL, lease_kind = NULL, lease_expires_at = NULL, lease_expires_at_ms = NULL,
+            lease_owner = NULL, lease_kind = NULL, lease_expires_at_ms = NULL,
             updated_at = ? WHERE job_id = ? AND fence = ?
         `).run(nowIso, jobId, current.fence);
         database.prepare("UPDATE resource_locks SET quarantined = 1 WHERE job_id = ?").run(jobId);
-        this.appendEventInDatabase(database, jobId, {
-          type: "terminal", state: "orphan_process_unknown", reason: "worker_lease_expired", at: nowIso
-        });
       } else {
         database.prepare(`
           UPDATE jobs SET state = 'queued', fence = fence + 1,
-            lease_owner = NULL, lease_kind = NULL, lease_expires_at = NULL, lease_expires_at_ms = NULL,
+            lease_owner = NULL, lease_kind = NULL, lease_expires_at_ms = NULL,
             updated_at = ? WHERE job_id = ? AND fence = ?
         `).run(nowIso, jobId, current.fence);
         database.prepare("DELETE FROM resource_locks WHERE job_id = ? AND quarantined = 0").run(jobId);
@@ -927,15 +887,11 @@ export class JobRepository {
   executionEnvelope(jobId: string): StoredExecutionEnvelope {
     return this.store[JOB_STATE_ACCESS](({ database }) => {
       const row = database.prepare(`
-        SELECT j.route_decision_id, p.payload_id, p.payload_json, d.payload_json AS route_payload_json
+        SELECT p.payload_id, p.payload_json
         FROM jobs j
         LEFT JOIN job_payloads p ON p.job_id = j.job_id
-        LEFT JOIN route_decisions d ON d.route_decision_id = j.route_decision_id
         WHERE j.job_id = ?
-      `).get(jobId) as {
-        route_decision_id: string | null; payload_id: string | null; payload_json: string | null;
-        route_payload_json: string | null;
-      } | undefined;
+      `).get(jobId) as { payload_id: string | null; payload_json: string | null } | undefined;
       if (!row || !row.payload_id || !row.payload_json) throw new JobError("operation_incompatible");
       const stored = parseJson(row.payload_json);
       const payload = stored && !Array.isArray(stored) && typeof stored === "object" &&
@@ -946,13 +902,7 @@ export class JobRepository {
         (stored as Record<string, unknown>).version === 1
         ? (stored as Record<string, unknown>).locks
         : undefined;
-      return {
-        ...(row.route_decision_id ? { jobRouteDecisionId: row.route_decision_id } : {}),
-        payloadId: row.payload_id,
-        payload,
-        locks,
-        ...(row.route_payload_json ? { routeDecision: parseJson(row.route_payload_json) } : {})
-      };
+      return { payloadId: row.payload_id, payload, locks };
     });
   }
 
@@ -981,11 +931,10 @@ export class JobRepository {
     return this.mutateAsWorker(jobId, fence, owner, ({ database, nowIso }) => {
       const changed = database.prepare(`
         UPDATE jobs SET state = ?, terminal_result_json = ?, lease_owner = NULL, lease_kind = NULL,
-          lease_expires_at = NULL, lease_expires_at_ms = NULL, updated_at = ?
+          lease_expires_at_ms = NULL, updated_at = ?
         WHERE job_id = ? AND fence = ? AND state IN ('dispatching', 'running')
       `).run(state, JSON.stringify(result), nowIso, jobId, fence).changes;
       if (Number(changed) !== 1) throw new JobError("stale_fence");
-      this.appendEventInDatabase(database, jobId, { type: "terminal", state, at: nowIso });
       this.releaseLocksInDatabase(database, jobId, fence);
     });
   }
@@ -1069,12 +1018,9 @@ export class JobRepository {
     const nextFence = candidate.fence + 1;
     const changed = database.prepare(`
       UPDATE jobs SET state = 'dispatching', fence = ?, lease_owner = ?, lease_kind = 'dispatch',
-        lease_expires_at = ?, lease_expires_at_ms = ?, updated_at = ?
+        lease_expires_at_ms = ?, updated_at = ?
       WHERE job_id = ? AND state = 'queued' AND fence = ?
-    `).run(
-      nextFence, owner, new Date(nowMs + this.dispatchLeaseMs).toISOString(), nowMs + this.dispatchLeaseMs,
-      nowIso, candidate.job_id, candidate.fence
-    ).changes;
+    `).run(nextFence, owner, nowMs + this.dispatchLeaseMs, nowIso, candidate.job_id, candidate.fence).changes;
     return Number(changed) === 1 ? this.getInDatabase(database, candidate.job_id) : undefined;
   }
 
@@ -1086,22 +1032,6 @@ export class JobRepository {
         OR (j.state = 'orphan_process_unknown' AND j.termination_confirmed = 0)
     `).all() as unknown as JobPayloadRow[];
     return activeRows.some(row => sessionIdentityForRow(row) === sessionIdentity);
-  }
-
-  private appendEventInDatabase(database: DatabaseSync, jobId: string, event: unknown): void {
-    const value = event as { type?: unknown; state?: unknown; reason?: unknown; at?: unknown };
-    if (value.type !== "terminal" || typeof value.state !== "string" || typeof value.at !== "string") {
-      throw new JobError("job_state_invalid", "invalid normalized job event");
-    }
-    appendPublicJobEventInDatabase(database, {
-      jobId,
-      kind: "completed",
-      observedAt: value.at,
-      payload: {
-        state: value.state,
-        ...(typeof value.reason === "string" ? { reason: value.reason } : {})
-      }
-    }, value.at, { maxEventsPerJob: this.maxEventsPerJob });
   }
 
   private releaseLocksInDatabase(database: DatabaseSync, jobId: string, fence: number): void {

@@ -1,60 +1,50 @@
-export const CURRENT_SCHEMA_VERSION = 11;
+import { join } from "node:path";
 
-export const V1_SCHEMA_SQL = `
-CREATE TABLE schema_migrations(
-  version INTEGER PRIMARY KEY,
-  applied_at TEXT NOT NULL
-);
-CREATE TABLE route_plans(
-  route_plan_id TEXT PRIMARY KEY,
-  payload_json TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  consumed_at TEXT,
-  consumed_candidate_id TEXT,
-  consumed_binding_hash TEXT
-);
-CREATE TABLE route_plan_consumptions(
-  route_plan_id TEXT PRIMARY KEY,
-  candidate_id TEXT NOT NULL,
-  binding_hash TEXT NOT NULL,
-  consumed_at TEXT NOT NULL
-);
-CREATE TABLE route_decisions(
-  route_decision_id TEXT PRIMARY KEY,
-  route_plan_id TEXT,
-  payload_json TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
+/**
+ * The state file is named by its schema version. A new schema is a new file;
+ * the Gateway never migrates an older file in place, so an older installed
+ * Gateway keeps working against its own file and a newer one starts clean.
+ */
+export const CURRENT_SCHEMA_VERSION = 12;
+export const STATE_FILE_NAME = `state-v${CURRENT_SCHEMA_VERSION}.sqlite`;
+
+export function stateDatabasePath(stateBaseDir: string): string {
+  return join(stateBaseDir, STATE_FILE_NAME);
+}
+
+export const SCHEMA_SQL = `
 CREATE TABLE jobs(
   job_id TEXT PRIMARY KEY,
   state TEXT NOT NULL,
   operation_spec_json TEXT NOT NULL,
   request_hash TEXT NOT NULL,
-  route_decision_id TEXT REFERENCES route_decisions(route_decision_id),
   fence INTEGER NOT NULL DEFAULT 0,
   lease_owner TEXT,
-  lease_expires_at TEXT,
+  lease_kind TEXT,
+  lease_expires_at_ms INTEGER,
+  dispatch_intent_at TEXT,
   spawn_intent_at TEXT,
+  process_identity_json TEXT,
+  terminal_result_json TEXT,
+  cancellation_requested_at TEXT,
+  termination_confirmed INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+CREATE INDEX jobs_state_created ON jobs(state, created_at);
+CREATE INDEX jobs_lease_expiry ON jobs(lease_expires_at_ms) WHERE lease_expires_at_ms IS NOT NULL;
 CREATE TABLE job_payloads(
   payload_id TEXT PRIMARY KEY,
   job_id TEXT NOT NULL UNIQUE REFERENCES jobs(job_id) ON DELETE CASCADE,
   payload_json TEXT NOT NULL,
-  sensitivity TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
 CREATE TABLE idempotency_keys(
   key TEXT PRIMARY KEY,
   request_hash TEXT NOT NULL,
-  job_id TEXT NOT NULL REFERENCES jobs(job_id)
-);
-CREATE TABLE job_events(
   job_id TEXT NOT NULL REFERENCES jobs(job_id),
-  sequence INTEGER NOT NULL,
-  event_json TEXT NOT NULL,
-  PRIMARY KEY(job_id, sequence)
+  created_at_ms INTEGER NOT NULL,
+  retain_until_ms INTEGER NOT NULL
 );
 CREATE TABLE resource_locks(
   resource_type TEXT NOT NULL,
@@ -67,26 +57,18 @@ CREATE TABLE resource_locks(
 CREATE TABLE sessions(
   gateway_session_id TEXT PRIMARY KEY,
   payload_json TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE TABLE artifacts(
-  manifest_id TEXT PRIMARY KEY,
-  job_id TEXT,
-  manifest_json TEXT NOT NULL,
-  retention_class TEXT NOT NULL,
-  purge_state TEXT NOT NULL
-);
-CREATE TABLE purge_audit(
-  job_id TEXT PRIMARY KEY,
+  updated_at TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  workspace_identity TEXT NOT NULL,
   state TEXT NOT NULL,
-  details_json TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  last_used_at TEXT NOT NULL
 );
+CREATE INDEX sessions_latest ON sessions(provider, workspace_identity, state, last_used_at DESC);
 CREATE TABLE leases(
   name TEXT PRIMARY KEY,
   owner TEXT NOT NULL,
   fence INTEGER NOT NULL,
-  expires_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  expires_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
 );
 `;

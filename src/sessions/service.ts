@@ -86,17 +86,6 @@ export class SessionService {
     return this.repository.releaseContinuation(handle.lease);
   }
 
-  createHandoff(
-    sourceGatewaySessionId: string,
-    target: CreatePersistentSessionInput
-  ): PersistentSession {
-    const source = this.repository.require(sourceGatewaySessionId);
-    if (source.provider === target.provider || !target.contextManifestId) {
-      throw new SessionError("session_handoff_invalid");
-    }
-    return this.repository.create({ ...target, origin: "handoff" });
-  }
-
   private nativeId(session: PersistentSession): string | undefined {
     if (session.provider === "codex" || session.provider === "agy") return session.nativeConversationId;
     return session.nativeSessionId;

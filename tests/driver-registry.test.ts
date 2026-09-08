@@ -25,24 +25,13 @@ function descriptor(overrides: Partial<DriverDescriptor> = {}): DriverDescriptor
       protocolHash: "protocol-hash-1"
     }],
     model: { nativeFallbackControl: "suppressed", actualModelVerification: true },
-    persistenceSuppression: "verified",
-    access: {
-      provider: "codex",
-      driverId: "codex.fixture",
-      supports: {
-        workspaceScope: ["workspace"], ambientConfig: ["minimal"], memory: ["disabled", "session_only"],
-        sandboxStrength: ["os_enforced"], networkDenial: ["agentToolEgress"],
-        networkEnforcement: { agentToolEgress: "os_sandbox" }, toolPolicy: "provider_policy",
-        knownTools: ["request"], writableRoots: "os_sandbox"
-      }
-    },
+    access: { fullAccess: false },
     sessions: {
       callerSuppliedId: true,
       gatewayCreated: true,
       nativeIdCapture: true,
       fork: true
     },
-    ephemeralCrashContainment: "unverified",
     evidence: {
       descriptorHash: "descriptor-hash-1",
       nativeSurfaceHash: "surface-hash-1",
@@ -95,7 +84,7 @@ describe("DriverRegistry", () => {
   });
 
   it("tolerates fingerprint drift but never substitutes another registered driver", () => {
-    const alternate = driver(descriptor({ driverId: "codex.alternate", access: { ...descriptor().access, driverId: "codex.alternate" } }));
+    const alternate = driver(descriptor({ driverId: "codex.alternate" }));
     const registry = new DriverRegistry([driver(), alternate]);
     // A CLI upgrade changes help/protocol fingerprints. Execution stays runnable;
     // the native process remains the authority for a genuinely broken binary.
@@ -148,7 +137,10 @@ describe("DriverRegistry", () => {
   it("rejects duplicate identities and internally contradictory descriptors", () => {
     expect(() => new DriverRegistry([driver(), driver()])).toThrow("duplicate_driver");
     expect(() => new DriverRegistry([driver(descriptor({
-      access: { ...descriptor().access, provider: "claude" }
+      access: { fullAccess: true, extra: "field" } as unknown as DriverDescriptor["access"]
+    }))])).toThrow("invalid_driver_descriptor");
+    expect(() => new DriverRegistry([driver(descriptor({
+      access: { fullAccess: "yes" as unknown as boolean }
     }))])).toThrow("invalid_driver_descriptor");
     expect(() => new DriverRegistry([driver(descriptor({ evidence: {
       descriptorHash: "not-a-hash with spaces", observedAt: "not-a-date"

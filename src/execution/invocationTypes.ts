@@ -1,4 +1,4 @@
-import type { NormalizedExecutionPolicy } from "../policy/types.js";
+import type { Access } from "../policy/access.js";
 import type { ProviderId, ProviderWarning } from "../types.js";
 import type { BinaryIdentity } from "../discovery/types.js";
 
@@ -53,7 +53,7 @@ export interface BoundInvocationV1 {
     executionCwd: string;
     cwdIdentity: string;
   }>;
-  readonly policy: NormalizedExecutionPolicy;
+  readonly access: Access;
   readonly model: Readonly<{
     policy: "exact" | "provider_default";
     requestedModel: string | null;
@@ -64,15 +64,10 @@ export interface BoundInvocationV1 {
     contractVersion: string;
     stateSchemaVersion: number;
     operationSpecVersion: number;
-    catalogRevision: string;
-    routerRevision: string;
-    routeDecisionId: string;
     contextManifestId: string;
-    policyRevision: string;
     executionConfigRevision: string;
     payloadId: string;
     argumentDigest: string;
-    contextTransferMode: "task_only" | "scoped" | "handoff";
   }>;
   readonly limits: Readonly<{
     timeoutMs: number;

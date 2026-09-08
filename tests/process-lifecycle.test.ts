@@ -9,8 +9,6 @@ import { JobRepository } from "../src/jobs/repository.js";
 import { JobWorker } from "../src/jobs/worker.js";
 import { defaultGatewayConfig } from "../src/config/schema.js";
 import { ExecutionService, type ExecutionCreateRequest } from "../src/execution/service.js";
-import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
-import { driverEnforcementMatrix } from "../src/policy/enforcementMatrix.js";
 import { runOwnedProcess } from "../src/process/runner.js";
 import type { BindingFacts } from "../src/execution/service.js";
 import { openFixtureStateStore } from "../src/state/testing.js";
@@ -47,35 +45,21 @@ async function within<T>(promise: Promise<T>, timeoutMs = 1_000): Promise<T> {
 }
 
 const lifecycleConfig = defaultGatewayConfig();
-const lifecyclePolicy = normalizeExecutionPolicy({
-  gatewayPersistenceMode: "durable",
-  sideEffect: "read_only",
-  memory: "disabled"
-}, { provider: "codex" });
 
 function lifecycleRouting(input: ExecutionCreateRequest): BindingFacts {
   return {
-    catalogRevision: "lifecycle-catalog",
-    policyRevision: "lifecycle-policy",
     candidates: [{
       provider: "codex",
       operationId: input.route.operationId,
       driverId: "codex.exec_review",
       availability: "available",
-      maturity: "stable",
-      driverMaturity: "stable",
-      disposition: "exposed",
-      registered: true,
       authentication: "ready",
       requestedModelEligibility: "eligible",
-      inputModalities: ["text"],
-      operationRequirements: { sideEffect: "read_only", workspaceScope: "workspace", networkDomains: [], tools: [] },
-      policyDescriptor: driverEnforcementMatrix["codex.exec_review"].descriptor,
+      access: { fullAccess: false },
       nativeFallbackControl: "verified_absent",
       actualModelVerification: true
     }],
-    enabledProviders: ["codex"],
-    experimentalOperationOptIns: []
+    enabledProviders: ["codex"]
   };
 }
 
@@ -83,7 +67,6 @@ function canonicalJob(repository: JobRepository, suffix: string, continuation = 
   const service = new ExecutionService({
     repository,
     config: lifecycleConfig,
-    bindingRevision: "lifecycle-router",
     bindingFacts: lifecycleRouting,
     driverBinding: () => ({
       descriptorHash: "lifecycle-descriptor",
@@ -103,7 +86,7 @@ function canonicalJob(repository: JobRepository, suffix: string, continuation = 
     arguments: continuation
       ? { prompt: suffix, sessionId: nativeConversationId, cwd: process.cwd() }
       : { prompt: suffix, cwd: process.cwd() },
-    policy: lifecyclePolicy,
+    access: "read_only",
     modelPolicy: "provider_default",
     idempotencyKey: `lifecycle-${suffix}`,
     ...(continuation ? {
@@ -675,8 +658,8 @@ describe("owned process lifecycle", () => {
       const job = repository.create({
         operationSpec: {
           version: 1, operationId: "codex.request", provider: "codex", driverId: "codex.exec",
-          routeDecisionId: "decision-owner-loss", contextManifestId: "context-owner-loss",
-          policyRevision: "policy-1", payloadId: "payload-owner-loss", argumentDigest: "sha256:owner-loss"
+          contextManifestId: "context-owner-loss",
+          payloadId: "payload-owner-loss", argumentDigest: "sha256:owner-loss"
         },
         requestHash: "sha256:owner-loss",
         payload: { prompt: "x" },

@@ -9,8 +9,9 @@ describe("v2 gateway configuration and v1 migration", () => {
     const config = normalizeGatewayConfig({});
 
     expect(config.version).toBe(2);
-    expect(config.executionMode).toBe("compatibility");
-    expect(config.sideEffects.hostPrivilegedRouting).toBe("trusted_workspace");
+    // Antigravity is the only full-access CLI, so it opts in explicitly.
+    expect(config.providers.agy.enabled).toBe(false);
+    expect(config.providers.claude.enabled).toBe(true);
     // Every dispatch names its provider, so a normalized config carries no
     // routing group at all.
     expect(config).not.toHaveProperty("routing");
@@ -40,7 +41,6 @@ describe("v2 gateway configuration and v1 migration", () => {
         allowlist: ["provider_health", "grok_x_search"],
         disabled: ["grok_generate_image"]
       },
-      sideEffects: { hostPrivilegedRouting: "trusted_workspace" },
       timeouts: { healthMs: 1_000, requestMs: 2_000, idleMs: 3_000 },
       output: { maxBytes: 4_096 },
       stateBaseDir: "~/gateway-state"
@@ -56,7 +56,6 @@ describe("v2 gateway configuration and v1 migration", () => {
       allowlist: ["provider_health", "grok_x_search"],
       disabled: ["grok_generate_image"]
     });
-    expect(config.sideEffects.hostPrivilegedRouting).toBe("trusted_workspace");
     expect(config.timeouts).toEqual({ healthMs: 1_000, requestMs: 2_000, idleMs: 3_000 });
     expect(config.output).toEqual({ maxBytes: 4_096 });
     expect(config.stateBaseDir).toContain("gateway-state");
@@ -91,11 +90,11 @@ describe("v2 gateway configuration and v1 migration", () => {
     expect(() => normalizeGatewayConfig({ version: 2, network: { agentToolEgress: "deny" } }))
       .toThrow("network is unsupported as gateway-wide configuration");
     expect(() => normalizeGatewayConfig({ version: 2, sideEffects: { policy: "allow_workspace" } }))
-      .toThrow("sideEffects.policy is unsupported as gateway-wide configuration");
+      .toThrow("sideEffects is unsupported");
     expect(() => normalizeGatewayConfig({ version: 2, sideEffects: { hostPrivilegedRouting: "manual_only" } }))
-      .toThrow("sideEffects.hostPrivilegedRouting: manual_only is unsupported");
+      .toThrow("sideEffects is unsupported");
     expect(() => normalizeGatewayConfig({ version: 2, persistence: { gatewayPersistenceMode: "durable" } }))
-      .toThrow("persistence is unsupported as gateway-wide configuration");
+      .toThrow("persistence is unsupported");
     expect(() => normalizeGatewayConfig({ version: 2, transport: { kind: "loopback_http" } }))
       .toThrow("transport is unsupported");
   });

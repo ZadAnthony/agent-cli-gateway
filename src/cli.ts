@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -18,12 +17,10 @@ import { doctorText, runDoctor, type DoctorReport, type DoctorResult } from "./d
 import { detachedWorkerSpawner, JobDispatcher } from "./jobs/dispatcher.js";
 import { JobRepository } from "./jobs/repository.js";
 import type { DurableJobRecord } from "./jobs/types.js";
-import {
-  computeJobPolicyRevision,
-  parseInternalWorkerBootstrap
-} from "./jobs/bootstrap.js";
+import { parseInternalWorkerBootstrap } from "./jobs/bootstrap.js";
 import { runInternalDurableWorker } from "./execution/internalWorkerRuntime.js";
 import { createGatewayServer, type GatewayServer } from "./server.js";
+import { stateDatabasePath } from "./state/schema.js";
 import { StateStore } from "./state/store.js";
 import { CONTRACT_VERSION, type ProviderId } from "./contracts/index.js";
 import { callAgentTool } from "./tools/agentTools.js";
@@ -241,10 +238,7 @@ const defaultDependencies: CliDependencies = {
   loadConfig: options => loadGatewayConfig(options),
   writeConfig: options => writeDefaultConfig(options),
   runDoctor: async options => {
-    const store = StateStore.open({
-      path: join(options.config.stateBaseDir, "state.sqlite"),
-      backupDirectory: join(options.config.stateBaseDir, "backups")
-    });
+    const store = StateStore.open({ path: stateDatabasePath(options.config.stateBaseDir) });
     try {
       return await runDoctor({
         ...options,
@@ -260,13 +254,8 @@ const defaultDependencies: CliDependencies = {
   runInternalJobWorker: async ({ jobId, fence }, env) => {
     const bootstrap = parseInternalWorkerBootstrap(env);
     const loaded = bootstrap ?? await loadGatewayConfig({ env });
-    const locatedStatePath = bootstrap?.statePath;
-    const policyRevision = bootstrap?.policyRevision ?? computeJobPolicyRevision(loaded.config);
     const store = StateStore.open({
-      path: locatedStatePath ?? join(loaded.config.stateBaseDir, "state.sqlite"),
-      backupDirectory: locatedStatePath
-        ? join(dirname(locatedStatePath), "backups")
-        : join(loaded.config.stateBaseDir, "backups")
+      path: bootstrap?.statePath ?? stateDatabasePath(loaded.config.stateBaseDir)
     });
     try {
       const repository = new JobRepository(store);
@@ -274,7 +263,6 @@ const defaultDependencies: CliDependencies = {
         jobId,
         fence,
         config: loaded.config,
-        policyRevision,
         repository,
         ownerId: `worker:${process.pid}:${randomUUID()}`
       });
@@ -401,7 +389,6 @@ function runtimeErrorReport(path: string, loaded: boolean, message: string): Doc
       valid: false,
       error: message
     },
-    executionMode: "compatibility",
     providers: [],
     nextSteps: [message],
     warnings: [message]

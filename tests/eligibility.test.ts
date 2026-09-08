@@ -1,8 +1,6 @@
 import { describe, expect, it } from "vitest";
 
 import { checkEligibility, type EligibilityInput, type ExecutionCandidate } from "../src/execution/eligibility.js";
-import { driverEnforcementMatrix } from "../src/policy/enforcementMatrix.js";
-import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
 
 function candidate(overrides: Partial<ExecutionCandidate> = {}): ExecutionCandidate {
   return {
@@ -10,12 +8,9 @@ function candidate(overrides: Partial<ExecutionCandidate> = {}): ExecutionCandid
     operationId: "codex.request",
     driverId: "codex.exec_review",
     availability: "available",
-    maturity: "stable",
     authentication: "ready",
     requestedModelEligibility: "eligible",
-    inputModalities: ["text"],
-    operationRequirements: { sideEffect: "read_only", workspaceScope: "none", networkDomains: [], tools: [] },
-    policyDescriptor: driverEnforcementMatrix["codex.exec_review"].descriptor,
+    access: { fullAccess: false },
     nativeFallbackControl: "verified_absent",
     actualModelVerification: true,
     ...overrides
@@ -24,8 +19,7 @@ function candidate(overrides: Partial<ExecutionCandidate> = {}): ExecutionCandid
 
 function input(overrides: Partial<EligibilityInput> = {}): EligibilityInput {
   return {
-    policy: normalizeExecutionPolicy({}, { provider: "codex" }),
-    requiredInputModalities: ["text"],
+    access: "workspace_write",
     modelPolicy: "provider_default",
     enabledProviders: ["codex"],
     ...overrides
@@ -33,15 +27,13 @@ function input(overrides: Partial<EligibilityInput> = {}): EligibilityInput {
 }
 
 describe("execution eligibility", () => {
-  it("admits a verified, exposed, authenticated driver under the caller policy", () => {
+  it("admits a verified, exposed, authenticated driver under the caller access", () => {
     expect(checkEligibility(candidate(), input())).toBeUndefined();
   });
 
   it.each([
     ["availability_unavailable", "capability_unavailable", { availability: "unavailable" as const }],
-    ["authentication_required", "authentication_required", { authentication: "missing" as const }],
-    ["input_modality_unsupported", "capability_unavailable", { inputModalities: [] }],
-    ["candidate_policy_mismatch", "capability_unavailable", { driverId: "codex.other" }]
+    ["authentication_required", "authentication_required", { authentication: "missing" as const }]
   ])("refuses a candidate with %s", (reason, code, overrides) => {
     expect(checkEligibility(candidate(overrides), input())).toMatchObject({ reason, code });
   });
@@ -57,20 +49,18 @@ describe("execution eligibility", () => {
       input({ modelPolicy: "exact", requestedModel: "gpt-6" })
     )).toMatchObject({ reason: "exact_model_binding_unverifiable", code: "model_binding_unverifiable" });
     expect(checkEligibility(
-      candidate({ requestedModelEligibility: "ineligible" }),
+      candidate({ requestedModelEligibility: "invalid" }),
       input({ modelPolicy: "exact", requestedModel: "gpt-6" })
     )).toMatchObject({ reason: "model_unavailable", code: "model_unavailable" });
   });
 
-  it("refuses trusted operation requirements the caller policy does not authorize", () => {
-    expect(checkEligibility(
-      candidate({
-        operationRequirements: {
-          sideEffect: "external_write", workspaceScope: "none", networkDomains: [], tools: []
-        }
-      }),
-      input()
-    )).toMatchObject({ reason: "operation_requirements_exceed_policy", code: "policy_denied" });
+  it("refuses full_access on a driver that has no native full-access mode", () => {
+    // Only Antigravity's driver descriptor carries access.fullAccess === true;
+    // every other candidate must be refused when the caller asks for full_access.
+    expect(checkEligibility(candidate({ access: { fullAccess: false } }), input({ access: "full_access" })))
+      .toMatchObject({ reason: "access_unsupported", code: "policy_denied" });
+    expect(checkEligibility(candidate({ access: { fullAccess: true } }), input({ access: "full_access" })))
+      .toBeUndefined();
   });
 
   it("never substitutes a different provider for the one the caller named", () => {

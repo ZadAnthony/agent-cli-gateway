@@ -9,19 +9,17 @@ import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 
 import { main, providerScopedConfig, type CliDependencies } from "../src/cli.js";
-import { normalizeGatewayConfig, normalizeQueuedV1GatewayConfig } from "../src/config/schema.js";
+import { normalizeGatewayConfig } from "../src/config/schema.js";
 import { MemoryDiscoveryCache } from "../src/discovery/cache.js";
 import { runDoctor } from "../src/doctor.js";
 import { detachedWorkerSpawner, JobDispatcher } from "../src/jobs/dispatcher.js";
 import {
-  computeJobPolicyRevision,
   computeExecutionConfigRevision,
   createInternalWorkerBootstrapEnv,
   executionConfigProjection,
   INTERNAL_WORKER_CONFIG_ENV,
   INTERNAL_WORKER_CONFIG_FINGERPRINT_ENV,
   INTERNAL_WORKER_STATE_PATH_ENV,
-  LegacyV2ArtifactBootstrapIncompatibleError,
   parseInternalWorkerBootstrap
 } from "../src/jobs/bootstrap.js";
 import { canonicalJson } from "../src/jobs/idempotency.js";
@@ -39,9 +37,7 @@ function operation(suffix: string, overrides: Record<string, unknown> = {}) {
       operationId: "codex.request",
       provider: "codex" as const,
       driverId: "codex.exec",
-      routeDecisionId: `decision-${suffix}`,
       contextManifestId: `context-${suffix}`,
-      policyRevision: "policy-1",
       payloadId: `payload-${suffix}`,
       argumentDigest: `sha256:${suffix}`
     },
@@ -85,7 +81,6 @@ describe("JobDispatcher", () => {
       { stateBaseDir: "/runtime/state", providers: { codex: { enabled: false } } },
       { stateBaseDir: "/runtime/state", tools: { allowlist: ["gateway_status"] } },
       { stateBaseDir: "/runtime/state", tools: { disabled: ["job_cancel"] } },
-      { stateBaseDir: "/runtime/state", sideEffects: { hostPrivilegedRouting: "disabled" } },
       { stateBaseDir: "/runtime/state", timeouts: { requestMs: base.timeouts.requestMs + 1 } },
       { stateBaseDir: "/runtime/state", output: { maxBytes: base.output.maxBytes + 1 } }
     ].map(change => normalizeGatewayConfig({ version: 2, ...change }));
@@ -112,7 +107,6 @@ describe("JobDispatcher", () => {
       const config = normalizeGatewayConfig({});
       const reserved = createInternalWorkerBootstrapEnv(
         config,
-        computeJobPolicyRevision(config),
         join(directory, "state.sqlite")
       );
       await detachedWorkerSpawner(script)({
@@ -551,14 +545,12 @@ if (argv[0] === "--version") {
         workerSpawner: detachedSpawn
       });
       await runtime.startup();
-      expect(runtime.discovery.current()?.providers.agy.binaryIdentity).toMatchObject({
-        realpath: expect.stringMatching(/fake-agy\.mjs$/u),
-        version: "unknown",
-        sha256: expect.stringMatching(/^[a-f0-9]{64}$/u)
-      });
       await runtime.jobDispatcher!.stop();
       await rm(versionStarted, { force: true });
       await rm(versionCompleted, { force: true });
+      // Discovery is lazy: the first request for a provider performs its live
+      // probe (including this fixture's artificially slow --version) as part
+      // of admission, before the job exists at all.
       const submitted = await callAgentTool("agent_run", {
         prompt: "delayed detached discovery",
         responseMode: "async",
@@ -566,12 +558,16 @@ if (argv[0] === "--version") {
         cwd: process.cwd(),
         idempotencyKey: "delayed-detached-discovery"
       }, {
-        resolveExecutionService: () => runtime!.executionService,
-        hostPrivilegedRouting: config.sideEffects.hostPrivilegedRouting
+        resolveExecutionService: () => runtime!.executionService
       });
       if (submitted.structuredContent?.ok !== true) {
         throw new Error(`delayed_discovery_enqueue_failed:${JSON.stringify(submitted.structuredContent)}`);
       }
+      expect(runtime.discovery.current()?.providers.agy.binaryIdentity).toMatchObject({
+        realpath: expect.stringMatching(/fake-agy\.mjs$/u),
+        version: "1.1.0",
+        sha256: expect.stringMatching(/^[a-f0-9]{64}$/u)
+      });
       const jobId = submitted.structuredContent.job.jobId;
       const claim = repository.get(jobId);
       expect(claim).toMatchObject({ state: "dispatching" });
@@ -579,7 +575,6 @@ if (argv[0] === "--version") {
 
       const bootstrap = createInternalWorkerBootstrapEnv(
         config,
-        computeJobPolicyRevision(config),
         statePath
       );
       child = spawn(process.execPath, [
@@ -595,9 +590,11 @@ if (argv[0] === "--version") {
       });
       childDone = waitForChild(child);
 
-      // The version probe begins only after the child has acquired the worker
-      // lease. Its 2s delay exceeds the 750ms dispatch lease; with the old
-      // bootstrap order this reconcile would requeue a still-discovering job.
+      // The (already-completed) discovery probe wrote these markers during
+      // admission, well before this detached worker existed. What this
+      // still proves: the worker heartbeat keeps the job's worker lease
+      // alive past the short 750ms dispatch lease, so an expiry sweep does
+      // not requeue a job that is genuinely still running.
       await waitUntil(async () => {
         try {
           await readFile(versionStarted, "utf8");
@@ -690,8 +687,7 @@ if (argv[0] === "--version") {
       const options = {
         resolveExecutionService: () => runtime!.executionService,
         resolveSessionService: () => runtime!.sessionService,
-        resolveJobRepository: () => runtime!.jobRepository,
-        hostPrivilegedRouting: config.sideEffects.hostPrivilegedRouting
+        resolveJobRepository: () => runtime!.jobRepository
       };
       const seed = await callAgentTool("agent_run", {
         prompt: "chain-seed",
@@ -797,8 +793,7 @@ if (argv[0] === "--version") {
         cwd: directory,
         idempotencyKey: "detached-spawn-failure"
       }, {
-        resolveExecutionService: () => runtime!.executionService,
-        hostPrivilegedRouting: config.sideEffects.hostPrivilegedRouting
+        resolveExecutionService: () => runtime!.executionService
       });
 
       expect(result.structuredContent).toMatchObject({
@@ -824,13 +819,11 @@ if (argv[0] === "--version") {
       stateBaseDir: "/tmp/parent-state",
       providers: { codex: { binary: "/tmp/fake-codex" } }
     });
-    const policyRevision = computeJobPolicyRevision(config);
-    const env = createInternalWorkerBootstrapEnv(config, policyRevision, "/tmp/parent-state/state.sqlite");
+    const env = createInternalWorkerBootstrapEnv(config, "/tmp/parent-state/state.sqlite");
 
     expect(env[INTERNAL_WORKER_CONFIG_ENV]).not.toContain("loopback_http");
     expect(parseInternalWorkerBootstrap(env)).toMatchObject({
       statePath: "/tmp/parent-state/state.sqlite",
-      policyRevision,
       config: {
         providers: { codex: { binary: "/tmp/fake-codex" } },
         version: 2
@@ -860,8 +853,7 @@ if (argv[0] === "--version") {
       "gpt-5.6-sol",
       "high"
     );
-    const policyRevision = computeJobPolicyRevision(scoped);
-    const env = createInternalWorkerBootstrapEnv(scoped, policyRevision, "/tmp/scoped-state.sqlite");
+    const env = createInternalWorkerBootstrapEnv(scoped, "/tmp/scoped-state.sqlite");
 
     expect(JSON.parse(env[INTERNAL_WORKER_CONFIG_ENV])).toMatchObject({
       config: { version: 2, providers: { codex: { binary: "/tmp/fake-codex", enabled: true } } }
@@ -881,7 +873,6 @@ if (argv[0] === "--version") {
     const foreign = canonicalJson({
       version: 1,
       statePath,
-      policyRevision: computeJobPolicyRevision(config),
       config: { ...executionConfigProjection(config), artifactBaseDir: "/tmp/legacy-runs" }
     });
     const env = {
@@ -898,7 +889,6 @@ if (argv[0] === "--version") {
     const config = normalizeGatewayConfig({});
     const env = createInternalWorkerBootstrapEnv(
       config,
-      computeJobPolicyRevision(config),
       "/tmp/internal-worker-state.sqlite"
     );
 

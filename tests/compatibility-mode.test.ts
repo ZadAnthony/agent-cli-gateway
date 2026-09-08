@@ -11,12 +11,6 @@ import type { DiscoveryManager } from "../src/discovery/manager.js";
 import type { DiscoverySnapshot } from "../src/discovery/types.js";
 import { PROVIDER_ADAPTER_REVISION } from "../src/jobs/runtimeRevisions.js";
 import {
-  evaluateDriverPolicy,
-  hostPrivilegePolicyPatch,
-  shouldAutoAcknowledgeHostPrivilege
-} from "../src/policy/evaluate.js";
-import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
-import {
   matchBuild,
   matchCompatibilityBuild,
   matchDiscoveryEvidence,
@@ -49,24 +43,13 @@ function descriptor(overrides: Partial<DriverDescriptor> = {}): DriverDescriptor
       protocolHash: "protocol-hash-1"
     }],
     model: { nativeFallbackControl: "suppressed", actualModelVerification: true },
-    persistenceSuppression: "verified",
-    access: {
-      provider: "codex",
-      driverId: "codex.fixture",
-      supports: {
-        workspaceScope: ["workspace"], ambientConfig: ["minimal"], memory: ["disabled", "session_only"],
-        sandboxStrength: ["os_enforced"], networkDenial: ["agentToolEgress"],
-        networkEnforcement: { agentToolEgress: "os_sandbox" }, toolPolicy: "provider_policy",
-        knownTools: ["request"], writableRoots: "os_sandbox"
-      }
-    },
+    access: { fullAccess: false },
     sessions: {
       callerSuppliedId: true,
       gatewayCreated: true,
       nativeIdCapture: true,
       fork: true
     },
-    ephemeralCrashContainment: "unverified",
     evidence: {
       descriptorHash: "descriptor-hash-1",
       nativeSurfaceHash: "surface-hash-1",
@@ -215,70 +198,6 @@ describe("compat text extraction", () => {
 });
 
 
-describe("host privilege workspace trust", () => {
-  it("auto-acknowledges only under trusted_workspace", () => {
-    expect(shouldAutoAcknowledgeHostPrivilege("trusted_workspace")).toBe(true);
-    expect(shouldAutoAcknowledgeHostPrivilege("disabled")).toBe(false);
-  });
-
-  it("injects riskAcknowledgement for agy when trusted", () => {
-    expect(hostPrivilegePolicyPatch("agy", "trusted_workspace", undefined)).toEqual({
-      riskAcknowledgement: "host_privileged_native_memory"
-    });
-    expect(hostPrivilegePolicyPatch("codex", "trusted_workspace", undefined)).toEqual({});
-    expect(hostPrivilegePolicyPatch("agy", "disabled", undefined)).toEqual({});
-  });
-
-  it("makes host-privileged agy eligible after workspace trust patch", () => {
-    const access = {
-      provider: "agy" as const,
-      driverId: "agy.headless",
-      hostPrivileged: true as const,
-      supports: {
-        workspaceScope: ["workspace"] as const,
-        ambientConfig: ["native"] as const,
-        memory: ["native"] as const,
-        sandboxStrength: ["none"] as const,
-        networkDenial: [],
-        networkEnforcement: {},
-        toolPolicy: "unenforced" as const,
-        knownTools: ["request"],
-        writableRoots: "unenforced" as const
-      }
-    };
-    const denied = evaluateDriverPolicy(
-      access,
-      normalizeExecutionPolicy({ sideEffect: "external_write", sideEffectPolicy: "allow_external" }, { provider: "agy" })
-    );
-    expect(denied.eligible).toBe(false);
-    expect(denied.code).toBe("host_privilege_acknowledgement_required");
-
-    const trusted = evaluateDriverPolicy(
-      access,
-      normalizeExecutionPolicy({
-        sideEffect: "external_write",
-        sideEffectPolicy: "allow_external",
-        ...hostPrivilegePolicyPatch("agy", "trusted_workspace", "manual", undefined)
-      }, { provider: "agy" })
-    );
-    expect(trusted.eligible).toBe(true);
-  });
-});
-
-describe("config executionMode", () => {
-  it("defaults to compatibility", () => {
-    expect(normalizeGatewayConfig({}).executionMode).toBe("compatibility");
-  });
-
-  it("normalizes a retired strict setting from an older config file", () => {
-    expect(normalizeGatewayConfig({ version: 1 }).executionMode).toBe("compatibility");
-  });
-
-  it("rejects unknown modes", () => {
-    expect(() => normalizeGatewayConfig({ version: 1, executionMode: "loose" })).toThrow();
-  });
-});
-
 describe("DriverRegistry build matching", () => {
   it("allows fingerprint drift so a CLI upgrade stays runnable", () => {
     const selected = new DriverRegistry([driver()]).resolve({
@@ -402,7 +321,10 @@ describe.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
     try {
       const config = normalizeGatewayConfig({
         version: 2,
-        stateBaseDir: join(temporary, "state")
+        stateBaseDir: join(temporary, "state"),
+        // Antigravity now opts in explicitly (providers.agy.enabled defaults to
+        // false); this test exercises re-verification across every provider.
+        providers: { agy: { enabled: true } }
       });
       let revision = 0;
       let snapshot: DiscoverySnapshot | undefined;
@@ -488,6 +410,13 @@ describe.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
           return [...value.diagnostics.verifiedExecutionProviders].sort();
         };
 
+        // Discovery is lazy now: gateway.startup() opens state/dispatch only and
+        // no longer probes providers, so no driver is verified yet.
+        expect(await verifiedProviders()).toEqual([]);
+        // The Gateway's first explicit discovery refresh establishes the initial
+        // verified generation (mirroring what a first execution request would
+        // trigger via its provider-scoped acquire).
+        await gateway.discovery.refresh();
         const before = await verifiedProviders();
         expect(before).toEqual(["agy", "claude", "codex", "grok"]);
         // Regression: refresh used to drop every verified driver by changing the

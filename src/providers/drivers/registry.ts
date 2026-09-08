@@ -254,14 +254,11 @@ function validateBuild(build: DriverSupportedBuild, index: number): void {
 function validateDescriptor(descriptor: DriverDescriptor): void {
   exactKeys(descriptor, [
     "provider", "driverId", "revision", "driverMaturity", "operations", "supportedBuilds", "model",
-    "persistenceSuppression", "access", "sessions", "ephemeralCrashContainment", "evidence"
+    "access", "sessions", "evidence"
   ], "descriptor");
   enumValue(descriptor.provider, ["claude", "codex", "grok", "agy"], "provider");
   requiredId(descriptor.driverId, "driverId");
   requiredId(descriptor.revision, "revision");
-  if (descriptor.access.provider !== descriptor.provider || descriptor.access.driverId !== descriptor.driverId) {
-    invalid("access identity disagrees with driver identity");
-  }
   if (!Array.isArray(descriptor.operations) || !Array.isArray(descriptor.supportedBuilds) ||
       descriptor.operations.length === 0 || descriptor.supportedBuilds.length === 0) invalid("operations and builds are required");
   const operations = new Set<string>();
@@ -284,14 +281,8 @@ function validateDescriptor(descriptor: DriverDescriptor): void {
     builds.add(key);
   });
   exactKeys(descriptor.model, ["nativeFallbackControl", "actualModelVerification"], "model");
-  exactKeys(descriptor.access, ["provider", "driverId", "hostPrivileged", "supports"], "access", ["provider", "driverId", "supports"]);
-  exactKeys(descriptor.access.supports, [
-    "workspaceScope", "ambientConfig", "memory", "sandboxStrength",
-    "networkDenial", "networkEnforcement", "toolPolicy", "knownTools", "writableRoots"
-  ], "access.supports", [
-    "ambientConfig", "memory", "sandboxStrength",
-    "networkDenial", "networkEnforcement", "toolPolicy", "knownTools", "writableRoots"
-  ]);
+  exactKeys(descriptor.access, ["fullAccess"], "access");
+  if (typeof descriptor.access.fullAccess !== "boolean") invalid("access.fullAccess must be boolean");
   exactKeys(descriptor.sessions, ["callerSuppliedId", "gatewayCreated", "nativeIdCapture", "fork"], "sessions");
   exactKeys(
     descriptor.evidence,
@@ -302,33 +293,11 @@ function validateDescriptor(descriptor: DriverDescriptor): void {
   enumValue(descriptor.driverMaturity, ["stable", "experimental", "gated"], "driverMaturity");
   enumValue(descriptor.model.nativeFallbackControl, ["suppressed", "verified_absent", "unknown"], "model.nativeFallbackControl");
   if (typeof descriptor.model.actualModelVerification !== "boolean") invalid("actual-model verification must be boolean");
-  enumValue(descriptor.persistenceSuppression, ["verified", "unavailable", "unknown"], "persistenceSuppression");
-  enumValue(descriptor.ephemeralCrashContainment, ["verified", "unverified"], "ephemeralCrashContainment");
   if (Object.values(descriptor.sessions).some(value => typeof value !== "boolean")) invalid("session behavior flags must be boolean");
   requiredId(descriptor.evidence.descriptorHash, "evidence.descriptorHash");
   validateHash(descriptor.evidence.nativeSurfaceHash, "evidence.nativeSurfaceHash");
   validateHash(descriptor.evidence.protocolSchemaHash, "evidence.protocolSchemaHash");
   if (typeof descriptor.evidence.observedAt !== "string" || !Number.isFinite(Date.parse(descriptor.evidence.observedAt))) invalid("evidence.observedAt is invalid");
-
-  const supports = descriptor.access.supports;
-  if (descriptor.access.hostPrivileged !== undefined && typeof descriptor.access.hostPrivileged !== "boolean") invalid("access.hostPrivileged is invalid");
-  if (supports.workspaceScope !== undefined) enumArray(supports.workspaceScope, ["none", "explicit_paths", "workspace", "workspace_plus"], "access.supports.workspaceScope");
-  enumArray(supports.ambientConfig, ["isolated", "minimal", "native"], "access.supports.ambientConfig");
-  enumArray(supports.memory, ["disabled", "session_only", "native"], "access.supports.memory");
-  enumArray(supports.sandboxStrength, ["none", "provider_policy", "os_enforced"], "access.supports.sandboxStrength");
-  enumArray(supports.networkDenial, ["gatewayDiscoveryEgress", "providerControlEgress", "modelEgress", "agentToolEgress"], "access.supports.networkDenial");
-  exactKeys(
-    supports.networkEnforcement,
-    ["gatewayDiscoveryEgress", "providerControlEgress", "modelEgress", "agentToolEgress"],
-    "access.supports.networkEnforcement",
-    []
-  );
-  for (const [domain, enforcement] of Object.entries(supports.networkEnforcement)) {
-    enumValue(enforcement, ["gateway_enforced", "os_sandbox", "provider_policy", "unenforced"], `access.supports.networkEnforcement.${domain}`);
-  }
-  enumValue(supports.toolPolicy, ["gateway_enforced", "os_sandbox", "provider_policy", "unenforced"], "access.supports.toolPolicy");
-  idArray(supports.knownTools, "access.supports.knownTools");
-  enumValue(supports.writableRoots, ["gateway_enforced", "os_sandbox", "provider_policy", "unenforced"], "access.supports.writableRoots");
 }
 
 function deepFreeze<T>(value: T, seen = new Set<object>()): T {

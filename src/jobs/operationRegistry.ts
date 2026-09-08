@@ -3,6 +3,7 @@ import { isAbsolute, normalize } from "node:path";
 
 import { defaultGatewayConfig } from "../config/schema.js";
 import { CONTRACT_VERSION } from "../contracts/index.js";
+import { isAccess, type Access } from "../policy/access.js";
 import { CURRENT_SCHEMA_VERSION } from "../state/schema.js";
 import { computeExecutionConfigRevision } from "./bootstrap.js";
 import { immutableRequestHash } from "./idempotency.js";
@@ -32,12 +33,20 @@ const OPERATIONS = {
   "agy.resume_session": { provider: "agy", drivers: ["agy.headless"], requestToolName: "agy_resume_conversation" }
 } as const;
 
+/** The per-turn choices the Gateway bound when it accepted the request. */
+export interface PersistedOperationBinding {
+  access: Access;
+  modelPolicy: "exact" | "provider_default";
+  requestedModel: string | null;
+  effort: string | null;
+}
+
 export interface ResolvedOperation {
   spec: OperationSpec;
   requestToolName: typeof OPERATIONS[keyof typeof OPERATIONS]["requestToolName"];
   arguments: Record<string, unknown>;
   locks: readonly JobLockRequest[];
-  revisions: { catalog: string; router: string; policy: string };
+  binding: PersistedOperationBinding;
 }
 
 export interface OperationRegistryOptions {
@@ -46,10 +55,10 @@ export interface OperationRegistryOptions {
 }
 
 const OPERATION_SPEC_FIELDS = [
-  "adapterId", "adapterRevision", "argumentDigest", "catalogRevision", "contextManifestId",
+  "adapterId", "adapterRevision", "argumentDigest", "contextManifestId",
   "contractVersion", "cwdIdentity", "driverId", "driverRevision", "executionConfigRevision",
-  "executionCwd", "gatewayPackageVersion", "operationId", "payloadId", "policyRevision", "provider",
-  "routeDecisionId", "routerRevision", "stateSchemaVersion", "version", "workerPackageVersion"
+  "executionCwd", "gatewayPackageVersion", "operationId", "payloadId", "provider",
+  "stateSchemaVersion", "version", "workerPackageVersion"
 ] as const;
 
 const STRING_FIELDS = OPERATION_SPEC_FIELDS.filter(field => ![
@@ -80,6 +89,18 @@ export function executionCwdStillCanonical(spec: OperationSpec): boolean {
   } catch { return false; }
 }
 
+export function persistedOperationBinding(payload: unknown): PersistedOperationBinding | undefined {
+  if (!payload || Array.isArray(payload) || typeof payload !== "object") return undefined;
+  const stored = payload as Record<string, unknown>;
+  const { access, modelPolicy, requestedModel, effort } = stored;
+  if (!isAccess(access)) return undefined;
+  if (modelPolicy !== "exact" && modelPolicy !== "provider_default") return undefined;
+  if (requestedModel !== null && typeof requestedModel !== "string") return undefined;
+  if (effort !== null && typeof effort !== "string") return undefined;
+  if (modelPolicy === "exact" && typeof requestedModel !== "string") return undefined;
+  return { access, modelPolicy, requestedModel, effort };
+}
+
 export class OperationRegistry {
   private readonly executionConfigRevision: string;
   private readonly runtimeRevisions: JobRuntimeRevisions;
@@ -98,14 +119,12 @@ export class OperationRegistry {
     if (!this.isCompatible(value)) return undefined;
     const operation = OPERATIONS[value.operationId as keyof typeof OPERATIONS];
     const payload = envelope.payload;
-    const decision = envelope.routeDecision;
-    if (!payload || Array.isArray(payload) || typeof payload !== "object" ||
-        !decision || Array.isArray(decision) || typeof decision !== "object") return undefined;
+    if (!payload || Array.isArray(payload) || typeof payload !== "object") return undefined;
     const stored = payload as Record<string, unknown>;
-    const route = decision as Record<string, unknown>;
-    const revisions = route.revisions as Record<string, unknown> | undefined;
     const args = stored.arguments as Record<string, unknown>;
     const sessionBinding = stored.sessionBinding;
+    const binding = persistedOperationBinding(stored);
+    if (!binding) return undefined;
     let validatedLocks: readonly JobLockRequest[];
     try {
       if (!Array.isArray(envelope.locks)) return undefined;
@@ -116,10 +135,7 @@ export class OperationRegistry {
     if (value.adapterId !== expectedRuntime.adapterId || value.adapterRevision !== expectedRuntime.adapterRevision ||
         value.driverRevision !== expectedRuntime.driverRevision ||
         value.executionConfigRevision !== this.executionConfigRevision) return undefined;
-    if (envelope.jobRouteDecisionId !== value.routeDecisionId || route.routeDecisionId !== value.routeDecisionId ||
-        route.provider !== value.provider || route.operationId !== value.operationId || route.driverId !== value.driverId ||
-        revisions?.catalog !== value.catalogRevision || revisions?.router !== value.routerRevision ||
-        revisions?.policy !== value.policyRevision || envelope.payloadId !== value.payloadId ||
+    if (envelope.payloadId !== value.payloadId ||
         stored.toolName !== operation.requestToolName || !stored.arguments || Array.isArray(stored.arguments) ||
         typeof stored.arguments !== "object" ||
         (value.provider === "codex" && args.workingDir !== value.executionCwd) ||
@@ -129,15 +145,13 @@ export class OperationRegistry {
         ) ||
         boundOperationDigest(value.provider, args, value.executionCwd, value.cwdIdentity, sessionBinding) !==
           value.argumentDigest) return undefined;
-    if (typeof revisions.catalog !== "string" || typeof revisions.router !== "string" ||
-        typeof revisions.policy !== "string") return undefined;
     if (!executionCwdStillCanonical(value)) return undefined;
     return {
       spec: value,
       requestToolName: operation.requestToolName,
       arguments: args,
       locks: validatedLocks,
-      revisions: { catalog: revisions.catalog, router: revisions.router, policy: revisions.policy }
+      binding
     };
   }
 }

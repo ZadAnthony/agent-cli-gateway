@@ -9,7 +9,6 @@ import type { ProviderId } from "./contracts/index.js";
 import type { JobRepository } from "./jobs/repository.js";
 import { GATEWAY_PACKAGE_VERSION } from "./jobs/runtimeRevisions.js";
 import type { JobLockRecord } from "./jobs/types.js";
-import { PolicyDenialRepository, type PolicyDenialSummary } from "./policy/denials.js";
 import { createBuiltInExecutionDrivers } from "./providers/drivers/builtins.js";
 import type { ProviderDriver } from "./providers/drivers/types.js";
 import { VerifiedDriverCatalog } from "./execution/verifiedDriverCatalog.js";
@@ -25,19 +24,30 @@ export type DoctorExecutionUnavailabilityReason =
   | "no_verified_execution_driver"
   | "verified_execution_catalog_unavailable";
 
+export type DoctorProviderSource = "live" | "cache" | "unknown";
+
+export interface DoctorProviderReport extends ProviderDiscovery {
+  enabled: boolean;
+  executable: string;
+  /** Where this provider's facts came from; one slow CLI never downgrades the others. */
+  source: DoctorProviderSource;
+  summary: string;
+  nextStep?: string;
+}
+
 export interface DoctorReport {
   ok: boolean;
   status: DoctorStatus;
   node: { version: string; supported: boolean };
   config: { path: string; loaded: boolean; valid: boolean; error?: string };
-  executionMode: "compatibility";
-  providers: Array<ProviderDiscovery & { enabled: boolean; executable: string; summary: string; nextStep?: string }>;
+  providers: DoctorProviderReport[];
   catalogs?: {
     discoveryRevision: string;
     capabilityRevision: string;
     observedAt: string;
     observed: boolean;
-    source: "live" | "cache" | "unknown";
+    /** live when every enabled provider was probed now; cache when any fell back to its cached facts. */
+    source: DoctorProviderSource;
     /** Discovery eligibility is diagnostic only; it is not execution readiness. */
     eligibleProviders: ProviderId[];
     verifiedExecutionDriverCount: number;
@@ -60,7 +70,6 @@ export interface DoctorReport {
       guidance: string;
     }>;
   };
-  policyDenials?: PolicyDenialSummary;
 }
 
 export interface DoctorOptions {
@@ -78,6 +87,8 @@ export interface DoctorOptions {
   jobRepository?: JobRepository;
   /** When true (default for CLI), refresh discovery if no live snapshot. */
   liveProbe?: boolean;
+  /** Budget for each provider's own probe. Providers run concurrently. */
+  providerProbeMs?: number;
   /** Isolated test seam; product doctor verifies the built-in execution drivers. */
   executionDrivers?: readonly ProviderDriver[];
 }
@@ -86,6 +97,10 @@ export interface DoctorResult {
   exitCode: 0 | 1 | 2;
   report: DoctorReport;
 }
+
+const PROVIDER_IDS: readonly ProviderId[] = ["claude", "codex", "grok", "agy"];
+// Antigravity's own probes take ~4.5 s end to end; the budget must cover a healthy slow CLI, not just a fast one.
+const DEFAULT_PROVIDER_PROBE_MS = 8_000;
 
 const LOGIN_HINT: Record<ProviderId, string> = {
   claude: "Run `claude` in a terminal and complete login, then re-run doctor.",
@@ -171,7 +186,7 @@ function providerSummary(
   if (provider.binary === "unknown") {
     return {
       summary: "not probed yet",
-      nextStep: "Start the MCP server once, or re-run doctor to probe installed CLIs.",
+      nextStep: "Re-run doctor to probe installed CLIs.",
       ready: false
     };
   }
@@ -209,6 +224,88 @@ function providerSummary(
   };
 }
 
+interface ProbedDiscovery {
+  snapshot: DiscoverySnapshot;
+  sources: Record<ProviderId, DoctorProviderSource>;
+  refreshFailure?: DoctorRefreshFailureReason;
+  warnings: string[];
+}
+
+/**
+ * Each enabled CLI is probed on its own budget, concurrently. A CLI that
+ * times out falls back to its own cached facts; the others still report live.
+ */
+async function probeProviders(
+  options: DoctorOptions,
+  cache: DiscoveryCache,
+  cached: DiscoverySnapshot | undefined
+): Promise<ProbedDiscovery> {
+  const providerProbeMs = options.providerProbeMs ?? DEFAULT_PROVIDER_PROBE_MS;
+  const managerOptions: DiscoveryManagerOptions = {
+    cache,
+    runner: options.runner,
+    nativeControlProbe: options.nativeControlProbe,
+    requestedModels: options.requestedModels,
+    executables: {
+      claude: options.config.providers.claude.binary,
+      codex: options.config.providers.codex.binary,
+      grok: options.config.providers.grok.binary,
+      agy: options.config.providers.agy.binary
+    },
+    enabled: {
+      claude: options.config.providers.claude.enabled,
+      codex: options.config.providers.codex.enabled,
+      grok: options.config.providers.grok.enabled,
+      agy: options.config.providers.agy.enabled
+    },
+    timeoutMs: Math.min(options.config.timeouts.healthMs, providerProbeMs)
+  };
+  const manager = options.discovery ?? new DiscoveryManager(managerOptions);
+  const unknown = unknownDiscoverySnapshot(options.config);
+  const providers = {} as Record<ProviderId, ProviderDiscovery>;
+  const sources = {} as Record<ProviderId, DoctorProviderSource>;
+  const warnings: string[] = [];
+  let refreshFailure: DoctorRefreshFailureReason | undefined;
+  await Promise.all(PROVIDER_IDS.map(async provider => {
+    if (!options.config.providers[provider].enabled) {
+      // 禁用的 provider 不探测：既不跑 CLI，也不声称有新鲜观察。
+      providers[provider] = unknown.providers[provider];
+      sources[provider] = "unknown";
+      return;
+    }
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const live = await Promise.race([
+        manager.previewRefresh({ providers: [provider], deadlineMs: providerProbeMs }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`doctor_probe_timeout:${provider}`)), providerProbeMs);
+          timer.unref?.();
+        })
+      ]);
+      providers[provider] = live.providers[provider];
+      sources[provider] = "live";
+    } catch (error) {
+      refreshFailure ??= refreshFailureReason(error);
+      const fallback = cached?.providers[provider];
+      providers[provider] = fallback ?? unknown.providers[provider];
+      sources[provider] = fallback ? "cache" : "unknown";
+      if (options.config.providers[provider].enabled) {
+        warnings.push(`${provider}: live CLI probe timed out or failed; showing ${
+          fallback ? `cached state from ${cached!.observedAt}` : "unknown state"}.`);
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }));
+  const snapshot = manager.assemble(providers);
+  try {
+    await manager.publish(snapshot);
+  } catch {
+    warnings.push("Discovery cache could not be updated; this report is still accurate.");
+  }
+  return { snapshot, sources, ...(refreshFailure ? { refreshFailure } : {}), warnings };
+}
+
 export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
   const nodeVersion = options.nodeVersion ?? process.versions.node;
   const platform = options.platform ?? process.platform;
@@ -216,14 +313,6 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
   const platformSupported = isSupportedPlatform(platform);
   const warnings: string[] = [];
   const nextSteps: string[] = [];
-  let policyDenials: PolicyDenialSummary | undefined;
-  if (options.jobRepository) {
-    try {
-      policyDenials = new PolicyDenialRepository(options.jobRepository.store).summary();
-    } catch {
-      warnings.push("Policy-denial diagnostics are temporarily unavailable.");
-    }
-  }
   const orphaned = options.jobRepository?.list()
     .filter(job => job.state === "orphan_process_unknown" && !job.terminationConfirmed)
     .map(job => ({
@@ -251,10 +340,8 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
     status: "runtime_error",
     node: { version: `v${nodeVersion}`, supported: nodeSupported },
     config: { path: options.configPath, loaded: options.loaded, valid: options.valid },
-    executionMode: options.config.executionMode,
     warnings,
-    jobRecovery,
-    ...(policyDenials ? { policyDenials } : {})
+    jobRecovery
   };
 
   if (!platformSupported || !nodeSupported || !options.valid) {
@@ -265,75 +352,25 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
   }
 
   // liveProbe: true → always probe; false → never; undefined → probe only when cache empty.
-  let snapshot: DiscoverySnapshot;
-  let observed = false;
-  let source: "live" | "cache" | "unknown" = "unknown";
-  let refreshFailure: DoctorRefreshFailureReason | undefined;
-
   const cache = options.discoveryCache ?? new FileDiscoveryCache();
-  const managerCurrent = options.discovery?.current();
-  const cached = managerCurrent ?? await cache.load();
+  const cached = (options.discovery?.current() ?? await cache.load()) as DiscoverySnapshot | undefined;
   const shouldProbe = options.liveProbe === true || (options.liveProbe !== false && !cached);
-
-  if (cached && !shouldProbe) {
-    snapshot = cached as DiscoverySnapshot;
-    observed = true;
-    // current() does not prove that this invocation completed a refresh.
-    source = "cache";
-  } else if (shouldProbe) {
-    const deadlineMs = 12_000;
-    const managerOptions: DiscoveryManagerOptions = {
-      cache,
-      runner: options.runner,
-      nativeControlProbe: options.nativeControlProbe,
-      requestedModels: options.requestedModels,
-      executables: {
-        claude: options.config.providers.claude.binary,
-        codex: options.config.providers.codex.binary,
-        grok: options.config.providers.grok.binary,
-        agy: options.config.providers.agy.binary
-      },
-      enabled: {
-        claude: options.config.providers.claude.enabled,
-        codex: options.config.providers.codex.enabled,
-        grok: options.config.providers.grok.enabled,
-        agy: options.config.providers.agy.enabled
-      },
-      // Some local catalog commands (notably `agy models`) need a few
-      // seconds even when healthy. The refresh deadline shortens each command
-      // to the remaining total budget.
-      timeoutMs: Math.min(options.config.timeouts.healthMs, 5_000)
-    };
-    const manager = options.discovery ?? new DiscoveryManager(managerOptions);
-    const refresh = manager.refresh({ deadlineMs });
-    let deadlineTimer: NodeJS.Timeout | undefined;
-    try {
-      snapshot = await Promise.race([
-        refresh,
-        new Promise<never>((_, reject) => {
-          deadlineTimer = setTimeout(() => reject(new Error("doctor_probe_timeout")), deadlineMs);
-          deadlineTimer.unref?.();
-        })
-      ]);
-      observed = true;
-      source = "live";
-    } catch (error) {
-      const fallback = cached
-        ? `cached snapshot from ${cached.observedAt}`
-        : "unknown provider state";
-      warnings.push(`Live CLI probe timed out or failed; showing ${fallback}.`);
-      nextSteps.push("If provider status is unknown, re-run doctor after starting MCP, or verify CLI binaries on PATH.");
-      refreshFailure = refreshFailureReason(error);
-      snapshot = (cached ?? unknownDiscoverySnapshot(options.config)) as DiscoverySnapshot;
-      observed = cached !== undefined;
-      source = cached ? "cache" : "unknown";
-    } finally {
-      if (deadlineTimer) clearTimeout(deadlineTimer);
+  let snapshot: DiscoverySnapshot;
+  let sources: Record<ProviderId, DoctorProviderSource>;
+  let refreshFailure: DoctorRefreshFailureReason | undefined;
+  if (shouldProbe) {
+    const probed = await probeProviders(options, cache, cached);
+    snapshot = probed.snapshot;
+    sources = probed.sources;
+    refreshFailure = probed.refreshFailure;
+    warnings.push(...probed.warnings);
+    if (probed.warnings.length > 0) {
+      nextSteps.push("If a provider shows cached or unknown state, re-run doctor or verify that CLI binary on PATH.");
     }
   } else {
-    snapshot = (cached ?? unknownDiscoverySnapshot(options.config)) as DiscoverySnapshot;
-    observed = cached !== undefined;
-    source = cached ? "cache" : "unknown";
+    snapshot = cached ?? unknownDiscoverySnapshot(options.config);
+    const source: DoctorProviderSource = cached ? "cache" : "unknown";
+    sources = Object.fromEntries(PROVIDER_IDS.map(provider => [provider, source])) as Record<ProviderId, DoctorProviderSource>;
   }
 
   const executionAvailability = await verifiedExecutionAvailability(
@@ -342,7 +379,7 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
     options.executionDrivers
   );
   const verifiedProviders = new Set(executionAvailability.providers);
-  const providers = Object.values(snapshot.providers).map(provider => {
+  const providers: DoctorProviderReport[] = Object.values(snapshot.providers).map(provider => {
     const enabled = options.config.providers[provider.provider].enabled;
     const { summary, nextStep } = providerSummary(provider, enabled);
     const executionUnavailable = enabled && provider.requestEligibility === "eligible" &&
@@ -358,6 +395,7 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
       ...provider,
       enabled,
       executable: options.config.providers[provider.provider].binary,
+      source: sources[provider.provider],
       summary: executionSummary,
       ...(executionNextStep ? { nextStep: executionNextStep } : {})
     };
@@ -382,6 +420,10 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
     discovery: snapshot.revision,
     capabilities: CapabilityRegistry.catalog(snapshot).list()
   });
+  const enabledSources = enabledProviders.map(provider => provider.source);
+  const source: DoctorProviderSource = enabledSources.length > 0 && enabledSources.every(item => item === "live")
+    ? "live"
+    : enabledSources.some(item => item !== "unknown") ? "cache" : "unknown";
 
   return {
     exitCode: ok ? 0 : 1,
@@ -395,7 +437,7 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
         discoveryRevision: snapshot.revision,
         capabilityRevision,
         observedAt: snapshot.observedAt,
-        observed,
+        observed: source !== "unknown",
         source,
         eligibleProviders: eligibleProviders.map(provider => provider.provider),
         verifiedExecutionDriverCount: executionAvailability.driverCount,
@@ -415,9 +457,7 @@ export function doctorText(report: DoctorReport): string {
     `agent-cli-gateway doctor: ${report.status}`,
     `Node: ${report.node.version} (${report.node.supported ? "supported" : "unsupported — need 22.13+"})`,
     `Config: ${report.config.loaded ? report.config.path : "not found (using defaults — this is fine)"}`,
-    `Mode: ${report.executionMode}${report.executionMode === "compatibility" ? " (default — CLI upgrades usually OK)" : ""}`,
     ...(report.catalogs ? [`Discovery: ${report.catalogs.source} (${report.catalogs.observedAt})`] : []),
-    ...(report.policyDenials ? [`Policy denials (${report.policyDenials.windowDays}d): ${report.policyDenials.total}`] : []),
     "Providers:"
   ];
 
@@ -425,7 +465,7 @@ export function doctorText(report: DoctorReport): string {
     const summary = provider.summary ?? provider.requestEligibility;
     lines.push(
       `- ${provider.provider}: ${provider.enabled ? summary : "disabled"}` +
-      `  [binary=${provider.binary}, auth=${provider.authentication}, path=${provider.executable}]`
+      `  [binary=${provider.binary}, auth=${provider.authentication}, source=${provider.source}, path=${provider.executable}]`
     );
   }
 

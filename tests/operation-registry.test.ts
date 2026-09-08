@@ -42,11 +42,7 @@ function operationSpec(overrides: Partial<OperationSpec> = {}): OperationSpec {
     provider: "claude",
     driverId: "claude.headless",
     driverRevision: "claude.headless-v1",
-    catalogRevision: "catalog-r1",
-    routerRevision: "router-r1",
-    routeDecisionId: "route-r1",
     contextManifestId: "manifest-r1",
-    policyRevision: "policy-r1",
     executionConfigRevision: "config-r1",
     executionCwd,
     cwdIdentity,
@@ -56,26 +52,18 @@ function operationSpec(overrides: Partial<OperationSpec> = {}): OperationSpec {
   };
 }
 
-function executionEnvelope(
-  spec: OperationSpec,
-  revisions: { catalog: string; router: string; policy: string } = {
-    catalog: spec.catalogRevision,
-    router: spec.routerRevision,
-    policy: spec.policyRevision
-  }
-): StoredExecutionEnvelope {
+function executionEnvelope(spec: OperationSpec): StoredExecutionEnvelope {
   return {
-    jobRouteDecisionId: spec.routeDecisionId,
     payloadId: spec.payloadId,
-    payload: { toolName: "claude_request", arguments: argumentsForJob },
-    locks: canonicalOperationLocks(spec.provider, argumentsForJob, spec.cwdIdentity),
-    routeDecision: {
-      routeDecisionId: spec.routeDecisionId,
-      provider: spec.provider,
-      operationId: spec.operationId,
-      driverId: spec.driverId,
-      revisions
-    }
+    payload: {
+      toolName: "claude_request",
+      arguments: argumentsForJob,
+      access: "workspace_write",
+      modelPolicy: "provider_default",
+      requestedModel: null,
+      effort: null
+    },
+    locks: canonicalOperationLocks(spec.provider, argumentsForJob, spec.cwdIdentity)
   };
 }
 
@@ -126,15 +114,10 @@ describe("durable operation compatibility", () => {
   });
 
   it.each([
-    ["adapter revision", operationSpec({ adapterRevision: "adapter-v2" }), undefined],
-    ["driver revision", operationSpec({ driverRevision: "claude.headless-v2" }), undefined],
-    ["execution configuration revision", operationSpec({ executionConfigRevision: "config-r2" }), undefined],
-    [
-      "policy revision",
-      operationSpec(),
-      { catalog: "catalog-r1", router: "router-r1", policy: "policy-r2" }
-    ]
-  ] as const)("rejects %s drift before any durable execution", (_label, spec, revisions) => {
-    expect(registry().resolve(spec, executionEnvelope(spec, revisions ?? undefined))).toBeUndefined();
+    ["adapter revision", operationSpec({ adapterRevision: "adapter-v2" })],
+    ["driver revision", operationSpec({ driverRevision: "claude.headless-v2" })],
+    ["execution configuration revision", operationSpec({ executionConfigRevision: "config-r2" })]
+  ] as const)("rejects %s drift before any durable execution", (_label, spec) => {
+    expect(registry().resolve(spec, executionEnvelope(spec))).toBeUndefined();
   });
 });

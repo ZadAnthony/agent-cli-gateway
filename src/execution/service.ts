@@ -22,18 +22,9 @@ import {
   runtimeBindingForDriver
 } from "../jobs/runtimeRevisions.js";
 import { JobError, type DurableJobRecord, type OperationSpec } from "../jobs/types.js";
-import {
-  PolicyDenialRepository,
-  policyDenialOperationId,
-  policyDenialProvider,
-  policyDenialPublicOperation,
-  type PolicyDenialInput,
-  type PolicyDenialSink
-} from "../policy/denials.js";
-import type { NormalizedExecutionPolicy } from "../policy/types.js";
+import type { Access } from "../policy/access.js";
 import { checkEligibility, type EligibilityInput, type ExecutionCandidate } from "./eligibility.js";
 import { CURRENT_SCHEMA_VERSION } from "../state/schema.js";
-import { assertDurableExternalProcessExecution, EphemeralContainmentError } from "./ephemeral.js";
 import type { DiscoveryDriverGeneration } from "./freshnessGeneration.js";
 
 export type ExecutionResponseMode = "sync" | "async";
@@ -52,11 +43,10 @@ export interface ExecutionCreateRequest {
   timeoutMs?: number;
   route: ExecutionRoute;
   arguments: Record<string, unknown>;
-  policy: NormalizedExecutionPolicy;
+  access: Access;
   modelPolicy: "exact" | "provider_default";
   requestedModel?: string;
   effort?: string;
-  contextTransferMode?: "task_only" | "scoped" | "handoff";
   sessionBinding?: ExecutionSessionBinding;
   idempotencyKey?: string;
 }
@@ -131,15 +121,12 @@ export class ExecutionServiceError extends Error {
 }
 
 export interface BindingFacts {
-  catalogRevision: string;
-  policyRevision: string;
   candidates: readonly ExecutionCandidate[];
   enabledProviders: readonly ProviderId[];
 }
 
 export interface ExecutionServiceOptions {
   repository: JobRepository;
-  bindingRevision: string;
   /** A production request receives one generation before binding. */
   acquireFreshness?: (input: ExecutionCreateRequest) => Promise<DiscoveryDriverGeneration>;
   /** Verified facts for the named operation, from the current generation. */
@@ -153,7 +140,6 @@ export interface ExecutionServiceOptions {
   handoffJob?: (jobId: string) => Promise<void>;
   waitForTerminal?: (job: DurableJobRecord) => Promise<DurableJobRecord>;
   requestId?: () => string;
-  policyDenials?: PolicyDenialSink;
   /** Optional one-shot cancellation applies only to this instance's sync job. */
   signal?: AbortSignal;
 }
@@ -161,7 +147,7 @@ export interface ExecutionServiceOptions {
 export function executionContextManifestId(
   input: Pick<
     ExecutionCreateRequest,
-    "contextTransferMode" | "policy" | "sessionBinding" | "modelPolicy" | "requestedModel" | "effort" | "timeoutMs"
+    "access" | "sessionBinding" | "modelPolicy" | "requestedModel" | "effort" | "timeoutMs"
   >,
   executionCwd: string,
   boundArguments: Record<string, unknown>,
@@ -181,8 +167,7 @@ export function executionContextManifestId(
     } : {})
   };
   return immutableRequestHash({
-    mode: input.contextTransferMode ?? "task_only",
-    executionAccessProfile: input.policy,
+    access: input.access,
     modelPolicy: input.modelPolicy,
     requestedModel: input.requestedModel ?? null,
     effort: input.effort ?? null,
@@ -249,12 +234,11 @@ export function executionRequestHash(input: ExecutionCreateRequest): string {
     publicOperation: input.publicOperation,
     route: { provider: input.route.provider, operationId: input.route.operationId },
     arguments: input.arguments,
-    policy: input.policy,
+    access: input.access,
     modelPolicy: input.modelPolicy,
     requestedModel: input.requestedModel ?? null,
     effort: input.effort ?? null,
     ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
-    contextTransferMode: input.contextTransferMode ?? "task_only",
     sessionBinding: input.sessionBinding ?? null,
     ambientCwd: process.cwd()
   });
@@ -336,9 +320,6 @@ function executableTool(operationId: string): typeof OPERATION_TO_TOOL[Executabl
 
 function serviceError(error: unknown, provider?: ProviderId): ExecutionServiceError {
   if (error instanceof ExecutionServiceError) return error;
-  if (error instanceof EphemeralContainmentError) {
-    return new ExecutionServiceError(error.code, "persistence", error.message, provider);
-  }
   if (error instanceof JobError) {
     const code = error.code === "idempotency_conflict" ? "idempotency_conflict" : "provider_failure";
     return new ExecutionServiceError(code, "job", error.message, provider);
@@ -346,8 +327,8 @@ function serviceError(error: unknown, provider?: ProviderId): ExecutionServiceEr
   const message = error instanceof Error ? error.message : String(error);
   const known = new Set<GatewayErrorCode>([
     "capability_gated",
-    "capability_unavailable", "catalog_unavailable", "policy_denied", "host_privilege_acknowledgement_required",
-    "persistence_required", "model_binding_unverifiable", "parse_failed", "unsupported_field",
+    "capability_unavailable", "catalog_unavailable", "policy_denied",
+    "model_binding_unverifiable", "parse_failed", "unsupported_field",
     "session_continuation_unavailable", "capability_drift"
   ]);
   const token = message.split(":", 1)[0] as GatewayErrorCode;
@@ -371,29 +352,6 @@ function serviceError(error: unknown, provider?: ProviderId): ExecutionServiceEr
     provider,
     details
   );
-}
-
-const DIAGNOSTIC_TOKEN = /^[A-Za-z0-9._:-]{1,256}$/u;
-
-function diagnosticToken(value: unknown, fallback: string): string {
-  return typeof value === "string" && DIAGNOSTIC_TOKEN.test(value) ? value : fallback;
-}
-
-function policyDenialInput(
-  input: ExecutionCreateRequest,
-  failure: ExecutionServiceError,
-  trustedProvider?: ProviderId,
-  trustedOperationId?: string
-): PolicyDenialInput {
-  return {
-    publicOperation: policyDenialPublicOperation(input.publicOperation),
-    operationId: policyDenialOperationId(trustedOperationId),
-    ...(trustedProvider ? { provider: policyDenialProvider(trustedProvider) as ProviderId } : {}),
-    phase: diagnosticToken(failure.phase, "unknown"),
-    code: diagnosticToken(failure.code, "provider_failure"),
-    reason: diagnosticToken(failure.details?.reason, diagnosticToken(failure.code, "provider_failure")),
-    responseMode: input.responseMode
-  };
 }
 
 function terminalPublicValue(
@@ -446,31 +404,22 @@ function terminalPublicValue(
 
 export class ExecutionService {
   private readonly config: NormalizedGatewayConfig;
-  private readonly policyDenials: PolicyDenialSink;
 
   constructor(private readonly options: ExecutionServiceOptions) {
     this.config = options.config ?? defaultGatewayConfig();
-    this.policyDenials = options.policyDenials ?? new PolicyDenialRepository(options.repository.store);
   }
 
   createJob(input: ExecutionCreateRequest, generation?: DiscoveryDriverGeneration): ExecutionJobBinding {
     let provider: ProviderId | undefined = input.route.provider;
-    let trustedProvider: ProviderId | undefined;
-    let trustedOperationId: string | undefined;
     try {
       input = this.withProviderDefaults(input);
-      assertDurableExternalProcessExecution(input.policy);
-      if (input.responseMode === "async" && input.policy.gatewayPersistence !== "durable") {
-        throw new ExecutionServiceError("persistence_required", "persistence", "Asynchronous execution requires durable persistence.", provider);
-      }
       const executionTimeoutMs = resolvedExecutionTimeoutMs(input, this.config);
       const requestHash = executionRequestHash(input);
       const key = input.idempotencyKey ?? `request-${randomUUID()}`;
 
       const facts = this.options.bindingFacts(input, generation);
       const eligibility: EligibilityInput = {
-        policy: input.policy,
-        requiredInputModalities: ["text"],
+        access: input.access,
         modelPolicy: input.modelPolicy,
         ...(input.requestedModel ? { requestedModel: input.requestedModel } : {}),
         enabledProviders: facts.enabledProviders,
@@ -499,8 +448,6 @@ export class ExecutionService {
       }
       const toolName = executableTool(selected.operationId);
       provider = selected.provider;
-      trustedProvider = selected.provider;
-      trustedOperationId = selected.operationId;
       if (selected.provider === "agy") {
         const argumentModel = typeof input.arguments.model === "string" ? input.arguments.model : undefined;
         if (argumentModel !== undefined && input.requestedModel !== argumentModel) {
@@ -529,7 +476,6 @@ export class ExecutionService {
       const boundArguments = materializeOperationArguments(selected.provider, input.arguments, executionCwd);
       const cwdIdentity = cwdIdentityFor(executionCwd);
       const runtime = runtimeBindingForDriver(selected.driverId);
-      const routeDecisionId = randomUUID();
       const payloadId = randomUUID();
       const executionConfigRevision = computeExecutionConfigRevision(this.config);
       const driverBinding = this.options.driverBinding(selected, generation);
@@ -545,9 +491,6 @@ export class ExecutionService {
         const replaySpec = record.operationSpec as Partial<OperationSpec>;
         return replaySpec.provider === selected!.provider && replaySpec.operationId === selected!.operationId &&
           replaySpec.driverId === selected!.driverId && replaySpec.driverRevision === runtime.driverRevision &&
-          replaySpec.catalogRevision === facts.catalogRevision &&
-          replaySpec.routerRevision === this.options.bindingRevision &&
-          replaySpec.policyRevision === facts.policyRevision &&
           replaySpec.executionConfigRevision === executionConfigRevision &&
           replaySpec.contextManifestId === contextManifestId && replaySpec.argumentDigest === argumentDigest &&
           this.persistedExecutionTimeoutMs(record) === executionTimeoutMs;
@@ -569,11 +512,7 @@ export class ExecutionService {
         operationId: selected.operationId,
         provider: selected.provider,
         driverId: selected.driverId,
-        catalogRevision: facts.catalogRevision,
-        routerRevision: this.options.bindingRevision,
-        routeDecisionId,
         contextManifestId,
-        policyRevision: facts.policyRevision,
         executionConfigRevision,
         executionCwd,
         cwdIdentity,
@@ -584,34 +523,19 @@ export class ExecutionService {
       try {
         job = this.options.repository.createBound({
           requestHash,
-          decision: {
-            routeDecisionId,
-            provider: selected.provider,
-            operationId: selected.operationId,
-            driverId: selected.driverId,
-            modelPolicy: input.modelPolicy,
-            requestedModel: input.requestedModel ?? null,
-            actualModel: null,
-            effort: input.effort ?? null,
-            contextTransferMode: input.contextTransferMode ?? "task_only",
-            executionAccessProfile: JSON.parse(JSON.stringify(input.policy)) as Record<string, unknown>,
-            gatewayPersistence: "durable",
-            sideEffect: input.policy.sideEffect,
-            revisions: {
-              catalog: facts.catalogRevision,
-              router: this.options.bindingRevision,
-              policy: facts.policyRevision
-            },
-            nativeFallbackControl: selected.nativeFallbackControl,
-            maturity: selected.maturity
-          },
           job: {
             operationSpec: spec,
             requestHash,
+            // The payload is the complete record of what this turn was bound
+            // to: the arguments plus the caller's access and model choices.
             payload: {
               toolName,
               arguments: boundArguments,
               executionLimits: { timeoutMs: executionTimeoutMs },
+              access: input.access,
+              modelPolicy: input.modelPolicy,
+              requestedModel: input.requestedModel ?? null,
+              effort: input.effort ?? null,
               ...(input.sessionBinding ? { sessionBinding: structuredClone(input.sessionBinding) } : {})
             },
             idempotencyKey: key,
@@ -634,13 +558,7 @@ export class ExecutionService {
       }
       return { job, provider: selected.provider, operationId: selected.operationId };
     } catch (error) {
-      const failure = serviceError(error, provider);
-      try {
-        this.policyDenials.record(policyDenialInput(input, failure, trustedProvider, trustedOperationId));
-      } catch {
-        // Diagnostics must never change the execution result.
-      }
-      throw failure;
+      throw serviceError(error, provider);
     }
   }
 

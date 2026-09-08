@@ -3,21 +3,13 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 
 import { ProviderIdSchema } from "../contracts/common.js";
-import { SESSION_EVENT_STATE_ACCESS, STATE_READ_ACCESS, StateStore, StateStoreError } from "../state/store.js";
+import { AccessSchema } from "../policy/access.js";
+import { SESSION_STATE_ACCESS, STATE_READ_ACCESS, StateStore, StateStoreError } from "../state/store.js";
 import type { Lease } from "../state/leases.js";
 import type { ProviderId } from "../types.js";
 
 const IdentitySchema = z.string().min(1).max(512).refine(value => !/[\u0000-\u001f\u007f]/u.test(value));
 const TokenSchema = z.string().regex(/^[A-Za-z0-9._:-]{1,256}$/u);
-const ExecutionAccessProfileSchema = z.object({
-  workspaceScope: z.enum(["none", "explicit_paths", "workspace", "workspace_plus"]).optional(),
-  memory: z.enum(["disabled", "session_only", "native"]).optional(),
-  sandboxStrength: z.enum(["none", "provider_policy", "os_enforced"]).optional(),
-  sideEffect: z.enum(["read_only", "workspace_write", "external_write"]).optional(),
-  nativePermissions: z.literal("full_access").optional(),
-  writableRoots: z.array(z.string().min(1)).optional()
-}).strict();
-
 const StoredSessionSchema = z.object({
   version: z.literal(1),
   gatewaySessionId: TokenSchema,
@@ -31,8 +23,8 @@ const StoredSessionSchema = z.object({
   requestedModel: IdentitySchema.nullable(),
   actualModel: IdentitySchema.nullable(),
   effort: IdentitySchema.nullable(),
-  executionAccessProfile: ExecutionAccessProfileSchema,
-  policyRevision: TokenSchema,
+  /** The access the session last ran under; a continuation inherits it unless the caller chooses otherwise. */
+  access: AccessSchema,
   providerFingerprint: TokenSchema,
   origin: z.enum(["gateway_created", "known_native", "handoff"]),
   contextManifestId: TokenSchema.optional(),
@@ -68,8 +60,7 @@ export type SessionErrorCode =
   | "session_not_found"
   | "session_state_invalid"
   | "session_continuation_unavailable"
-  | "session_busy"
-  | "session_handoff_invalid";
+  | "session_busy";
 
 export class SessionError extends Error {
   constructor(
@@ -170,8 +161,7 @@ function forkChildCommitment(session: PersistentSession): string {
     requestedModel: session.requestedModel,
     actualModel: session.actualModel,
     effort: session.effort,
-    executionAccessProfile: session.executionAccessProfile,
-    policyRevision: session.policyRevision,
+    access: session.access,
     providerFingerprint: session.providerFingerprint,
     origin: session.origin,
     contextManifestId: session.contextManifestId ?? null,
@@ -185,7 +175,7 @@ export class SessionRepository {
 
   create(input: CreatePersistentSessionInput): PersistentSession {
     const parsed = CreateSessionSchema.parse(input);
-    return this.store[SESSION_EVENT_STATE_ACCESS](({ database, nowIso }) => {
+    return this.store[SESSION_STATE_ACCESS](({ database, nowIso }) => {
       const gatewaySessionId = parsed.gatewaySessionId ?? randomUUID();
       const { ...identity } = parsed;
       const session = StoredSessionSchema.parse({
@@ -271,7 +261,7 @@ export class SessionRepository {
     owner: string,
     ttlMs: number
   ): AcquiredSessionContinuation {
-    return this.store[SESSION_EVENT_STATE_ACCESS](({ database, transaction, nowIso }) => {
+    return this.store[SESSION_STATE_ACCESS](({ database, transaction, nowIso }) => {
       let session: PersistentSession | undefined;
       if ("gatewaySessionId" in selector) {
         if (!TokenSchema.safeParse(selector.gatewaySessionId).success) {
@@ -343,7 +333,7 @@ export class SessionRepository {
     identity: { nativeSessionId?: string; nativeConversationId?: string; verified: boolean }
   ): PersistentSession {
     try {
-      return this.store[SESSION_EVENT_STATE_ACCESS](({ database, transaction, nowIso }) => {
+      return this.store[SESSION_STATE_ACCESS](({ database, transaction, nowIso }) => {
         const leasedSource = StoredSessionSchema.parse(continuation.session);
         transaction.assertLease(continuation.lease);
         if (!isSourceBoundContinuationLease(continuation.lease, leasedSource)) {
@@ -386,7 +376,7 @@ export class SessionRepository {
     target: CreatePersistentSessionInput
   ): PersistentSession {
     try {
-      return this.store[SESSION_EVENT_STATE_ACCESS](({ database, transaction, nowIso }) => {
+      return this.store[SESSION_STATE_ACCESS](({ database, transaction, nowIso }) => {
         const leasedSource = StoredSessionSchema.parse(continuation.session);
         const parsedTarget = CreateSessionSchema.parse(target);
         const gatewaySessionId = parsedTarget.gatewaySessionId;
@@ -471,7 +461,7 @@ export class SessionRepository {
     mutation: (session: PersistentSession, nowIso: string) => PersistentSession
   ): PersistentSession {
     if (!TokenSchema.safeParse(gatewaySessionId).success) throw new SessionError("session_not_found");
-    return this.store[SESSION_EVENT_STATE_ACCESS](({ database, nowIso }) => {
+    return this.store[SESSION_STATE_ACCESS](({ database, nowIso }) => {
       return this.updateInDatabase(database, gatewaySessionId, nowIso, session => mutation(session, nowIso));
     });
   }

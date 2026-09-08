@@ -90,8 +90,20 @@ export class DiscoveryGenerationOwner {
    */
   async acquire(providers: readonly ProviderId[]): Promise<DiscoveryDriverGeneration> {
     const deadlineAtMs = this.refreshDeadlineAtMs();
-    await this.ensureStartup(deadlineAtMs);
     const requested = [...new Set(providers)];
+    if (!this.generation) {
+      // The first request probes only the CLI it names. A discovery seam
+      // without provider-scoped preview (isolated tests) still starts whole.
+      const scoped = this.options.discovery as unknown as Partial<Pick<DiscoveryManager, "previewRefresh" | "publish">>;
+      if (requested.length > 0 && typeof scoped.previewRefresh === "function" && typeof scoped.publish === "function") {
+        await this.awaitCallerDeadline(
+          Promise.all(requested.map(provider => this.refreshProvider(provider))),
+          deadlineAtMs
+        );
+        return this.requireGeneration();
+      }
+      await this.ensureStartup(deadlineAtMs);
+    }
     if (requested.length === 0) return this.requireGeneration();
     // A few isolated legacy test seams inject only startup/current discovery.
     // They cannot support a local filesystem observation, so retain their one
@@ -209,6 +221,8 @@ export class DiscoveryGenerationOwner {
     const snapshot = await this.options.discovery.publish(candidate);
     const generation = Object.freeze({ snapshot, catalog: verified.catalog });
     this.generation = generation;
+    // A scoped first generation is a real generation; a later explicit
+    // startup() still performs the whole-catalog refresh.
     return generation;
   }
 

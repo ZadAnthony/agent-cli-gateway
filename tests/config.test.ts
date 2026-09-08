@@ -5,9 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   defaultConfigPath,
-  defaultStateBackupDirectory,
   defaultStateDirectory,
-  defaultStatePath,
   expandHomePath
 } from "../src/config/paths.js";
 import { loadGatewayConfig } from "../src/config/load.js";
@@ -19,6 +17,7 @@ import {
   normalizeGatewayConfig
 } from "../src/config/schema.js";
 import { writeDefaultConfig } from "../src/config/init.js";
+import { stateDatabasePath } from "../src/state/schema.js";
 
 describe("gateway config", () => {
   it("uses zero-config defaults for all four providers", () => {
@@ -38,8 +37,7 @@ describe("gateway config", () => {
     vi.stubEnv("XDG_DATA_HOME", dataHome);
     try {
       expect(defaultStateDirectory()).toBe(historical);
-      expect(defaultStatePath()).toBe(join(historical, "state.sqlite"));
-      expect(defaultStateBackupDirectory()).toBe(join(historical, "backups"));
+      expect(stateDatabasePath(historical)).toBe(join(historical, "state-v12.sqlite"));
       expect(normalizeGatewayConfig({ version: 2 }).stateBaseDir).toBe(historical);
       expect(normalizeGatewayConfig({ version: 2, stateBaseDir: "/tmp/explicit-gateway-state" }).stateBaseDir)
         .toBe("/tmp/explicit-gateway-state");

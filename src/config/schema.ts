@@ -50,9 +50,6 @@ const CurrentGatewayConfigSchema = z.object({
   stateBaseDir: z.string().min(1).optional(),
   providers: z.record(ProviderIdSchema, ProviderConfigSchema).optional(),
   tools: ToolsConfigSchema.optional(),
-  sideEffects: z.object({
-    hostPrivilegedRouting: z.enum(["disabled", "trusted_workspace"]).optional()
-  }).strict().optional(),
   timeouts: TimeoutsConfigSchema.optional(),
   output: z.object({ maxBytes: z.number().int().positive().optional() }).strict().optional()
 }).strict();
@@ -67,32 +64,11 @@ export interface GatewayProviderConfig {
   effort?: string;
 }
 
-/** Strict mode is retired; old config files still parse but always normalize here. */
-export type ExecutionMode = "compatibility";
-
 export interface NormalizedGatewayConfigV2 {
   version: 2;
-  executionMode: ExecutionMode;
   stateBaseDir: string;
   providers: Record<ProviderId, GatewayProviderConfig>;
   tools: { allowlist: string[]; disabled: string[] };
-  access: {
-    workspaceScope: "none" | "explicit_paths" | "workspace" | "workspace_plus";
-    ambientConfig: "isolated" | "minimal" | "native";
-    memory: "disabled" | "session_only" | "native";
-    toolAllowlist: string[];
-    toolDenylist: string[];
-    requiredSandboxStrength: "none" | "provider_policy" | "os_enforced";
-    writableRoots: string[];
-  };
-  network: {
-    gatewayDiscoveryEgress: "deny" | "allow" | "require" | "local_only";
-    providerControlEgress: "deny" | "allow" | "require";
-    modelEgress: "deny" | "allow" | "require";
-    agentToolEgress: "deny" | "allow" | "require";
-  };
-  sideEffects: { policy: "read_only" | "allow_workspace" | "allow_external"; hostPrivilegedRouting: "disabled" | "trusted_workspace" };
-  persistence: { gatewayPersistenceMode: "auto" | "ephemeral" | "durable" };
   timeouts: { healthMs: number; requestMs: number; idleMs: number };
   output: { maxBytes: number };
 }
@@ -133,15 +109,8 @@ function legacyV1MigrationError(input: Record<string, unknown>): Error {
   if ("routing" in input) changes.push("remove routing");
   if ("access" in input) changes.push("remove access; supply access policy on each invocation");
   if ("network" in input) changes.push("remove network; supply network policy on each invocation");
-  const sideEffects = input.sideEffects;
-  if (sideEffects && typeof sideEffects === "object" && "policy" in sideEffects) {
-    changes.push("remove sideEffects.policy; supply side-effect policy on each invocation");
-  }
-  if (sideEffects && typeof sideEffects === "object" &&
-      (sideEffects as { hostPrivilegedRouting?: unknown }).hostPrivilegedRouting === "manual_only") {
-    changes.push("replace sideEffects.hostPrivilegedRouting: manual_only with trusted_workspace or disabled");
-  }
-  if ("persistence" in input) changes.push("remove persistence; supply gatewayPersistenceMode on each invocation");
+  if ("sideEffects" in input) changes.push("remove sideEffects; access is chosen per invocation and agy is enabled with providers.agy.enabled");
+  if ("persistence" in input) changes.push("remove persistence; every job is durable");
   if ("context" in input) changes.push("remove context");
   if ("concurrency" in input) changes.push("remove concurrency");
   if ("transport" in input) changes.push("remove transport; the Gateway serves stdio only");
@@ -187,16 +156,11 @@ function removedV2FieldError(input: Record<string, unknown>): Error | undefined 
   if ("network" in input) {
     return migrationError("network is unsupported as gateway-wide configuration. Supply network policy on the invocation that needs it.");
   }
-  const sideEffects = input.sideEffects;
-  if (sideEffects && typeof sideEffects === "object" && "policy" in sideEffects) {
-    return migrationError("sideEffects.policy is unsupported as gateway-wide configuration. Supply side-effect policy on the invocation that needs it.");
-  }
-  if (sideEffects && typeof sideEffects === "object" &&
-      (sideEffects as { hostPrivilegedRouting?: unknown }).hostPrivilegedRouting === "manual_only") {
-    return migrationError("sideEffects.hostPrivilegedRouting: manual_only is unsupported. Use trusted_workspace or disabled; acknowledgements remain invocation-scoped.");
+  if ("sideEffects" in input) {
+    return migrationError("sideEffects is unsupported. Access is chosen per invocation; enable Antigravity with providers.agy.enabled.");
   }
   if ("persistence" in input) {
-    return migrationError("persistence is unsupported as gateway-wide configuration. Supply gatewayPersistenceMode on the invocation that needs it.");
+    return migrationError("persistence is unsupported. Every Gateway job is durable.");
   }
   if ("context" in input) return migrationError("context is unsupported because it had no production effect. Remove it.");
   if ("concurrency" in input) return migrationError("concurrency is unsupported because it had no production effect. Remove it.");
@@ -229,7 +193,8 @@ function normalizeProviderConfigs(
   return Object.fromEntries(ProviderIdSchema.options.map(provider => {
     const override = overrides?.[provider];
     return [provider, {
-      enabled: override?.enabled ?? true,
+      // Antigravity is the only full-access CLI, so it opts in explicitly.
+      enabled: override?.enabled ?? (provider !== "agy"),
       binary: expandHomePath(override?.binary ?? defaultBinaries[provider]),
       ...(override && "model" in override && override.model !== undefined
         ? { model: override.model }
@@ -243,25 +208,8 @@ function normalizeProviderConfigs(
 
 function normalizeCommon(
   parsed: Pick<ParsedGatewayConfig, "stateBaseDir" | "timeouts" | "output">
-): Omit<NormalizedGatewayConfigV2, "version" | "stateBaseDir" | "providers" | "tools" | "sideEffects"> {
+): Omit<NormalizedGatewayConfigV2, "version" | "stateBaseDir" | "providers" | "tools"> {
   return {
-    executionMode: "compatibility",
-    access: {
-      workspaceScope: "workspace",
-      ambientConfig: "native",
-      memory: "disabled",
-      toolAllowlist: [],
-      toolDenylist: [],
-      requiredSandboxStrength: "none",
-      writableRoots: []
-    },
-    network: {
-      gatewayDiscoveryEgress: "local_only",
-      providerControlEgress: "allow",
-      modelEgress: "require",
-      agentToolEgress: "allow"
-    },
-    persistence: { gatewayPersistenceMode: "auto" },
     timeouts: {
       healthMs: parsed.timeouts?.healthMs ?? 30_000,
       requestMs: parsed.timeouts?.requestMs ?? 600_000,
@@ -282,12 +230,6 @@ export function normalizeGatewayConfig(input: unknown): NormalizedGatewayConfigV
     version: 2,
     ...normalizeCommon(parsed),
     stateBaseDir: expandHomePath(parsed.stateBaseDir ?? defaultStateDirectory()),
-    sideEffects: {
-      policy: "read_only",
-      hostPrivilegedRouting: parsed.sideEffects?.hostPrivilegedRouting === "disabled"
-        ? "disabled"
-        : "trusted_workspace"
-    },
     providers: normalizeProviderConfigs(parsed.providers),
     tools: {
       allowlist: parsed.tools?.allowlist ?? [],

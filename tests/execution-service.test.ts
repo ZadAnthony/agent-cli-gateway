@@ -1,8 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { normalizeGatewayConfig } from "../src/config/schema.js";
-import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
-import { driverEnforcementMatrix } from "../src/policy/enforcementMatrix.js";
 import { JobRepository } from "../src/jobs/repository.js";
 import { JobWorker } from "../src/jobs/worker.js";
 import { DriverRuntimeError } from "../src/providers/drivers/types.js";
@@ -16,7 +14,6 @@ import {
 import type { BindingFacts } from "../src/execution/service.js";
 import { inspectStateRows, openFixtureStateStore } from "../src/state/testing.js";
 
-const policy = normalizeExecutionPolicy({ gatewayPersistenceMode: "durable" }, { provider: "codex" });
 const driverBinding = () => ({
   descriptorHash: "descriptor-task17",
   binarySha256: "binary-task17",
@@ -31,7 +28,7 @@ function request(label: string, overrides: Partial<ExecutionCreateRequest> = {})
     publicOperation: "agent_run",
     responseMode: "async",
     route: { provider: "codex", operationId: "codex.request" },
-    policy,
+    access: "workspace_write",
     modelPolicy: "provider_default",
     idempotencyKey: `key-${label}`,
     ...rest,
@@ -43,27 +40,18 @@ function request(label: string, overrides: Partial<ExecutionCreateRequest> = {})
 
 function bindingFacts(): BindingFacts {
   return {
-    catalogRevision: "catalog-task17",
-    policyRevision: "policy-task17",
     candidates: [{
       provider: "codex",
       operationId: "codex.request",
       driverId: "codex.exec_review",
       availability: "available",
-      maturity: "stable",
-      driverMaturity: "stable",
-      disposition: "exposed",
-      registered: true,
       authentication: "ready",
       requestedModelEligibility: "eligible",
-      inputModalities: ["text"],
-      operationRequirements: { sideEffect: "read_only", workspaceScope: "workspace", networkDomains: [], tools: [] },
-      policyDescriptor: driverEnforcementMatrix["codex.exec_review"].descriptor,
+      access: { fullAccess: false },
       nativeFallbackControl: "verified_absent",
       actualModelVerification: true
     }],
-    enabledProviders: ["codex"],
-    experimentalOperationOptIns: []
+    enabledProviders: ["codex"]
   };
 }
 
@@ -73,7 +61,7 @@ describe("ExecutionService", () => {
     try {
       const repository = new JobRepository(fixture.store);
       const controller = new AbortController();
-      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding, signal: controller.signal });
+      const service = new ExecutionService({ repository, bindingFacts, driverBinding, signal: controller.signal });
       const other = service.createJob(request("auto", { idempotencyKey: "other-job" })).job;
       if (alreadyAborted) controller.abort();
       const running = service.execute(request("manual", { responseMode: "sync" }));
@@ -93,7 +81,7 @@ describe("ExecutionService", () => {
     try {
       const repository = new JobRepository(fixture.store);
       const controller = new AbortController();
-      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding, signal: controller.signal });
+      const service = new ExecutionService({ repository, bindingFacts, driverBinding, signal: controller.signal });
       controller.abort();
       expect(await service.execute(request("manual"))).toMatchObject({ ok: true, job: { state: "queued" } });
       expect(repository.list()[0]?.state).toBe("queued");
@@ -107,7 +95,7 @@ describe("ExecutionService", () => {
       let release!: () => void;
       const barrier = new Promise<void>(resolve => { release = resolve; });
       const handoffJob = vi.fn(async () => { await barrier; });
-      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding, handoffJob });
+      const service = new ExecutionService({ repository, bindingFacts, driverBinding, handoffJob });
 
       let settled = false;
       const accepted = service.execute(request("manual")).then(result => {
@@ -130,7 +118,6 @@ describe("ExecutionService", () => {
       const order: string[] = [];
       const service = new ExecutionService({
         repository,
-        bindingRevision: "router-task17",
         bindingFacts,
         driverBinding,
         handoffJob: async jobId => {
@@ -159,7 +146,7 @@ describe("ExecutionService", () => {
     try {
       const repository = new JobRepository(fixture.store);
       const waitForTerminal = vi.fn(async () => await new Promise<never>(() => undefined));
-      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding, waitForTerminal });
+      const service = new ExecutionService({ repository, bindingFacts, driverBinding, waitForTerminal });
 
       await expect(service.execute(request("manual"))).resolves.toMatchObject({ ok: true, job: { state: "queued" } });
       expect(waitForTerminal).not.toHaveBeenCalled();
@@ -173,7 +160,6 @@ describe("ExecutionService", () => {
       const repository = new JobRepository(fixture.store);
       const service = new ExecutionService({
         repository,
-        bindingRevision: "router-task17",
         bindingFacts,
         driverBinding,
         handoffJob: async jobId => {
@@ -205,7 +191,7 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding });
+      const service = new ExecutionService({ repository, bindingFacts, driverBinding });
       const created = service.createJob(request("auto", {
         responseMode: "sync",
         idempotencyKey: undefined
@@ -221,7 +207,7 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding });
+      const service = new ExecutionService({ repository, bindingFacts, driverBinding });
       const first = service.createJob(request("auto", {
         responseMode: "async",
         idempotencyKey: undefined
@@ -237,17 +223,13 @@ describe("ExecutionService", () => {
     }
   });
 
-  it("binds the complete execution policy, model, and effort into the context manifest", () => {
+  it("binds the complete execution access, model, and effort into the context manifest", () => {
     const base = request("manual");
     const binding = driverBinding();
     const manifest = executionContextManifestId(base, process.cwd(), base.arguments, binding);
-    const strongerPolicy = normalizeExecutionPolicy({
-      gatewayPersistenceMode: "durable",
-      requiredSandboxStrength: "provider_policy"
-    }, { provider: "codex" });
 
     expect(executionContextManifestId(
-      { ...base, policy: strongerPolicy }, process.cwd(), base.arguments, binding
+      { ...base, access: "read_only" }, process.cwd(), base.arguments, binding
     )).not.toBe(manifest);
     expect(executionContextManifestId(
       { ...base, modelPolicy: "exact", requestedModel: "fixture-model" },
@@ -266,7 +248,7 @@ describe("ExecutionService", () => {
     try {
       const repository = new JobRepository(fixture.store);
       const config = normalizeGatewayConfig({ timeouts: { requestMs: 180_000 } });
-      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding, config });
+      const service = new ExecutionService({ repository, bindingFacts, driverBinding, config });
       const defaultBudget = service.createJob(request("manual", { idempotencyKey: "budget-default" }));
       const explicitRequest = request("manual", { idempotencyKey: "budget-explicit", timeoutMs: 900_000 });
       const explicitBudget = service.createJob(explicitRequest);
@@ -336,15 +318,15 @@ describe("ExecutionService", () => {
           }))
         };
       };
-      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts: route, driverBinding, config });
+      const service = new ExecutionService({ repository, bindingFacts: route, driverBinding, config });
       const normal = service.createJob(request("manual"));
-      expect(repository.executionEnvelope(normal.job.jobId).routeDecision).toMatchObject({
+      expect(repository.executionEnvelope(normal.job.jobId).payload).toMatchObject({
         requestedModel: "delegate-default", effort: "medium", modelPolicy: "provider_default"
       });
       const explicit = service.createJob(request("manual", {
         idempotencyKey: "explicit-model", requestedModel: "chosen-model", effort: "high"
       }));
-      expect(repository.executionEnvelope(explicit.job.jobId).routeDecision).toMatchObject({
+      expect(repository.executionEnvelope(explicit.job.jobId).payload).toMatchObject({
         requestedModel: "chosen-model", effort: "high"
       });
       const continuation = service.createJob(request("manual", {
@@ -356,7 +338,7 @@ describe("ExecutionService", () => {
           providerFingerprint: "descriptor-task17", nativeConversationId: "native-thread"
         }
       }));
-      expect(repository.executionEnvelope(continuation.job.jobId).routeDecision).toMatchObject({
+      expect(repository.executionEnvelope(continuation.job.jobId).payload).toMatchObject({
         requestedModel: null, effort: null
       });
     } finally { fixture.close(); }
@@ -366,12 +348,11 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding });
+      const service = new ExecutionService({ repository, bindingFacts, driverBinding });
       const created = service.createJob(request(mode));
 
       expect(created.job).toMatchObject({ state: "queued" });
       expect(created).toMatchObject({ provider: "codex", operationId: "codex.request" });
-      expect(inspectStateRows(fixture.databasePath, "route_decisions")).toHaveLength(1);
       expect(inspectStateRows(fixture.databasePath, "jobs")).toHaveLength(1);
     } finally {
       fixture.close();
@@ -382,7 +363,7 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding });
+      const service = new ExecutionService({ repository, bindingFacts, driverBinding });
 
       expect(() => service.createJob(request("manual", {
         arguments: { prompt: "fixture", argv: ["--raw"] }
@@ -403,22 +384,15 @@ describe("ExecutionService", () => {
           ...planned,
           candidates: planned.candidates.map(candidate => ({
             ...candidate,
-            operationId: input.route.operationId,
-            operationRequirements: { ...candidate.operationRequirements, tools: [] }
+            operationId: input.route.operationId
           }))
         };
       };
-      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts: forkRouting, driverBinding });
-      const continuationPolicy = normalizeExecutionPolicy({
-        gatewayPersistenceMode: "durable",
-        continuationIntent: true,
-        memory: "session_only"
-      }, { provider: "codex", continuation: true });
+      const service = new ExecutionService({ repository, bindingFacts: forkRouting, driverBinding });
       const continuation = request("manual", {
         publicOperation: "agent_fork",
         route: { provider: "codex", operationId: "codex.fork_session" },
         arguments: { prompt: "fork", sessionId: "native-thread" },
-        policy: continuationPolicy,
         sessionBinding: {
           gatewaySessionId: "gateway-thread",
           provider: "codex",
@@ -447,11 +421,10 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts, driverBinding });
+      const service = new ExecutionService({ repository, bindingFacts, driverBinding });
       const first = service.createJob(request("named"));
       const replay = service.createJob(request("named"));
       expect(replay.job.jobId).toBe(first.job.jobId);
-      expect(inspectStateRows(fixture.databasePath, "route_decisions")).toHaveLength(1);
       expect(inspectStateRows(fixture.databasePath, "jobs")).toHaveLength(1);
     } finally {
       fixture.close();
@@ -462,53 +435,17 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      let catalogRevision = "catalog-task17";
-      const currentRouting = (): BindingFacts => ({ ...bindingFacts(), catalogRevision });
-      const service = new ExecutionService({ repository, bindingRevision: "router-task17", bindingFacts: currentRouting, driverBinding });
+      // Route revisions were folded away; a driver rebind (descriptor hash
+      // drift) is now what invalidates a replay against the current catalog.
+      let descriptorHash = "descriptor-task17";
+      const currentBinding = () => ({ ...driverBinding(), descriptorHash });
+      const service = new ExecutionService({ repository, bindingFacts, driverBinding: currentBinding });
       service.createJob(request("manual"));
-      catalogRevision = "catalog-task17-drifted";
+      descriptorHash = "descriptor-task17-drifted";
 
       expect(() => service.createJob(request("manual")))
         .toThrowError(expect.objectContaining({ code: "idempotency_conflict" }));
       expect(inspectStateRows(fixture.databasePath, "jobs")).toHaveLength(1);
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("keeps local denial observability fail-open and free of invocation content", () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const record = vi.fn(() => { throw new Error("diagnostics unavailable"); });
-      const service = new ExecutionService({
-        repository: new JobRepository(fixture.store),
-        bindingRevision: "router-task17",
-        bindingFacts,
-        driverBinding,
-        policyDenials: { record }
-      });
-      const denied = request("manual", {
-        publicOperation: "grok_x_search",
-        route: { provider: "grok", operationId: "grok.x_search" },
-        arguments: {
-          query: "PRIVATE_QUERY_MUST_NOT_BE_OBSERVED",
-          cwd: "/PRIVATE/CWD/MUST/NOT/BE/OBSERVED"
-        },
-        policy: normalizeExecutionPolicy({ gatewayPersistenceMode: "ephemeral" }, { provider: "grok" })
-      });
-
-      expect(() => service.createJob(denied))
-        .toThrowError(expect.objectContaining({ code: "ephemeral_containment_unavailable" }));
-      expect(record).toHaveBeenCalledOnce();
-      expect(record.mock.calls[0]![0]).toMatchObject({
-        publicOperation: "grok_x_search",
-        operationId: "unknown"
-      });
-      expect(record.mock.calls[0]![0]).not.toHaveProperty("provider");
-      const observed = JSON.stringify(record.mock.calls[0]![0]);
-      expect(observed).not.toContain("PRIVATE_QUERY");
-      expect(observed).not.toContain("PRIVATE/CWD");
-      expect(observed).not.toContain(denied.requestId);
     } finally {
       fixture.close();
     }
@@ -529,8 +466,7 @@ describe("ExecutionService", () => {
         };
         const service = new ExecutionService({
           repository: new JobRepository(fixture.store),
-          bindingRevision: "router-task17",
-          bindingFacts: unauthenticated,
+            bindingFacts: unauthenticated,
           driverBinding
         });
 
@@ -538,47 +474,10 @@ describe("ExecutionService", () => {
           code: "authentication_required",
           details: { reason: "authentication_required" }
         }));
-        expect(inspectStateRows(fixture.databasePath, "policy_denial_daily")).toEqual([
-          expect.objectContaining({
-            phase: "binding",
-            code: "authentication_required",
-            reason: "authentication_required",
-            count: 1
-          })
-        ]);
         expect(inspectStateRows(fixture.databasePath, "jobs")).toEqual([]);
       } finally {
         fixture.close();
       }
-  });
-
-  it("rejects external-process ephemeral work before binding, artifacts, or spawn", () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const routingSpy = vi.fn(bindingFacts);
-      const service = new ExecutionService({
-        repository: new JobRepository(fixture.store), bindingRevision: "router-task17", bindingFacts: routingSpy, driverBinding
-      });
-      expect(() => service.createJob(request("manual", {
-        policy: normalizeExecutionPolicy({ gatewayPersistenceMode: "ephemeral" }, { provider: "codex" })
-      }))).toThrowError(expect.objectContaining({ code: "ephemeral_containment_unavailable", artifact: null }));
-      expect(routingSpy).not.toHaveBeenCalled();
-      expect(inspectStateRows(fixture.databasePath, "jobs")).toEqual([]);
-      expect(inspectStateRows(fixture.databasePath, "policy_denial_daily")).toEqual([
-        expect.objectContaining({
-          public_operation: "agent_run",
-          operation_id: "unknown",
-          provider: "unknown",
-          phase: "persistence",
-          code: "ephemeral_containment_unavailable",
-          reason: "ephemeral_containment_unavailable",
-          response_mode: "async",
-          count: 1
-        })
-      ]);
-    } finally {
-      fixture.close();
-    }
   });
 
   it("returns the bound provider failure and alternatives without executing fallback", async () => {
@@ -588,7 +487,6 @@ describe("ExecutionService", () => {
       let executions = 0;
       const service = new ExecutionService({
         repository,
-        bindingRevision: "router-task17",
         bindingFacts,
         driverBinding,
         waitForTerminal: async job => {
@@ -620,7 +518,6 @@ describe("ExecutionService", () => {
       const repository = new JobRepository(fixture.store);
       const service = new ExecutionService({
         repository,
-        bindingRevision: "router-task17",
         bindingFacts,
         driverBinding,
         waitForTerminal: async job => {
@@ -667,7 +564,6 @@ describe("ExecutionService", () => {
       const repository = new JobRepository(fixture.store);
       const service = new ExecutionService({
         repository,
-        bindingRevision: "router-task17",
         bindingFacts,
         driverBinding,
         waitForTerminal: async job => {
@@ -712,8 +608,7 @@ describe("ExecutionService", () => {
         const repository = new JobRepository(fixture.store);
         const service = new ExecutionService({
           repository,
-          bindingRevision: "router-task17",
-          bindingFacts,
+            bindingFacts,
           driverBinding,
           waitForTerminal: async job => {
             const claim = repository.claimQueued(job.jobId, `dispatcher-${reason}`)!;
@@ -777,7 +672,6 @@ describe("ExecutionService", () => {
       const repository = new JobRepository(fixture.store);
       const service = new ExecutionService({
         repository,
-        bindingRevision: "router-task17",
         bindingFacts,
         driverBinding,
         waitForTerminal: async job => {
@@ -812,7 +706,7 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const service = new ExecutionService({
-        repository: new JobRepository(fixture.store), bindingRevision: "router-task17", bindingFacts, driverBinding
+        repository: new JobRepository(fixture.store), bindingFacts, driverBinding
       });
       expect(() => service.createJob(request("unbound", {
         route: { provider: "codex", operationId: "codex.unknown_operation" }
@@ -830,7 +724,7 @@ describe("ExecutionService", () => {
     const fixture = openFixtureStateStore();
     try {
       const service = new ExecutionService({
-        repository: new JobRepository(fixture.store), bindingRevision: "router-task17", bindingFacts, driverBinding
+        repository: new JobRepository(fixture.store), bindingFacts, driverBinding
       });
       expect(() => service.createJob(request("other-provider", {
         route: { provider: "claude", operationId: "claude.request" }
@@ -847,7 +741,6 @@ describe("ExecutionService", () => {
       const repository = new JobRepository(fixture.store);
       const service = new ExecutionService({
         repository,
-        bindingRevision: "router-task17",
         bindingFacts,
         driverBinding,
         waitForTerminal: async () => {
@@ -880,7 +773,6 @@ describe("ExecutionService", () => {
       const repository = new JobRepository(fixture.store);
       const service = new ExecutionService({
         repository,
-        bindingRevision: "router-task17",
         bindingFacts,
         driverBinding,
         config: normalizeGatewayConfig({
@@ -921,7 +813,6 @@ describe("ExecutionService", () => {
       const repository = new JobRepository(fixture.store);
       const service = new ExecutionService({
         repository,
-        bindingRevision: "router-task17",
         bindingFacts,
         driverBinding,
         config: normalizeGatewayConfig({

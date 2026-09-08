@@ -59,13 +59,18 @@ describe("MCP control plane", () => {
     const runtime = createGatewayServer({
       config: normalizeGatewayConfig({
         version: 2,
-        stateBaseDir: join(directory, "state")
+        stateBaseDir: join(directory, "state"),
+        // agy defaults to disabled; this test exercises status across all four
+        // built-in providers, so opt it back in explicitly.
+        providers: { agy: { enabled: true } }
       }),
       discoveryRunner: runner,
-      clock: () => new Date("2026-07-11T00:00:00.000Z"),
-      routerRevision: "router-e2e-v1"
+      clock: () => new Date("2026-07-11T00:00:00.000Z")
     });
     await runtime.startup();
+    // Discovery stays lazy after startup(); force the whole-catalog probe so
+    // the fixture's four CLIs are verified before gateway_status is read.
+    await runtime.discovery.startup();
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "control-plane-e2e", version: "0.1.0" });
 
@@ -154,6 +159,9 @@ describe("MCP control plane", () => {
 
     try {
       await runtime.startup();
+      // Discovery stays lazy after startup(); force the whole-catalog probe so
+      // there is a published generation to retain when the next refresh fails.
+      await runtime.discovery.startup();
       const publishedRevision = runtime.discovery.current()?.revision;
       await Promise.all([runtime.server.connect(serverTransport), client.connect(clientTransport)]);
       cache.failPublication = true;
@@ -228,7 +236,7 @@ describe("MCP control plane", () => {
           job: { jobId: job.jobId, state: "incompatible" },
           result: {
             ok: false,
-            code: "incompatible_job_version",
+            code: "capability_drift",
             retryable: false,
             details: { reason: "verified_binding_unavailable" },
             guidance: expect.stringMatching(/Do not retry.*Re-submit/u)

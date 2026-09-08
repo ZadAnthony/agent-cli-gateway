@@ -1,5 +1,4 @@
 import type { ProviderId } from "../types.js";
-import type { CreateBoundJobInput } from "../state/store.js";
 import type { CONTRACT_VERSION } from "../contracts/index.js";
 import type { CURRENT_SCHEMA_VERSION } from "../state/schema.js";
 import type { OPERATION_SPEC_VERSION } from "./runtimeRevisions.js";
@@ -16,11 +15,7 @@ export interface OperationSpec {
   provider: ProviderId;
   driverId: string;
   driverRevision: string;
-  catalogRevision: string;
-  routerRevision: string;
-  routeDecisionId: string;
   contextManifestId: string;
-  policyRevision: string;
   executionConfigRevision: string;
   executionCwd: string;
   cwdIdentity: string;
@@ -101,7 +96,8 @@ export interface DurableJobRequest {
   jobId?: string;
 }
 
-export interface BoundDurableJobRequest extends Omit<CreateBoundJobInput, "job"> {
+export interface BoundDurableJobRequest {
+  requestHash: string;
   job: DurableJobRequest & { idempotencyKey: string };
 }
 
@@ -121,7 +117,6 @@ export interface DurableJobRecord {
   state: JobState;
   operationSpec: unknown;
   requestHash: string;
-  routeDecisionId?: string;
   fence: number;
   leaseOwner?: string;
   leaseKind?: "dispatch" | "worker";
@@ -138,11 +133,9 @@ export interface DurableJobRecord {
 }
 
 export interface StoredExecutionEnvelope {
-  jobRouteDecisionId?: string;
   payloadId: string;
   payload: unknown;
   locks?: unknown;
-  routeDecision?: unknown;
 }
 
 export interface JobLeaseClaim extends DurableJobRecord {

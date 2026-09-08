@@ -7,20 +7,13 @@ import {
   executionContextManifestId,
   type ExecutionDriverBinding
 } from "../src/execution/service.js";
-import { EventRepository } from "../src/events/repository.js";
 import { JobRepository } from "../src/jobs/repository.js";
 import type { OperationRegistry, ResolvedOperation } from "../src/jobs/operationRegistry.js";
 import type { OperationSpec } from "../src/jobs/types.js";
-import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
 import { DriverRuntimeError, type ProviderDriver } from "../src/providers/drivers/types.js";
 import { openFixtureStateStore } from "../src/state/testing.js";
 
 const config = defaultGatewayConfig();
-const policy = normalizeExecutionPolicy({
-  gatewayPersistenceMode: "durable",
-  sideEffect: "read_only",
-  memory: "disabled"
-}, { provider: "claude" });
 const binding: ExecutionDriverBinding = Object.freeze({
   descriptorHash: "parity-descriptor",
   discoveryRevision: "parity-discovery",
@@ -34,13 +27,11 @@ function parityDriver(counters: { prepare: ReturnType<typeof vi.fn>; execute: Re
       driverId: "claude.headless",
       revision: "parity-driver-v1",
       driverMaturity: "stable",
-      operations: [{ operationId: "claude.request", maturity: "stable", disposition: "enabled" }],
+      operations: [{ operationId: "claude.request", maturity: "stable", disposition: "exposed" }],
       supportedBuilds: [],
       model: { nativeFallbackControl: "verified_absent", actualModelVerification: false },
-      persistenceSuppression: "verified",
-      access: { provider: "claude", driverId: "claude.headless" },
+      access: { fullAccess: false },
       sessions: { callerSuppliedId: false, gatewayCreated: false, nativeIdCapture: false, fork: false },
-      ephemeralCrashContainment: "verified",
       evidence: { descriptorHash: "parity-descriptor", observedAt: "2026-08-10T00:00:00.000Z" }
     },
     async discover() {
@@ -71,11 +62,7 @@ function operationSpec(mode: "success" | "failure", contextManifestId: string): 
     provider: "claude",
     driverId: "claude.headless",
     driverRevision: "parity-driver-v1",
-    catalogRevision: "parity-catalog",
-    routerRevision: "parity-router",
-    routeDecisionId: `parity-route-${mode}`,
     contextManifestId,
-    policyRevision: "parity-policy",
     executionConfigRevision: "parity-execution",
     executionCwd: process.cwd(),
     cwdIdentity: "parity-cwd",
@@ -94,38 +81,23 @@ function makeWorkerFixture(
   const arguments_ = { prompt: mode };
   const provisional = operationSpec(mode, "provisional");
   const spec = operationSpec(mode, executionContextManifestId({
-    contextTransferMode: "task_only",
-    policy,
+    access: "read_only",
     modelPolicy: "provider_default"
-  }, provisional.executionCwd, arguments_, binding, config.executionMode));
+  }, provisional.executionCwd, arguments_, binding));
   const job = repository.create({
     jobId: `parity-${mode}-${Math.random().toString(16).slice(2)}`,
     operationSpec: spec,
     requestHash: `parity-request-${mode}`,
     payload: { toolName: "claude_request", arguments: arguments_ }
   });
-  vi.spyOn(repository, "executionEnvelope").mockReturnValue({
-    jobRouteDecisionId: spec.routeDecisionId,
-    payloadId: spec.payloadId,
-    payload: {},
-    locks: [],
-    routeDecision: {
-      executionAccessProfile: policy,
-      contextTransferMode: "task_only",
-      modelPolicy: "provider_default",
-      requestedModel: null,
-      effort: null
-    }
-  });
   const operation: ResolvedOperation = {
     spec,
     requestToolName: "claude_request",
     arguments: arguments_,
     locks: [],
-    revisions: { catalog: "parity-catalog", router: "parity-router", policy: "parity-policy" }
+    binding: { access: "read_only", modelPolicy: "provider_default", requestedModel: null, effort: null }
   };
   const registry = { resolve: vi.fn(() => operation) } as unknown as OperationRegistry;
-  const events = new EventRepository(fixture.store);
   const claim = repository.claimQueued(job.jobId, `parity-dispatcher-${mode}`);
   if (!claim) throw new Error("parity job was not claimable");
   const common = {
@@ -135,21 +107,13 @@ function makeWorkerFixture(
     config,
     discovery: { current: () => ({ revision: "parity-discovery" }) } as never,
     catalog,
-    eventRepository: events,
     registry
   };
-  return { fixture, repository, job, events, common, driver };
-}
-
-function publicSequence(events: EventRepository, jobId: string) {
-  return events.list({ jobId, limit: 100 }).events.map(event => ({
-    kind: event.kind,
-    payload: event.payload
-  }));
+  return { fixture, repository, job, common, driver };
 }
 
 describe("server and hidden durable worker parity", () => {
-  it("uses one fake verified driver for equivalent result, error, warning, and event ordering", async () => {
+  it("uses one fake verified driver for equivalent result and error handling", async () => {
     const counters = {
       prepare: vi.fn(async spec => ({
         kind: "process" as const,
@@ -162,10 +126,7 @@ describe("server and hidden durable worker parity", () => {
           expectedOutputFormat: "text" as const
         }
       })),
-      execute: vi.fn(async (invocation, sink) => {
-        await sink.emit({ kind: "message_delta", observedAt: "2026-08-10T00:00:00.000Z", payload: { text: "delta" } });
-        await sink.emit({ kind: "completed", observedAt: "2026-08-10T00:00:01.000Z", payload: { state: "provider_finished" } });
-        await sink.emit({ kind: "warning", observedAt: "2026-08-10T00:00:02.000Z", payload: { code: "fixture_event", message: "fixture event" } });
+      execute: vi.fn(async invocation => {
         return { value: { mode: invocation.command.argv[0] }, events: [] };
       }),
       normalize: vi.fn(async raw => {
@@ -196,36 +157,28 @@ describe("server and hidden durable worker parity", () => {
       const serverSuccessResult = await runDurableInvocationWorker({
         ...serverSuccess.common,
         ownerId: "server-parity-success",
-        policyRevision: "parity-policy",
         allowProcessFreeSuccessForTest: true
       } satisfies DurableInvocationWorkerRequest);
       const internalSuccessResult = await runInternalDurableWorkerForTest({
         ...internalSuccess.common,
-        ownerId: "internal-parity-success",
-        policyRevision: "parity-policy"
+        ownerId: "internal-parity-success"
       }, internalSuccess.common);
       const serverFailureResult = await runDurableInvocationWorker({
         ...serverFailure.common,
         ownerId: "server-parity-failure",
-        policyRevision: "parity-policy",
         allowProcessFreeSuccessForTest: true
       } satisfies DurableInvocationWorkerRequest);
       const internalFailureResult = await runInternalDurableWorkerForTest({
         ...internalFailure.common,
-        ownerId: "internal-parity-failure",
-        policyRevision: "parity-policy"
+        ownerId: "internal-parity-failure"
       }, internalFailure.common);
 
       expect(serverSuccessResult).toMatchObject({ state: "succeeded" });
       expect(internalSuccessResult).toMatchObject({ state: "succeeded" });
       expect(serverSuccessResult.result).toEqual(internalSuccessResult.result);
-      expect(publicSequence(serverSuccess.events, serverSuccess.job.jobId))
-        .toEqual(publicSequence(internalSuccess.events, internalSuccess.job.jobId));
       expect(serverFailureResult).toMatchObject({ state: "failed", result: { code: "protocol_incompatible" } });
       expect(internalFailureResult).toMatchObject({ state: "failed", result: { code: "protocol_incompatible" } });
       expect(serverFailureResult.result).toEqual(internalFailureResult.result);
-      expect(publicSequence(serverFailure.events, serverFailure.job.jobId))
-        .toEqual(publicSequence(internalFailure.events, internalFailure.job.jobId));
       expect(catalog.resolveBound).toHaveBeenCalledTimes(4);
       expect(counters.prepare).toHaveBeenCalledTimes(4);
       expect(counters.execute).toHaveBeenCalledTimes(4);

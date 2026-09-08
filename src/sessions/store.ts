@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import type { Access } from "../policy/access.js";
 import type { ProviderId } from "../types.js";
 import { workspaceIdentity } from "./nativeResume.js";
 import {
@@ -33,8 +34,7 @@ export interface CreateSessionInput {
   requestedModel?: string | null;
   actualModel?: string | null;
   effort?: string | null;
-  executionAccessProfile?: Record<string, unknown>;
-  policyRevision?: string;
+  access?: Access;
   providerFingerprint?: string;
   contextManifestId?: string;
   origin?: "gateway_created" | "known_native" | "handoff";
@@ -51,8 +51,7 @@ export type SessionRecordMetadata = Pick<CreateSessionInput,
   | "requestedModel"
   | "actualModel"
   | "effort"
-  | "executionAccessProfile"
-  | "policyRevision"
+  | "access"
   | "providerFingerprint"
 >;
 
@@ -324,8 +323,7 @@ export class SessionStore {
       requestedModel: input.requestedModel ?? null,
       actualModel: input.actualModel ?? null,
       effort: input.effort ?? null,
-      executionAccessProfile: input.executionAccessProfile ?? {},
-      policyRevision: input.policyRevision ?? "policy-compat-v1",
+      access: input.access ?? "workspace_write",
       providerFingerprint: input.providerFingerprint ?? "fingerprint-compat-v1",
       origin: input.origin ?? (hasNativeIdentity ? "known_native" : "gateway_created"),
       ...(input.contextManifestId ? { contextManifestId: input.contextManifestId } : {})

@@ -7,7 +7,6 @@ import { describe, expect, it } from "vitest";
 
 import { InvocationRuntime } from "../src/execution/invocationRuntime.js";
 import type { BoundInvocationV1 } from "../src/execution/invocationTypes.js";
-import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
 import { runOwnedProcess } from "../src/process/runner.js";
 import type {
   DriverEventSink,
@@ -35,26 +34,17 @@ function bound(cwd: string): BoundInvocationV1 {
     },
     arguments: { prompt: "fixture" },
     cwd: { executionCwd: cwd, cwdIdentity: "fixture-cwd" },
-    policy: normalizeExecutionPolicy({
-      gatewayPersistenceMode: "durable",
-      sideEffect: "read_only",
-      memory: "disabled"
-    }, { provider: "claude" }),
+    access: "read_only",
     model: { policy: "provider_default", requestedModel: null, effort: null },
     session: null,
     context: {
       contractVersion: "1.0",
       stateSchemaVersion: 8,
       operationSpecVersion: 2,
-      catalogRevision: "fixture-catalog",
-      routerRevision: "fixture-router",
-      routeDecisionId: "fixture-route",
       contextManifestId: "fixture-context",
-      policyRevision: "fixture-policy",
       executionConfigRevision: "fixture-execution",
       payloadId: "fixture-payload",
-      argumentDigest: "fixture-args",
-      contextTransferMode: "task_only"
+      argumentDigest: "fixture-args"
     },
     limits: { timeoutMs: 2_000, maxOutputBytes: 64 * 1024 }
   };
@@ -72,13 +62,11 @@ function fixtureDriver(execute: (
       driverId: "fixture.driver",
       revision: "fixture-r1",
       driverMaturity: "stable",
-      operations: [{ operationId: "claude.request", maturity: "stable", disposition: "enabled" }],
+      operations: [{ operationId: "claude.request", maturity: "stable", disposition: "exposed" }],
       supportedBuilds: [],
       model: { nativeFallbackControl: "verified_absent", actualModelVerification: false },
-      persistenceSuppression: "verified",
-      access: { provider: "claude", driverId: "fixture.driver" },
+      access: { fullAccess: false },
       sessions: { callerSuppliedId: false, gatewayCreated: false, nativeIdCapture: false, fork: false },
-      ephemeralCrashContainment: "verified",
       evidence: { descriptorHash: "fixture-descriptor", observedAt: "2026-08-10T00:00:00.000Z" }
     },
     async discover() {

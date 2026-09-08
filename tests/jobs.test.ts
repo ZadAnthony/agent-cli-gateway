@@ -3,7 +3,6 @@ import Ajv from "ajv";
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 
-import { EventRepository } from "../src/events/repository.js";
 import { JobRepository } from "../src/jobs/repository.js";
 import { SessionRepository } from "../src/sessions/repository.js";
 import { SessionService } from "../src/sessions/service.js";
@@ -35,7 +34,7 @@ function createPublicJob(repository: JobRepository) {
     operationSpec: {
       version: 2,
       contractVersion: "1.0",
-      stateSchemaVersion: 8,
+      stateSchemaVersion: 12,
       gatewayPackageVersion: "fixture",
       workerPackageVersion: "fixture",
       adapterId: "fixture",
@@ -44,11 +43,7 @@ function createPublicJob(repository: JobRepository) {
       operationId: "codex.exec",
       driverId: "fixture.driver",
       driverRevision: "fixture",
-      catalogRevision: "fixture",
-      routerRevision: "fixture",
-      routeDecisionId: "fixture-route",
       contextManifestId: "fixture-context",
-      policyRevision: "fixture-policy",
       executionConfigRevision: "fixture-config",
       executionCwd: process.cwd(),
       cwdIdentity: "fixture-cwd",
@@ -69,7 +64,7 @@ function createSessionBoundJob(repository: JobRepository, gatewaySessionId: stri
     operationSpec: {
       version: 2,
       contractVersion: "1.0",
-      stateSchemaVersion: 8,
+      stateSchemaVersion: 12,
       gatewayPackageVersion: "fixture",
       workerPackageVersion: "fixture",
       adapterId: "fixture",
@@ -78,11 +73,7 @@ function createSessionBoundJob(repository: JobRepository, gatewaySessionId: stri
       operationId: "codex.exec",
       driverId: "fixture.driver",
       driverRevision: "fixture",
-      catalogRevision: "fixture",
-      routerRevision: "fixture",
-      routeDecisionId: "fixture-route",
       contextManifestId: "fixture-context",
-      policyRevision: "fixture-policy",
       executionConfigRevision: "fixture-config",
       executionCwd: cwd,
       cwdIdentity: "fixture-cwd",
@@ -109,13 +100,7 @@ describe("durable job tools", () => {
     const fixture = openFixtureStateStore();
     try {
       const repository = new JobRepository(fixture.store);
-      const events = new EventRepository(fixture.store);
       const job = createPublicJob(repository);
-      events.append({
-        jobId: job.jobId,
-        kind: "warning",
-        payload: { code: "fixture_warning", message: "fixture event" }
-      });
       const executionService = { execute: vi.fn() } as never;
 
       const listed = await callJobTool("job_list", {}, { jobRepository: repository, executionService });
@@ -241,8 +226,7 @@ describe("durable job tools", () => {
         requestedModel: null,
         actualModel: null,
         effort: null,
-        executionAccessProfile: {},
-        policyRevision: "fixture-policy",
+        access: "workspace_write",
         providerFingerprint: "fixture-fingerprint",
         origin: "gateway_created"
       });
@@ -313,7 +297,7 @@ describe("durable job tools", () => {
           job: { jobId: job.jobId, state: "incompatible" },
           result: {
             ok: false,
-            code: "incompatible_job_version",
+            code: "capability_drift",
             retryable: false,
             details: { reason: "binding_manifest_mismatch" },
             guidance: expect.stringMatching(/Do not retry.*Re-submit/u)

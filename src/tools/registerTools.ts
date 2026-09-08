@@ -50,10 +50,7 @@ export function registerTools(server: Server, options: ToolRegistrationOptions =
       return callControlTool(name, args, options.controlServices());
     }
     if (agentToolNames.has(name)) {
-      return callAgentTool(name, args, {
-        ...options,
-        hostPrivilegedRouting: config.sideEffects.hostPrivilegedRouting
-      });
+      return callAgentTool(name, args, options);
     }
     if (jobToolNames.has(name)) {
       return callJobTool(name, args, { ...options, toolPolicy: policy });

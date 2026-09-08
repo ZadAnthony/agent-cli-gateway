@@ -16,7 +16,7 @@ import type { DiscoverySnapshot, ProviderDiscovery } from "../src/discovery/type
 import { isExecutableOperation } from "../src/execution/service.js";
 import { PROVIDER_ADAPTER_REVISION } from "../src/jobs/runtimeRevisions.js";
 import type { OperationSpec } from "../src/jobs/types.js";
-import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
+import type { Access } from "../src/policy/access.js";
 import {
   createBuiltInExecutionDrivers,
   createBuiltInExecutionDriversForTest
@@ -29,18 +29,10 @@ import {
   type DriverSupportedBuild,
   type ProviderDriver
 } from "../src/providers/drivers/types.js";
-import { checkEligibility } from "../src/execution/eligibility.js";
-import type { EligibilityInput, ExecutionCandidate } from "../src/execution/eligibility.js";
 import {
   createGatewayServer,
-  createGatewayServerForTest,
-  nativeToolRequirementsForOperation
+  createGatewayServerForTest
 } from "../src/server.js";
-import {
-  requestToolDefinitionForOperation,
-  requestToolDefinitions
-} from "../src/tools/requestTools.js";
-import { agentTools } from "../src/tools/agentTools.js";
 import type { ProviderId } from "../src/types.js";
 
 // Fixture-only CLI versions. Compatibility execution does not pin any of them.
@@ -120,11 +112,7 @@ function boundOperation(
     provider: driver.descriptor.provider,
     driverId: driver.descriptor.driverId,
     driverRevision: driver.descriptor.revision,
-    catalogRevision: "catalog-v1",
-    routerRevision: "router-v1",
-    routeDecisionId: "route-1",
     contextManifestId: "context-1",
-    policyRevision: "policy-v1",
     executionConfigRevision: "execution-v1",
     executionCwd: options.executionCwd ?? "/tmp/gateway-builtins-workspace",
     cwdIdentity: "cwd-1",
@@ -141,24 +129,8 @@ function boundOperation(
   } as OperationSpec;
 }
 
-function context(provider: ProviderId, continuation = false, overrides: Record<string, unknown> = {}): DriverExecutionContext {
-  const input = provider === "agy"
-    ? {
-        sideEffect: "external_write" as const,
-        sideEffectPolicy: "allow_external" as const,
-        riskAcknowledgement: "host_privileged_native_memory" as const,
-        workspaceScope: "workspace" as const,
-        ...overrides
-      }
-    : {
-        sideEffect: "read_only" as const,
-        sideEffectPolicy: "read_only" as const,
-        workspaceScope: "workspace" as const,
-        continuationIntent: continuation,
-        memory: continuation ? "session_only" as const : "disabled" as const,
-        ...overrides
-      };
-  return { policy: normalizeExecutionPolicy(input, { provider, continuation }) };
+function context(provider: ProviderId, access: Access = "read_only", workspaceIdentity?: string): DriverExecutionContext {
+  return { access, ...(workspaceIdentity !== undefined ? { workspaceIdentity } : {}) };
 }
 
 function fixtureCodexTurnExecutor(options: {
@@ -295,7 +267,6 @@ describe("built-in execution driver assembly", () => {
       currentDiscovery: () => undefined
     }, { processExecutor, codexAppServerTurnExecutor });
     const codex = drivers.find(driver => driver.descriptor.provider === "codex")!;
-    expect(codex.descriptor.access.supports.ambientConfig).toEqual(["native"]);
     expect(codex.descriptor.model).toEqual({
       nativeFallbackControl: "suppressed",
       actualModelVerification: true
@@ -596,10 +567,7 @@ describe("built-in execution driver assembly", () => {
       currentDiscovery: () => undefined
     }, { processExecutor: vi.fn(), codexAppServerTurnExecutor });
     const byProvider = Object.fromEntries(drivers.map(driver => [driver.descriptor.provider, driver])) as Record<ProviderId, ProviderDriver>;
-    const writeContext = (provider: ProviderId) => context(provider, false, {
-      sideEffect: "workspace_write",
-      sideEffectPolicy: "allow_workspace"
-    });
+    const writeContext = (provider: ProviderId) => context(provider, "workspace_write");
 
     const claude = await byProvider.claude.prepare(
       boundOperation(byProvider.claude, "claude.request", { prompt: "write the requested change" }, {
@@ -658,12 +626,7 @@ describe("built-in execution driver assembly", () => {
       currentDiscovery: () => undefined
     }, { processExecutor: vi.fn() });
     const agy = drivers.find(driver => driver.descriptor.provider === "agy")!;
-    const fullContext = (continuation: boolean) => context("agy", continuation, {
-      sideEffect: "external_write",
-      sideEffectPolicy: "allow_external",
-      nativePermissions: "full_access",
-      writableRoots: []
-    });
+    const fullContext = (_continuation: boolean) => context("agy", "full_access");
 
     const fresh = await agy.prepare(
       boundOperation(agy, "agy.request", { prompt: "complete the requested change" }, {
@@ -737,7 +700,7 @@ describe("built-in execution driver assembly", () => {
         }
       }
     );
-    const invocation = await codex.prepare(operation, context("codex", true));
+    const invocation = await codex.prepare(operation, context("codex"));
     await expect(codex.execute(invocation, { emit() {} }, new AbortController().signal))
       .rejects.toThrow("session_continuation_unavailable");
   });
@@ -839,7 +802,7 @@ describe("built-in execution driver assembly", () => {
     const codex = drivers.find(driver => driver.descriptor.provider === "codex")!;
     const invocation = await codex.prepare(
       boundOperation(codex, "codex.request", { prompt: "fixture" }, {}),
-      context("codex", false, { ambientConfig: "isolated" })
+      context("codex")
     );
     expect(invocation.command.argv).toEqual(["app-server"]);
     const failure = await codex.execute(invocation, { emit() {} }, new AbortController().signal)
@@ -851,72 +814,16 @@ describe("built-in execution driver assembly", () => {
     expect(driverFailureProcessCloseConfirmed(failure)).toBe(true);
   });
 
-  it("requires native web_search only for real search operations and filters it symmetrically", () => {
-    expect(nativeToolRequirementsForOperation("claude.request")).toEqual([]);
-    expect(nativeToolRequirementsForOperation("codex.request")).toEqual([]);
-    expect(nativeToolRequirementsForOperation("grok.request")).toEqual([]);
-    expect(nativeToolRequirementsForOperation("codex.web_search")).toEqual(["web_search"]);
-    expect(nativeToolRequirementsForOperation("grok.web_search")).toEqual(["web_search"]);
-
-    const codex = createBuiltInExecutionDrivers({
-      config: normalizeGatewayConfig({ version: 1 }),
-      currentDiscovery: () => undefined
-    }).find(driver => driver.descriptor.provider === "codex")!;
-    const searchAccess = {
-      ...codex.descriptor.access,
-      supports: { ...codex.descriptor.access.supports, knownTools: ["request", "web_search"] }
-    };
-    const candidate: ExecutionCandidate = {
-      provider: "codex",
-      operationId: "codex.web_search",
-      driverId: codex.descriptor.driverId,
-      availability: "available",
-      maturity: "stable",
-      driverMaturity: "stable",
-      disposition: "exposed",
-      registered: true,
-      authentication: "ready",
-      requestedModelEligibility: "eligible",
-      inputModalities: ["text"],
-      operationRequirements: {
-        sideEffect: "read_only",
-        workspaceScope: "none",
-        networkDomains: ["agentToolEgress"],
-        tools: nativeToolRequirementsForOperation("codex.web_search")
-      },
-      policyDescriptor: searchAccess,
-      nativeFallbackControl: codex.descriptor.model.nativeFallbackControl,
-      actualModelVerification: codex.descriptor.model.actualModelVerification
-    };
-    const input: EligibilityInput = {
-      policy: normalizeExecutionPolicy({}, { provider: "codex" }),
-      requiredInputModalities: ["text"],
-      modelPolicy: "provider_default",
-      enabledProviders: ["codex"],
-      experimentalOperationOptIns: []
-    };
-
-    expect(checkEligibility(candidate, input)).toBeUndefined();
-    const missingNativeTool: ExecutionCandidate = {
-      ...candidate,
-      policyDescriptor: {
-        ...candidate.policyDescriptor,
-        supports: { ...candidate.policyDescriptor.supports, knownTools: [] }
-      }
-    };
-    expect(checkEligibility(missingNativeTool, input)).toMatchObject({
-      code: "policy_denied",
-      operationId: "codex.web_search"
-    });
-  });
-
   it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
     "routes the complete delegation surface through the product MCP facade and product-owned built-ins",
     async () => {
     const temporary = await mkdtemp(join(tmpdir(), "gateway-builtins-product-callthrough-"));
     const config = normalizeGatewayConfig({
       version: 2,
-      stateBaseDir: join(temporary, "state")
+      stateBaseDir: join(temporary, "state"),
+      // Antigravity now opts in explicitly (providers.agy.enabled defaults to
+      // false); this test exercises the full stable operation matrix.
+      providers: { agy: { enabled: true } }
     });
     let snapshot: DiscoverySnapshot | undefined;
     let freshCodexThread = 0;
@@ -975,21 +882,6 @@ describe("built-in execution driver assembly", () => {
       }
       throw new Error(`unexpected executable ${command.executable}`);
     });
-    const codexControlExecutor: CodexControlExecutor = {
-      call: vi.fn(async (method: string, _params: Readonly<Record<string, unknown>>) => {
-        if (method === "account/read") return {
-          account: { type: "chatgpt", email: null, planType: "plus" }, requiresOpenaiAuth: true
-        };
-        if (method === "model/list") return {
-          data: [{
-            id: "gpt-5.4", model: "gpt-5.4", displayName: "GPT-5.4", description: "fixture",
-            isDefault: true, hidden: false, defaultReasoningEffort: "medium",
-            supportedReasoningEfforts: [{ reasoningEffort: "medium", description: "fixture" }]
-          }], nextCursor: null
-        };
-        throw new Error(`unexpected control method ${method}`);
-      })
-    };
     const codexAppServerTurnExecutor: CodexAppServerTurnExecutor = {
       execute: vi.fn(async input => ({
         text: "ok",
@@ -1006,7 +898,7 @@ describe("built-in execution driver assembly", () => {
     const fixtureDrivers = createBuiltInExecutionDriversForTest({
       config,
       currentDiscovery: () => snapshot
-    }, { processExecutor, codexControlExecutor, codexAppServerTurnExecutor });
+    }, { processExecutor, codexAppServerTurnExecutor });
     snapshot = {
       revision: "built-in-product-callthrough-snapshot",
       observedAt: "2026-07-14T00:00:00.000Z",
@@ -1023,7 +915,7 @@ describe("built-in execution driver assembly", () => {
     } as unknown as DiscoveryManager;
     const runtime = createGatewayServerForTest(
       { config, discovery },
-      { processExecutor, codexControlExecutor, codexAppServerTurnExecutor }
+      { processExecutor, codexAppServerTurnExecutor }
     );
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "built-in-product-callthrough", version: "1" });
@@ -1031,7 +923,7 @@ describe("built-in execution driver assembly", () => {
       await runtime.startup();
       await Promise.all([runtime.server.connect(serverTransport), client.connect(clientTransport)]);
 
-      const registry = CapabilityRegistry.catalog(snapshot, config);
+      const registry = CapabilityRegistry.catalog(snapshot);
       const listed = await client.listTools();
       const listedNames = new Set(listed.tools.map(tool => tool.name));
 
@@ -1047,18 +939,12 @@ describe("built-in execution driver assembly", () => {
         driver.descriptor.provider, driver
       ])) as Record<ProviderId, ProviderDriver>;
 
-      type FixtureSessionAccess = {
-        workspaceScope: "workspace";
-        memory: "native" | "session_only";
-        sandboxStrength: "none" | "provider_policy";
-        sideEffect: "workspace_write" | "external_write";
-      };
       const productWorkspace = await realpath(process.cwd());
       const seedContinuableSession = (
         provider: ProviderId,
         gatewaySessionId: string,
         nativeIdentity: string,
-        executionAccessProfile: FixtureSessionAccess
+        sessionAccess: Access
       ) => runtime.sessionService!.create({
         gatewaySessionId,
         provider,
@@ -1072,35 +958,16 @@ describe("built-in execution driver assembly", () => {
         requestedModel: null,
         actualModel: null,
         effort: null,
-        executionAccessProfile,
-        policyRevision: "fixture-policy",
+        access: sessionAccess,
         providerFingerprint: driversByProvider[provider].descriptor.evidence.descriptorHash,
         contextManifestId: "fixture-context",
         origin: "known_native"
       });
-      const workspaceSessionAccess = {
-        workspaceScope: "workspace",
-        memory: "session_only",
-        sandboxStrength: "provider_policy",
-        sideEffect: "workspace_write"
-      } as const;
-      const grokSessionAccess = {
-        workspaceScope: "workspace",
-        memory: "session_only",
-        sandboxStrength: "provider_policy",
-        sideEffect: "external_write"
-      } as const;
-      const agySessionAccess = {
-        workspaceScope: "workspace",
-        memory: "native",
-        sandboxStrength: "none",
-        sideEffect: "external_write"
-      } as const;
-      seedContinuableSession("codex", "gateway-codex-product-session", "codex-thread-1", workspaceSessionAccess);
-      seedContinuableSession("claude", "gateway-claude-product-session", "claude-session-1", workspaceSessionAccess);
-      seedContinuableSession("grok", "gateway-grok-product-session", "grok-session-1", grokSessionAccess);
+      seedContinuableSession("codex", "gateway-codex-product-session", "codex-thread-1", "workspace_write");
+      seedContinuableSession("claude", "gateway-claude-product-session", "claude-session-1", "workspace_write");
+      seedContinuableSession("grok", "gateway-grok-product-session", "grok-session-1", "workspace_write");
       seedContinuableSession(
-        "agy", "gateway-agy-product-session", "native-agy-product-conversation", agySessionAccess
+        "agy", "gateway-agy-product-session", "native-agy-product-conversation", "workspace_write"
       );
       expect(runtime.jobRepository?.list()).toEqual([]);
 
@@ -1240,12 +1107,8 @@ describe("built-in execution driver assembly", () => {
           driverId: fixtureDriver!.descriptor.driverId
         });
         expect(descriptor!.driverIds).toContain(fixtureDriver!.descriptor.driverId);
-        const routeDecision = runtime.jobRepository!.executionEnvelope(jobId).routeDecision as {
-          executionAccessProfile: { gatewayPersistenceMode: string };
-        };
-        expect(routeDecision.executionAccessProfile, testCase.operationId).toMatchObject({
-          gatewayPersistenceMode: "durable"
-        });
+        const persistedPayload = runtime.jobRepository!.executionEnvelope(jobId).payload as { access: string };
+        expect(persistedPayload.access, testCase.operationId).toBe("workspace_write");
 
         try {
           await runtime.jobDispatcher!.scanOnce();
@@ -1257,14 +1120,10 @@ describe("built-in execution driver assembly", () => {
           throw new Error(
             `product callthrough job failed for ${testCase.operationId}: ${JSON.stringify({
               result: storedJob.result,
-              error: storedJob.error,
-              events: runtime.eventRepository!.list({ jobId, limit: 100 }).events,
               appServerCalls: vi.mocked(codexAppServerTurnExecutor.execute).mock.calls.slice(appServerCallsBefore)
             })}`
           );
         }
-        expect(runtime.eventRepository!.list({ jobId, limit: 100 }).events
-          .filter(event => event.kind === "completed")).toHaveLength(1);
 
         if (testCase.execution.kind === "process") {
           const calls = processExecutor.mock.calls.slice(processCallsBefore);

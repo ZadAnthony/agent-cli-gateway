@@ -20,8 +20,7 @@ function session(overrides: Partial<CreatePersistentSessionInput> = {}): CreateP
     requestedModel: null,
     actualModel: null,
     effort: null,
-    executionAccessProfile: {},
-    policyRevision: "policy-v1",
+    access: "workspace_write",
     providerFingerprint: FINGERPRINT,
     origin: "known_native",
     ...overrides
@@ -106,39 +105,6 @@ describe("SessionService continuation semantics", () => {
       const aliasLease = service.beginContinuation(alias.gatewaySessionId);
       expect(aliasLease.session.gatewaySessionId).toBe(alias.gatewaySessionId);
       expect(service.endContinuation(aliasLease)).toBe(true);
-    } finally {
-      fixture.close();
-    }
-  });
-
-  it("never changes provider in place and creates cross-provider handoff as a new session", () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const service = new SessionService(new SessionRepository(fixture.store));
-      const source = service.create(session({ gatewaySessionId: "source-agy" }));
-      const handoff = service.createHandoff(source.gatewaySessionId, session({
-        gatewaySessionId: "handoff-claude",
-        provider: "claude",
-        driverId: "claude.headless",
-        nativeConversationId: undefined,
-        nativeSessionId: "claude-native",
-        contextManifestId: "context-handoff-1"
-      }));
-
-      expect(handoff).toMatchObject({
-        gatewaySessionId: "handoff-claude",
-        provider: "claude",
-        contextManifestId: "context-handoff-1"
-      });
-      expect(service.get(source.gatewaySessionId)).toMatchObject({ provider: "agy" });
-      expect(() => service.createHandoff(source.gatewaySessionId, session({
-        gatewaySessionId: "missing-context",
-        provider: "grok",
-        driverId: "grok.headless",
-        nativeConversationId: undefined,
-        nativeSessionId: "grok-native",
-        contextManifestId: undefined
-      }))).toThrowError(expect.objectContaining({ code: "session_handoff_invalid" }));
     } finally {
       fixture.close();
     }

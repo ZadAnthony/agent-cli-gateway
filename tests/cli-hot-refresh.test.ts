@@ -9,8 +9,6 @@ import { MemoryDiscoveryCache } from "../src/discovery/cache.js";
 import { DiscoveryManager, type DiscoveryPreviewOptions } from "../src/discovery/manager.js";
 import type { DiscoverySnapshot, NativeControlProbe, ProbeEvidence } from "../src/discovery/types.js";
 import { DiscoveryGenerationOwner } from "../src/execution/freshnessGeneration.js";
-import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
-import { driverEnforcementMatrix } from "../src/policy/enforcementMatrix.js";
 import { runOwnedProcess } from "../src/process/runner.js";
 import type { CompletedProcess, PreparedCommand } from "../src/types.js";
 import { PROVIDER_ADAPTER_REVISION } from "../src/jobs/runtimeRevisions.js";
@@ -65,10 +63,8 @@ function fixtureClaudeDriver(executable: string, onExecution: () => void): Provi
         adapterRevision: PROVIDER_ADAPTER_REVISION
       }],
       model: { nativeFallbackControl: "suppressed", actualModelVerification: false },
-      persistenceSuppression: "verified",
-      access: structuredClone(driverEnforcementMatrix["claude.headless"].descriptor),
+      access: { fullAccess: false },
       sessions: { callerSuppliedId: false, gatewayCreated: false, nativeIdCapture: false, fork: false },
-      ephemeralCrashContainment: "verified",
       evidence: { descriptorHash: "fixture-hot-refresh", observedAt: "2026-08-11T00:00:00.000Z" }
     },
     async discover(context) {
@@ -129,10 +125,8 @@ function fixtureCodexDriver(executable: string, onExecution: () => void): Provid
         adapterRevision: PROVIDER_ADAPTER_REVISION
       }],
       model: { nativeFallbackControl: "suppressed", actualModelVerification: false },
-      persistenceSuppression: "verified",
-      access: structuredClone(driverEnforcementMatrix["codex.exec_review"].descriptor),
+      access: { fullAccess: false },
       sessions: { callerSuppliedId: false, gatewayCreated: false, nativeIdCapture: false, fork: false },
-      ephemeralCrashContainment: "verified",
       evidence: { descriptorHash: "fixture-hot-refresh-codex", observedAt: "2026-08-11T00:00:00.000Z" }
     },
     async discover(context) {
@@ -218,18 +212,13 @@ describe("resident provider CLI hot refresh", () => {
       },
       executionDrivers: [driver]
     });
-    const policy = normalizeExecutionPolicy({
-      gatewayPersistenceMode: "durable",
-      sideEffect: "read_only",
-      memory: "disabled"
-    }, { provider: "claude" });
     const request = async (requestId: string, responseMode: "sync" | "async" = "sync") => await runtime.executionService!.execute({
       requestId,
       publicOperation: "claude_request",
       responseMode,
       route: { provider: "claude", operationId: "claude.request" },
       arguments: { prompt: requestId, cwd: process.cwd() },
-      policy,
+      access: "read_only",
       modelPolicy: "provider_default",
       ...(responseMode === "async" ? { idempotencyKey: requestId } : {})
     });
@@ -305,18 +294,13 @@ describe("resident provider CLI hot refresh", () => {
       discoveryRunner: async command => discoveryResult(command),
       executionDrivers: [fixtureClaudeDriver(executable, () => { executions += 1; })]
     });
-    const policy = normalizeExecutionPolicy({
-      gatewayPersistenceMode: "durable",
-      sideEffect: "read_only",
-      memory: "disabled"
-    }, { provider: "claude" });
     const request = async (requestId: string) => await runtime.executionService!.execute({
       requestId,
       publicOperation: "claude_request",
       responseMode: "async",
       route: { provider: "claude", operationId: "claude.request" },
       arguments: { prompt: requestId, cwd: process.cwd() },
-      policy,
+      access: "read_only",
       modelPolicy: "provider_default",
       idempotencyKey: requestId
     });
@@ -335,7 +319,7 @@ describe("resident provider CLI hot refresh", () => {
         state: "incompatible",
         result: {
           ok: false,
-          code: "incompatible_job_version",
+          code: "capability_drift",
           details: { reason: "binding_manifest_mismatch" }
         }
       });
@@ -395,11 +379,7 @@ describe("resident provider CLI hot refresh", () => {
         operationId: provider === "claude" ? "claude.request" : "codex.request"
       },
       arguments: { prompt: requestId, cwd: process.cwd() },
-      policy: normalizeExecutionPolicy({
-        gatewayPersistenceMode: "durable",
-        sideEffect: "read_only",
-        memory: "disabled"
-      }, { provider }),
+      access: "read_only",
       modelPolicy: "provider_default",
       idempotencyKey: requestId
     });
@@ -463,18 +443,22 @@ describe("resident provider CLI hot refresh", () => {
       responseMode: "async",
       route: { provider: "claude", operationId: "claude.request" },
       arguments: { prompt: requestId, cwd: process.cwd() },
-      policy: normalizeExecutionPolicy({
-        gatewayPersistenceMode: "durable",
-        sideEffect: "read_only",
-        memory: "disabled"
-      }, { provider: "claude" }),
+      access: "read_only",
       modelPolicy: "provider_default",
       idempotencyKey: requestId
     });
 
     try {
-      const publishedA = await runtime.startup();
+      await runtime.startup();
       await runtime.jobDispatcher?.stop();
+      // GatewayServer.startup() no longer probes discovery: the first request
+      // for a provider is what establishes its generation. Prime one here
+      // (with the dispatcher stopped, so it stays queued rather than
+      // executing) so the assertions below observe an actual refresh.
+      const primed = await request("prime-generation-a");
+      if (!primed.ok) throw new Error(primed.message);
+      const publishedA = runtime.discovery.current();
+      const beforeFailedRequest = runtime.jobRepository!.list();
       await writeFixtureCli(executable, "B");
       cache.failRefresh = true;
       const failed = await request("refresh-publication-fails");
@@ -484,8 +468,8 @@ describe("resident provider CLI hot refresh", () => {
         phase: "binding",
         details: { reason: "catalog_publication_failed" }
       });
-      expect(runtime.jobRepository!.list()).toEqual([]);
-      expect(runtime.discovery.current()?.revision).toBe(publishedA.revision);
+      expect(runtime.jobRepository!.list()).toEqual(beforeFailedRequest);
+      expect(runtime.discovery.current()?.revision).toBe(publishedA?.revision);
       expect(executions).toBe(0);
 
       cache.failRefresh = false;
@@ -539,25 +523,28 @@ describe("resident provider CLI hot refresh", () => {
       responseMode: "async",
       route: { provider: "claude", operationId: "claude.request" },
       arguments: { prompt: requestId, cwd: process.cwd() },
-      policy: normalizeExecutionPolicy({
-        gatewayPersistenceMode: "durable",
-        sideEffect: "read_only",
-        memory: "disabled"
-      }, { provider: "claude" }),
+      access: "read_only",
       modelPolicy: "provider_default",
       idempotencyKey: requestId
     });
 
     try {
-      const publishedA = await runtime.startup();
+      await runtime.startup();
       await runtime.jobDispatcher?.stop();
+      // GatewayServer.startup() no longer probes discovery: prime a
+      // generation for "A" first so the auth-timeout below is an actual
+      // refresh (drift-triggered), not the bootstrap acquire.
+      const primed = await request("prime-generation-a");
+      if (!primed.ok) throw new Error(primed.message);
+      const publishedA = runtime.discovery.current();
+      const beforeFailedRequest = runtime.jobRepository!.list();
       await writeFixtureCli(executable, "B");
       authenticationTimedOut = true;
 
       const failed = await request("refresh-auth-timeout");
       expect(failed).toMatchObject({ ok: false, phase: "binding" });
-      expect(runtime.discovery.current()?.revision).toBe(publishedA.revision);
-      expect(runtime.jobRepository!.list()).toEqual([]);
+      expect(runtime.discovery.current()?.revision).toBe(publishedA?.revision);
+      expect(runtime.jobRepository!.list()).toEqual(beforeFailedRequest);
       expect(executions).toBe(0);
 
       authenticationTimedOut = false;
@@ -675,18 +662,22 @@ describe("resident provider CLI hot refresh", () => {
       responseMode: "async",
       route: { provider: "claude", operationId: "claude.request" },
       arguments: { prompt: requestId, cwd: process.cwd() },
-      policy: normalizeExecutionPolicy({
-        gatewayPersistenceMode: "durable",
-        sideEffect: "read_only",
-        memory: "disabled"
-      }, { provider: "claude" }),
+      access: "read_only",
       modelPolicy: "provider_default",
       idempotencyKey: requestId
     });
 
     try {
-      const published = await runtime.startup();
+      await runtime.startup();
       await runtime.jobDispatcher?.stop();
+      // GatewayServer.startup() no longer probes discovery. Prime a
+      // generation first (this bootstrap acquire never calls
+      // observeBinaryIdentity, so it does not touch the gate below); only the
+      // later request should hit the spied, gated identity observation.
+      const primed = await request("prime-generation-a");
+      if (!primed.ok) throw new Error(primed.message);
+      const published = runtime.discovery.current();
+      const beforeFailedRequest = runtime.jobRepository!.list();
       const startupProbeCount = probes.length;
       const releaseTimer = setTimeout(releaseObservation, 80);
       const startedAtMs = Date.now();
@@ -697,8 +688,8 @@ describe("resident provider CLI hot refresh", () => {
 
       expect(elapsedMs).toBeLessThan(70);
       expect(failed).toMatchObject({ ok: false, code: "capability_unavailable", phase: "binding" });
-      expect(runtime.jobRepository!.list()).toEqual([]);
-      expect(runtime.discovery.current()?.revision).toBe(published.revision);
+      expect(runtime.jobRepository!.list()).toEqual(beforeFailedRequest);
+      expect(runtime.discovery.current()?.revision).toBe(published?.revision);
       expect(probes).toHaveLength(startupProbeCount);
       expect(executions).toBe(0);
     } finally {

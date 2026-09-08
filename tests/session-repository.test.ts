@@ -20,11 +20,7 @@ function claudeSession(overrides: Partial<CreatePersistentSessionInput> = {}): C
     requestedModel: null,
     actualModel: "claude-fixture",
     effort: null,
-    executionAccessProfile: {
-      workspaceScope: "workspace",
-      writableRoots: ["/tmp/claude-session-root"]
-    },
-    policyRevision: "policy-v1",
+    access: "workspace_write",
     providerFingerprint: FINGERPRINT,
     origin: "gateway_created",
     ...overrides
@@ -43,13 +39,7 @@ function codexSession(overrides: Partial<CreatePersistentSessionInput> = {}): Cr
     requestedModel: null,
     actualModel: null,
     effort: null,
-    executionAccessProfile: {
-      workspaceScope: "workspace",
-      memory: "session_only",
-      sandboxStrength: "provider_policy",
-      sideEffect: "workspace_write"
-    },
-    policyRevision: "policy-v1",
+    access: "workspace_write",
     providerFingerprint: FINGERPRINT,
     contextManifestId: "context-v1",
     origin: "gateway_created",
@@ -77,11 +67,7 @@ describe("SessionRepository", () => {
           workspaceIdentity: WORKSPACE,
           modelPolicy: "provider_default",
           actualModel: "claude-fixture",
-          executionAccessProfile: {
-            workspaceScope: "workspace",
-            writableRoots: ["/tmp/claude-session-root"]
-          },
-          policyRevision: "policy-v1",
+          access: "workspace_write",
           providerFingerprint: FINGERPRINT,
           state: "active"
         });

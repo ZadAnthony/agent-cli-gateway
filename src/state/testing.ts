@@ -3,8 +3,9 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { RouteDecision } from "../contracts/index.js";
-import type { CreateBoundJobInput, CreateJobInput } from "./store.js";
+import type { BoundDurableJobRequest } from "../jobs/types.js";
+import { STATE_FILE_NAME } from "./schema.js";
+import type { CreateJobInput } from "./store.js";
 import { StateStore } from "./store.js";
 
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
@@ -19,16 +20,14 @@ export function createFixtureDirectory(): string {
 
 export function openFixtureStateStore() {
   const directory = createFixtureDirectory();
-  const databasePath = join(directory, "state", "state.sqlite");
-  const backupDirectory = join(directory, "backups");
+  const databasePath = join(directory, "state", STATE_FILE_NAME);
   let now = NOW;
   const store = StateStore.open({
     path: databasePath,
-    backupDirectory,
     clock: () => new Date(now)
   });
   return {
-    directory: join(directory, "state"), databasePath, backupDirectory,
+    directory: join(directory, "state"), databasePath,
     store,
     setNow: (value: string) => { now = value; },
     close: () => {
@@ -39,9 +38,7 @@ export function openFixtureStateStore() {
 }
 
 const STATE_TABLES = new Set([
-  "route_decisions", "jobs", "job_payloads",
-  "idempotency_keys", "job_events", "job_event_receipts", "resource_locks", "sessions", "artifacts",
-  "purge_audit", "leases", "policy_denial_daily"
+  "jobs", "job_payloads", "idempotency_keys", "resource_locks", "sessions", "leases"
 ]);
 
 function stateDatabase(databasePath: string): InstanceType<typeof DatabaseSync> {
@@ -86,62 +83,23 @@ export function fixtureJob(
     jobId: `job-${suffix}`,
     operationSpec: { version: 1, payloadRef: `payload-${suffix}` },
     requestHash,
-    createdAt: NOW,
     ...overrides
   };
-}
-
-export function seedBackupCanaries(databasePath: string): void {
-  const database = new DatabaseSync(databasePath);
-  try {
-    database.exec("PRAGMA foreign_keys = ON");
-    database.prepare(
-      "INSERT INTO job_events(job_id, sequence, event_json) VALUES (?, 1, ?)"
-    ).run("job-backup", JSON.stringify({ output: "CANARY_PROVIDER_OUTPUT" }));
-    database.prepare(
-      "INSERT INTO artifacts(manifest_id, job_id, manifest_json, retention_class, purge_state) VALUES (?, ?, ?, ?, ?)"
-    ).run("artifact-1", "job-backup", JSON.stringify({ body: "CANARY_ARTIFACT_BODY" }), "default", "not_required");
-  } finally {
-    database.close();
-  }
 }
 
 /** A complete binding for one fixture dispatch: the store owns nothing else. */
-export function fixtureRouteDecision(
-  suffix: string,
-  overrides: Partial<RouteDecision> = {}
-): CreateBoundJobInput["decision"] {
-  return {
-    routeDecisionId: `route-decision-${suffix}`,
-    provider: "codex",
-    operationId: "codex.request",
-    driverId: "codex.fixture",
-    modelPolicy: "provider_default",
-    requestedModel: null,
-    actualModel: null,
-    effort: null,
-    contextTransferMode: "task_only",
-    executionAccessProfile: {},
-    gatewayPersistence: "durable",
-    sideEffect: "read_only",
-    revisions: { catalog: "catalog-1", router: "router-1", policy: "policy-1" },
-    nativeFallbackControl: "suppressed",
-    maturity: "stable",
-    ...overrides
-  };
-}
-
 export function fixtureBoundJob(
   suffix: string,
   requestHash: string,
-  overrides: Partial<CreateBoundJobInput> = {}
-): CreateBoundJobInput {
+  overrides: Partial<BoundDurableJobRequest> = {}
+): BoundDurableJobRequest {
   return {
     requestHash,
-    decision: fixtureRouteDecision(suffix),
     job: {
       jobId: `job-${suffix}`,
       operationSpec: { version: 1, payloadRef: `payload-${suffix}` },
+      requestHash,
+      payload: { toolName: "fixture", arguments: {} },
       idempotencyKey: `idempotency-${suffix}`
     },
     ...overrides

@@ -19,6 +19,7 @@ import {
 import { normalizeGatewayConfig } from "../src/config/schema.js";
 import { JobRepository } from "../src/jobs/repository.js";
 import { JobDispatcher } from "../src/jobs/dispatcher.js";
+import { stateDatabasePath } from "../src/state/schema.js";
 import { StateStore } from "../src/state/store.js";
 import { createGatewayServer, type GatewayServer } from "../src/server.js";
 import { inspectStateRows, openFixtureStateStore } from "../src/state/testing.js";
@@ -75,7 +76,7 @@ describe("cli", () => {
     const ready = join(directory, "ready");
     const finish = join(directory, "finish");
     const configPath = join(directory, "config.json");
-    const databasePath = join(directory, "state", "state.sqlite");
+    const databasePath = stateDatabasePath(join(directory, "state"));
     let child: ReturnType<typeof spawn> | undefined;
     let providerPid = 0;
     try {
@@ -155,7 +156,6 @@ describe("cli", () => {
           // orphan remains quarantined because its observed process boundary
           // is unresolved, even with no session conversation lock to retain.
           expect(repository.locksFor(orphan.jobId)).toEqual([]);
-          const events = inspectStateRows(databasePath, "job_events");
           await writeFile(finish, "exit");
           const exitDeadline = Date.now() + 2_000;
           while (Date.now() < exitDeadline) {
@@ -169,7 +169,6 @@ describe("cli", () => {
           });
           expect(repository.get(orphan.jobId)?.quarantined).toBeUndefined();
           expect(repository.locksFor(orphan.jobId)).toEqual([]);
-          expect(inspectStateRows(databasePath, "job_events")).toEqual(events);
           await scanner.scanOnce();
           expect(spawnWorker).not.toHaveBeenCalled();
         } finally { store.close(); }
@@ -204,7 +203,7 @@ describe("cli", () => {
     const binary = join(directory, "grok-fixture");
     const providerPidPath = join(directory, "provider.pid");
     const configPath = join(directory, "config.json");
-    const databasePath = join(directory, "state", "state.sqlite");
+    const databasePath = stateDatabasePath(join(directory, "state"));
     const providerDelayMs = 3_500;
     const idleMs = 1_000;
     const delayedGrokProgram = [
@@ -307,7 +306,7 @@ describe("cli", () => {
     const binary = join(directory, "grok-fixture");
     const providerPidPath = join(directory, "provider.pid");
     const configPath = join(directory, "config.json");
-    const databasePath = join(directory, "state", "state.sqlite");
+    const databasePath = stateDatabasePath(join(directory, "state"));
     const progressFrame = JSON.stringify({ type: "progress", text: "p".repeat(progressBytes) }) + "\n";
     const terminalFrame = JSON.stringify({ type: "result", text: "tiny final" }) + "\n";
     const rawStdoutBytes = Buffer.byteLength(progressFrame + terminalFrame, "utf8");
@@ -380,7 +379,6 @@ describe("cli", () => {
         state: expectedOk ? "succeeded" : "failed",
         lease_owner: null,
         lease_kind: null,
-        lease_expires_at: null,
         lease_expires_at_ms: null
       })]);
       expect(inspectStateRows(databasePath, "resource_locks")).toEqual([]);
@@ -955,8 +953,8 @@ describe("cli", () => {
       const job = repository.create({
         operationSpec: {
           version: 1, operationId: "codex.request", provider: "codex", driverId: "codex.exec_review",
-          routeDecisionId: "decision-doctor-cli", contextManifestId: "context-doctor-cli",
-          policyRevision: "policy-doctor-cli", payloadId: "payload-doctor-cli", argumentDigest: "sha256:doctor-cli"
+          contextManifestId: "context-doctor-cli",
+          payloadId: "payload-doctor-cli", argumentDigest: "sha256:doctor-cli"
         },
         requestHash: "sha256:doctor-cli",
         payload: { prompt: "x" },

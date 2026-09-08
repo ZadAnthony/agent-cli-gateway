@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import { isNodeTimerDelayMs, type NormalizedGatewayConfig } from "../config/schema.js";
 import { MemoryDiscoveryCache } from "../discovery/cache.js";
 import { DiscoveryManager } from "../discovery/manager.js";
-import { EventRepository } from "../events/repository.js";
 import type { OperationRegistry } from "../jobs/operationRegistry.js";
 import { JobRepository } from "../jobs/repository.js";
 import type { DurableJobRecord } from "../jobs/types.js";
@@ -39,7 +38,6 @@ export interface InternalDurableWorkerRequest {
   readonly jobId: string;
   readonly fence: number;
   readonly config: NormalizedGatewayConfig;
-  readonly policyRevision: string;
   readonly repository: JobRepository;
   readonly ownerId?: string;
 }
@@ -53,14 +51,13 @@ export interface InternalDurableWorkerTestRuntime {
   readonly discovery: Pick<DiscoveryManager, "current">;
   readonly catalog: Pick<VerifiedDriverCatalog, "resolveBound">;
   readonly sessionService?: SessionService;
-  readonly eventRepository?: EventRepository;
   readonly registry?: OperationRegistry;
 }
 
 /**
  * Hidden worker bootstrap deliberately opens an existing durable job only. It
- * uses the same verified catalog, InvocationRuntime-backed adapter, session
- * service, and event owner as the server worker; it never creates a second
+ * uses the same verified catalog, InvocationRuntime-backed adapter, and session
+ * service as the server worker; it never creates a second
  * ExecutionService job and has no legacy request-tool executor fallback.
  */
 export async function runInternalDurableWorker(
@@ -111,7 +108,6 @@ export async function runInternalDurableWorker(
     .filter(driver => driver.descriptor.provider === selectedProvider);
   const catalog = new VerifiedDriverCatalog({ config: driverConfig, resolveDrivers: () => drivers });
   const sessionService = new SessionService(new SessionRepository(repository.store));
-  const eventRepository = new EventRepository(repository.store);
   let freshness: Promise<DiscoveryDriverGeneration> | undefined;
   const acquireFreshness = async (provider: ProviderId): Promise<DiscoveryDriverGeneration> => {
     // Discovery may take longer than the dispatch lease. Start it only from
@@ -132,15 +128,13 @@ export async function runInternalDurableWorker(
     jobId: request.jobId,
     fence: request.fence,
     ownerId: request.ownerId ?? `internal-worker:${process.pid}:${randomUUID()}`,
-    policyRevision: request.policyRevision,
     repository,
     discovery,
     catalog,
     acquireFreshness,
     config: driverConfig,
     registryConfig: config,
-    sessionService,
-    eventRepository
+    sessionService
   });
 }
 
@@ -152,13 +146,11 @@ export async function runInternalDurableWorkerForTest(
     jobId: request.jobId,
     fence: request.fence,
     ownerId: request.ownerId ?? `internal-worker-test:${process.pid}:${randomUUID()}`,
-    policyRevision: request.policyRevision,
     repository: request.repository,
     discovery: runtime.discovery,
     catalog: runtime.catalog,
     config: request.config,
     ...(runtime.sessionService ? { sessionService: runtime.sessionService } : {}),
-    ...(runtime.eventRepository ? { eventRepository: runtime.eventRepository } : {}),
     ...(runtime.registry ? { registry: runtime.registry } : {}),
     allowProcessFreeSuccessForTest: true
   });

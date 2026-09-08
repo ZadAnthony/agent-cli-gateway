@@ -9,22 +9,19 @@ import {
 } from "../src/tools/controlTools.js";
 
 const status: GatewayStatus = {
-  version: "0.4.0",
+  version: "0.5.0",
   transport: "stdio",
   stateStore: "sqlite",
   revisions: {
     discovery: "discovery-rev-1",
-    capability: "capability-rev-1",
-    router: "router-rev-1",
-    policy: "policy-rev-1"
+    capability: "capability-rev-1"
   },
   diagnostics: {
     ready: true,
     eligibleProviders: ["claude"],
     verifiedExecutionDriverCount: 1,
     verifiedExecutionProviders: ["claude"],
-    availability: "available",
-    matrixRevision: "matrix-rev-1"
+    availability: "available"
   }
 };
 

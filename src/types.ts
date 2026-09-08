@@ -1,7 +1,6 @@
 export { ProviderIdSchema } from "./contracts/common.js";
 export type { ProviderId } from "./contracts/common.js";
 export * from "./contracts/catalog.js";
-export * from "./contracts/execution.js";
 
 import type { ProviderId } from "./contracts/common.js";
 

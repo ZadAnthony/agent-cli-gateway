@@ -1,8 +1,7 @@
 import type { Disposition, Maturity, ProviderId } from "../../contracts/index.js";
 import type { DiscoveryFingerprints, DiscoverySnapshot } from "../../discovery/types.js";
-import type { PublicJobEventKind } from "../../events/types.js";
 import type { OperationSpec } from "../../jobs/types.js";
-import type { DriverPolicyDescriptor, NormalizedExecutionPolicy } from "../../policy/types.js";
+import type { Access, DriverAccessDescriptor } from "../../policy/access.js";
 import type { NativeFallbackControl } from "../../execution/eligibility.js";
 import type { PreparedCommand, ProviderWarning } from "../../types.js";
 import type { InvocationProcessHost } from "../../process/invocationProcessHost.js";
@@ -72,10 +71,8 @@ export interface DriverDescriptor {
   operations: readonly DriverOperationDescriptor[];
   supportedBuilds: readonly DriverSupportedBuild[];
   model: DriverModelDescriptor;
-  persistenceSuppression: "verified" | "unavailable" | "unknown";
-  access: DriverPolicyDescriptor;
+  access: DriverAccessDescriptor;
   sessions: DriverSessionDescriptor;
-  ephemeralCrashContainment: "verified" | "unverified";
   evidence: DriverEvidenceDescriptor;
 }
 
@@ -97,9 +94,8 @@ export interface DiscoveryContext {
 }
 
 export interface DriverExecutionContext {
-  policy?: NormalizedExecutionPolicy;
+  access?: Access;
   workspaceIdentity?: string;
-  routeDecisionId?: string;
 }
 
 export interface PreparedInvocation {
@@ -107,8 +103,18 @@ export interface PreparedInvocation {
   command: PreparedCommand;
 }
 
+export type DriverEventKind =
+  | "status"
+  | "message_delta"
+  | "tool"
+  | "artifact"
+  | "warning"
+  | "error"
+  | "completed";
+
+/** Driver-emitted progress frames. Nothing persists them; the sink exists so drivers can stay streaming-shaped. */
 export interface DriverEvent {
-  kind: PublicJobEventKind;
+  kind: DriverEventKind;
   observedAt: string;
   nativeEventId?: string;
   payload: Readonly<Record<string, unknown>>;

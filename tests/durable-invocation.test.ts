@@ -13,7 +13,6 @@ import {
   type ExecutionDriverBinding,
   type ExecutionSessionBinding
 } from "../src/execution/service.js";
-import { EventRepository } from "../src/events/repository.js";
 import type { VerifiedDriverCatalog } from "../src/execution/verifiedDriverCatalog.js";
 import { computeExecutionConfigRevision } from "../src/jobs/bootstrap.js";
 import { boundOperationDigest, canonicalOperationLocks, cwdIdentityFor } from "../src/jobs/operationBinding.js";
@@ -22,7 +21,7 @@ import type { ResolvedOperation } from "../src/jobs/operationRegistry.js";
 import { OPERATION_SPEC_VERSION, type JobRuntimeRevisions } from "../src/jobs/runtimeRevisions.js";
 import type { OperationSpec } from "../src/jobs/types.js";
 import { JobWorker } from "../src/jobs/worker.js";
-import { normalizeExecutionPolicy } from "../src/policy/normalize.js";
+import type { Access } from "../src/policy/access.js";
 import { runOwnedProcess } from "../src/process/runner.js";
 import type { ProviderDriver } from "../src/providers/drivers/types.js";
 import { SessionRepository } from "../src/sessions/repository.js";
@@ -30,35 +29,10 @@ import { SessionService, type CreatePersistentSessionInput } from "../src/sessio
 import { CURRENT_SCHEMA_VERSION } from "../src/state/schema.js";
 import { openFixtureStateStore } from "../src/state/testing.js";
 
-const policy = normalizeExecutionPolicy({
-  gatewayPersistenceMode: "durable",
-  sideEffect: "read_only",
-  memory: "disabled"
-}, { provider: "claude" });
-const codexForkPolicy = normalizeExecutionPolicy({
-  gatewayPersistenceMode: "durable",
-  sideEffect: "workspace_write",
-  memory: "session_only",
-  continuationIntent: true,
-  writableRoots: [process.cwd()]
-}, { provider: "codex", continuation: true });
-const codexCapturePolicy = normalizeExecutionPolicy({
-  gatewayPersistenceMode: "durable",
-  sideEffect: "workspace_write",
-  sideEffectPolicy: "allow_workspace",
-  workspaceScope: "workspace_plus",
-  requiredSandboxStrength: "provider_policy",
-  memory: "disabled",
-  writableRoots: [process.cwd(), "/tmp/captured-session-root"]
-}, { provider: "codex" });
-const agyFullAccessPolicy = normalizeExecutionPolicy({
-  gatewayPersistenceMode: "durable",
-  sideEffect: "external_write",
-  sideEffectPolicy: "allow_external",
-  nativePermissions: "full_access",
-  memory: "native",
-  riskAcknowledgement: "host_privileged_native_memory"
-}, { provider: "agy" });
+const access: Access = "read_only";
+const codexForkAccess: Access = "workspace_write";
+const codexCaptureAccess: Access = "workspace_write";
+const agyFullAccess: Access = "full_access";
 const config = defaultGatewayConfig();
 
 const binding: ExecutionDriverBinding = Object.freeze({
@@ -79,13 +53,7 @@ function codexForkSource(overrides: Partial<CreatePersistentSessionInput> = {}):
     requestedModel: null,
     actualModel: null,
     effort: null,
-    executionAccessProfile: {
-      workspaceScope: "workspace",
-      memory: "session_only",
-      sandboxStrength: "provider_policy",
-      sideEffect: "workspace_write"
-    },
-    policyRevision: "fixture-policy",
+    access: codexForkAccess,
     providerFingerprint: "fixture-descriptor",
     contextManifestId: "fixture-context",
     origin: "known_native",
@@ -114,11 +82,7 @@ function operationSpec(
     provider,
     driverId,
     driverRevision: "fixture-driver-revision",
-    catalogRevision: "fixture-catalog",
-    routerRevision: "fixture-router",
-    routeDecisionId: "fixture-route",
     contextManifestId,
-    policyRevision: "fixture-policy",
     executionConfigRevision: "fixture-execution",
     executionCwd: cwd,
     cwdIdentity: "fixture-cwd",
@@ -131,18 +95,17 @@ function manifest(
   spec: OperationSpec,
   args: Record<string, unknown>,
   sessionBinding?: ExecutionSessionBinding,
-  executionPolicy = policy,
+  manifestAccess: Access = access,
   requestedModel: string | null = null,
   timeoutMs?: number
 ): string {
   return executionContextManifestId({
-    contextTransferMode: "task_only",
-    policy: executionPolicy,
+    access: manifestAccess,
     modelPolicy: "provider_default",
     ...(requestedModel === null ? {} : { requestedModel }),
     ...(sessionBinding ? { sessionBinding } : {}),
     ...(timeoutMs === undefined ? {} : { timeoutMs })
-  }, spec.executionCwd, args, binding, config.executionMode);
+  }, spec.executionCwd, args, binding);
 }
 
 function fixtureDriver(execute: ProviderDriver["execute"], counters: {
@@ -158,18 +121,16 @@ function fixtureDriver(execute: ProviderDriver["execute"], counters: {
       driverId,
       revision: "fixture-driver-revision",
       driverMaturity: "stable",
-      operations: [{ operationId, maturity: "stable", disposition: "enabled" }],
+      operations: [{ operationId, maturity: "stable", disposition: "exposed" }],
       supportedBuilds: [],
       model: { nativeFallbackControl: "verified_absent", actualModelVerification: false },
-      persistenceSuppression: "verified",
-      access: { provider, driverId },
+      access: { fullAccess: provider === "agy" },
       sessions: {
         callerSuppliedId: false,
         gatewayCreated: provider === "codex" || provider === "agy",
         nativeIdCapture: provider === "codex" || provider === "agy",
         fork: provider === "codex"
       },
-      ephemeralCrashContainment: "verified",
       evidence: { descriptorHash: "fixture-descriptor", observedAt: "2026-08-10T00:00:00.000Z" }
     },
     async discover() {
@@ -187,33 +148,19 @@ function fixtureDriver(execute: ProviderDriver["execute"], counters: {
   };
 }
 
-function resolved(spec: OperationSpec, args: Record<string, unknown>, locks: ResolvedOperation["locks"] = []): ResolvedOperation {
+function resolved(
+  spec: OperationSpec,
+  args: Record<string, unknown>,
+  locks: ResolvedOperation["locks"] = [],
+  bindingAccess: Access = access,
+  requestedModel: string | null = null
+): ResolvedOperation {
   return {
     spec,
     requestToolName: "claude_request",
     arguments: args,
     locks,
-    revisions: { catalog: "fixture-catalog", router: "fixture-router", policy: "fixture-policy" }
-  };
-}
-
-function routeEnvelope(
-  profile: unknown = policy,
-  payload: Record<string, unknown> = {},
-  requestedModel: string | null = null
-) {
-  return {
-    jobRouteDecisionId: "fixture-route",
-    payloadId: "fixture-payload",
-    payload,
-    locks: [],
-    routeDecision: {
-      executionAccessProfile: profile,
-      contextTransferMode: "task_only",
-      modelPolicy: "provider_default",
-      requestedModel,
-      effort: null
-    }
+    binding: { access: bindingAccess, modelPolicy: "provider_default", requestedModel, effort: null }
   };
 }
 
@@ -221,31 +168,32 @@ function setup(input: {
   driver: ProviderDriver;
   args?: Record<string, unknown>;
   contextManifestId?: string;
-  routeProfile?: unknown;
+  access?: Access;
   locks?: ResolvedOperation["locks"];
   verifiedBindingAvailable?: boolean;
   allowProcessFreeSuccessForTest?: boolean;
   operationId?: string;
   provider?: "claude" | "codex" | "agy";
   jobId?: string;
-  manifestPolicy?: typeof policy;
   requestedModel?: string | null;
   timeoutMs?: number;
   adapterConfig?: typeof config;
   sessionBinding?: ExecutionSessionBinding;
   sessionService?: SessionService;
   createSessionService?: (repository: JobRepository) => SessionService;
-  eventRepository?: EventRepository;
-  withEventRepository?: boolean;
+  /** Forces a malformed persisted envelope (e.g. legacy fallback rows). */
+  envelopePayload?: unknown;
 }) {
   const fixture = openFixtureStateStore();
   const repository = new JobRepository(fixture.store);
   const sessionService = input.sessionService ?? input.createSessionService?.(repository);
   const args = input.args ?? { prompt: "fixture" };
+  const resolvedAccess = input.access ?? access;
+  const requestedModel = input.requestedModel ?? null;
   const initialSpec = operationSpec("placeholder", process.cwd(), input.operationId, input.provider);
   const spec = operationSpec(
     input.contextManifestId ?? manifest(
-      initialSpec, args, input.sessionBinding, input.manifestPolicy, input.requestedModel ?? null, input.timeoutMs
+      initialSpec, args, input.sessionBinding, resolvedAccess, requestedModel, input.timeoutMs
     ),
     process.cwd(),
     input.operationId,
@@ -258,6 +206,11 @@ function setup(input: {
     payload: {
       toolName: "claude_request",
       arguments: args,
+      access: resolvedAccess,
+      modelPolicy: "provider_default",
+      requestedModel,
+      effort: null,
+      ...(input.sessionBinding ? { sessionBinding: input.sessionBinding } : {}),
       ...(input.timeoutMs === undefined ? {} : { executionLimits: { timeoutMs: input.timeoutMs } })
     }
   });
@@ -271,27 +224,24 @@ function setup(input: {
           binding
         }))
   } as unknown as VerifiedDriverCatalog;
-  vi.spyOn(repository, "executionEnvelope").mockReturnValue(routeEnvelope(
-    input.routeProfile,
-    {
+  vi.spyOn(repository, "executionEnvelope").mockReturnValue({
+    payloadId: "fixture-payload",
+    payload: input.envelopePayload !== undefined ? input.envelopePayload : {
       ...(input.sessionBinding === undefined ? {} : { sessionBinding: input.sessionBinding }),
       ...(input.timeoutMs === undefined ? {} : { executionLimits: { timeoutMs: input.timeoutMs } })
     },
-    input.requestedModel ?? null
-  ));
-  const eventRepository = input.eventRepository ??
-    (input.withEventRepository ? new EventRepository(fixture.store) : undefined);
+    locks: []
+  });
   const adapter = new DurableInvocationAdapter({
     repository,
     discovery: { current: () => ({ revision: "fixture-discovery" }) } as never,
     catalog,
     config: input.adapterConfig ?? config,
     ...(sessionService ? { sessionService } : {}),
-    ...(eventRepository ? { eventRepository } : {}),
     ...(input.allowProcessFreeSuccessForTest ? { allowProcessFreeSuccessForTest: true } : {})
   });
   const registry = {
-    resolve: vi.fn(() => resolved(spec, args, input.locks))
+    resolve: vi.fn(() => resolved(spec, args, input.locks, resolvedAccess, requestedModel))
   } as never;
   const worker = new JobWorker(repository, {
     ownerId: "durable-invocation-worker",
@@ -299,7 +249,7 @@ function setup(input: {
     preflight: context => adapter.preflight(context),
     execute: context => adapter.execute(context)
   });
-  return { fixture, repository, job, worker, catalog, eventRepository, sessionService };
+  return { fixture, repository, job, worker, catalog, sessionService };
 }
 
 describe("DurableInvocationAdapter binding and closure boundaries", () => {
@@ -430,7 +380,7 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
     }
   });
 
-  it("persists writable roots with a newly captured native session", async () => {
+  it("persists the caller's access with a newly captured native session", async () => {
     const counters = {
       prepare: vi.fn(async () => ({
         kind: "process" as const,
@@ -455,8 +405,7 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
       driver: fixtureDriver(vi.fn(async () => ({ value: {}, events: [] })), counters, "codex.request", "codex"),
       provider: "codex",
       operationId: "codex.request",
-      routeProfile: codexCapturePolicy,
-      manifestPolicy: codexCapturePolicy,
+      access: codexCaptureAccess,
       createSessionService: repository => new SessionService(new SessionRepository(repository.store)),
       allowProcessFreeSuccessForTest: true
     });
@@ -471,13 +420,7 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
       expect(input.sessionService!.requireContinuable(gatewaySessionId!)).toMatchObject({
         provider: "codex",
         nativeConversationId: "captured-codex-thread",
-        executionAccessProfile: {
-          workspaceScope: "workspace_plus",
-          memory: "disabled",
-          sandboxStrength: "provider_policy",
-          sideEffect: "workspace_write",
-          writableRoots: [process.cwd(), "/tmp/captured-session-root"]
-        }
+        access: "workspace_write"
       });
     } finally {
       input.fixture.close();
@@ -506,24 +449,12 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
       }))
     };
     const args = { prompt: "capture Agy full access" };
-    const legacyAgyPolicy = normalizeExecutionPolicy({
-      gatewayPersistenceMode: "durable",
-      sideEffect: "external_write",
-      sideEffectPolicy: "allow_external",
-      memory: "native",
-      riskAcknowledgement: "host_privileged_native_memory"
-    }, { provider: "agy" });
-    const agySpec = operationSpec("placeholder", process.cwd(), "agy.request", "agy");
-    expect(manifest(agySpec, args, undefined, agyFullAccessPolicy))
-      .not.toBe(manifest(agySpec, args, undefined, legacyAgyPolicy));
-
     const input = setup({
       driver: fixtureDriver(vi.fn(async () => ({ value: {}, events: [] })), counters, "agy.request", "agy"),
       provider: "agy",
       operationId: "agy.request",
       args,
-      routeProfile: agyFullAccessPolicy,
-      manifestPolicy: agyFullAccessPolicy,
+      access: agyFullAccess,
       createSessionService: repository => new SessionService(new SessionRepository(repository.store)),
       allowProcessFreeSuccessForTest: true
     });
@@ -537,11 +468,7 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
       expect(input.sessionService!.requireContinuable(gatewaySessionId!)).toMatchObject({
         provider: "agy",
         nativeConversationId: "captured-agy-conversation",
-        executionAccessProfile: {
-          sideEffect: "external_write",
-          nativePermissions: "full_access",
-          writableRoots: []
-        }
+        access: "full_access"
       });
     } finally {
       input.fixture.close();
@@ -592,18 +519,15 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
     });
     const job = repository.create({
       jobId: "patch-only-recovery", operationSpec: spec, requestHash: "patch-only-request",
-      payload: { toolName: "claude_request", arguments: args },
+      payload: {
+        toolName: "claude_request",
+        arguments: args,
+        access: "read_only",
+        modelPolicy: "provider_default",
+        requestedModel: null,
+        effort: null
+      },
       locks: canonicalOperationLocks(spec.provider, args, spec.cwdIdentity)
-    });
-    vi.spyOn(repository, "executionEnvelope").mockReturnValue({
-      jobRouteDecisionId: spec.routeDecisionId, payloadId: spec.payloadId, payload: { toolName: "claude_request", arguments: args },
-      locks: canonicalOperationLocks(spec.provider, args, spec.cwdIdentity),
-      routeDecision: {
-        routeDecisionId: spec.routeDecisionId, provider: spec.provider, operationId: spec.operationId, driverId: spec.driverId,
-        revisions: { catalog: spec.catalogRevision, router: spec.routerRevision, policy: spec.policyRevision },
-        executionAccessProfile: policy, contextTransferMode: "task_only",
-        modelPolicy: "provider_default", requestedModel: null, effort: null
-      }
     });
     const worker = new JobWorker(repository, {
       ownerId: "patch-only-recovery-worker", config, runtimeRevisions,
@@ -624,14 +548,13 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
   });
 
   it.each([
-    ["binding manifest drift", "binding_manifest_mismatch", "not-a-manifest", policy, true],
-    ["incomplete legacy fallback row", "legacy_binding_incomplete", undefined, {}, true],
-    ["unavailable verified candidate", "verified_binding_unavailable", undefined, policy, false]
+    ["binding manifest drift", "binding_manifest_mismatch", "not-a-manifest", true],
+    ["incomplete legacy fallback row", "legacy_binding_incomplete", undefined, true],
+    ["unavailable verified candidate", "verified_binding_unavailable", undefined, false]
   ] as const)("marks %s incompatible before any spawn authority", async (
     _label,
     reason,
     contextManifestId,
-    routeProfile,
     verifiedBindingAvailable
   ) => {
     const counters = {
@@ -642,7 +565,9 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
     const input = setup({
       driver: fixtureDriver(execute, counters),
       ...(contextManifestId === undefined ? {} : { contextManifestId }),
-      routeProfile,
+      // A malformed persisted payload (not an object) is what a legacy
+      // fallback row looks like now that binding is folded into the payload.
+      ...(reason === "legacy_binding_incomplete" ? { envelopePayload: "not-a-record" } : {}),
       verifiedBindingAvailable
     });
     try {
@@ -653,7 +578,7 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
 
       expect(result).toMatchObject({
         state: "incompatible",
-        result: { ok: false, code: "incompatible_job_version", details: { reason } }
+        result: { ok: false, code: "capability_drift", details: { reason } }
       });
       expect(result.spawnIntentAt).toBeUndefined();
       expect(authorize).not.toHaveBeenCalled();
@@ -689,7 +614,7 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
         state: "incompatible",
         result: {
           ok: false,
-          code: "incompatible_job_version",
+          code: "capability_drift",
           details: { reason: "legacy_binding_incomplete" }
         }
       });
@@ -735,7 +660,7 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
         state: "incompatible",
         result: {
           ok: false,
-          code: "incompatible_job_version",
+          code: "capability_drift",
           details: { reason: "legacy_binding_incomplete" }
         }
       });
@@ -766,18 +691,12 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
       })),
       normalize: vi.fn(async () => { throw new Error("protocol_incompatible: fixture normalization failed"); })
     };
-    const execute = vi.fn(async (_invocation, sink) => {
-      await sink.emit({
-        kind: "completed",
-        observedAt: "2026-08-10T00:00:00.000Z",
-        payload: { state: "provider_finished" }
-      });
-      return { value: {}, events: [] };
-    });
+    // Nothing persists driver progress events any more; the sink InvocationRuntime
+    // hands the driver is a no-op, so execute() completing is the only signal here.
+    const execute = vi.fn(async () => ({ value: {}, events: [] }));
     const input = setup({
       driver: fixtureDriver(execute, counters),
-      allowProcessFreeSuccessForTest: true,
-      withEventRepository: true
+      allowProcessFreeSuccessForTest: true
     });
     const completion = vi.spyOn(input.repository, "complete");
     try {
@@ -786,9 +705,6 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
 
       expect(result).toMatchObject({ state: "failed", result: { code: "protocol_incompatible" } });
       expect(completion).not.toHaveBeenCalled();
-      const events = input.eventRepository?.list({ jobId: input.job.jobId, limit: 10 }).events ?? [];
-      expect(events).toEqual([expect.objectContaining({ kind: "completed", payload: { state: "failed" } })]);
-      expect(events.some(event => event.payload.state === "provider_finished")).toBe(false);
       expect(execute).toHaveBeenCalledTimes(1);
       expect(counters.normalize).toHaveBeenCalledTimes(1);
     } finally {
@@ -899,8 +815,7 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
       provider: "codex",
       jobId: "fork-durable-child",
       args: { prompt: "fork fixture", sessionId: "source-thread" },
-      routeProfile: codexForkPolicy,
-      manifestPolicy: codexForkPolicy,
+      access: codexForkAccess,
       sessionBinding,
       createSessionService: repository => {
         const service = new SessionService(new SessionRepository(repository.store));
@@ -938,13 +853,7 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
         workspaceIdentity: expect.stringMatching(/^sha256:/u),
         contextManifestId: input.job.operationSpec.contextManifestId,
         origin: "gateway_created",
-        executionAccessProfile: {
-          workspaceScope: codexForkPolicy.workspaceScope,
-          memory: codexForkPolicy.memory,
-          sandboxStrength: codexForkPolicy.requiredSandboxStrength,
-          sideEffect: codexForkPolicy.sideEffect,
-          writableRoots: codexForkPolicy.writableRoots
-        }
+        access: "workspace_write"
       });
       expect(counters.prepare).toHaveBeenCalledTimes(1);
       expect(execute).toHaveBeenCalledTimes(1);
@@ -992,8 +901,7 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
       provider: "codex",
       jobId,
       args: { prompt: "fork fixture", sessionId: "source-thread" },
-      routeProfile: codexForkPolicy,
-      manifestPolicy: codexForkPolicy,
+      access: codexForkAccess,
       sessionBinding,
       createSessionService: repository => {
         const service = new SessionService(new SessionRepository(repository.store));
@@ -1062,8 +970,7 @@ describe("DurableInvocationAdapter binding and closure boundaries", () => {
       operationId: "codex.fork_session",
       provider: "codex",
       args: { prompt: "fork fixture", sessionId: "source-thread" },
-      routeProfile: codexForkPolicy,
-      manifestPolicy: codexForkPolicy,
+      access: codexForkAccess,
       sessionBinding,
       sessionService,
       allowProcessFreeSuccessForTest: true

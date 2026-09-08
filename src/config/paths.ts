@@ -38,10 +38,3 @@ export function defaultStateDirectory(env: NodeJS.ProcessEnv = process.env): str
   return join(dataHome, "agent-cli-gateway", "state");
 }
 
-export function defaultStatePath(env: NodeJS.ProcessEnv = process.env): string {
-  return join(defaultStateDirectory(env), "state.sqlite");
-}
-
-export function defaultStateBackupDirectory(env: NodeJS.ProcessEnv = process.env): string {
-  return join(defaultStateDirectory(env), "backups");
-}

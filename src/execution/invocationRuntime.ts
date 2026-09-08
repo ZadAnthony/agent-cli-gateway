@@ -33,9 +33,8 @@ export class InvocationRuntime {
       this.assertDriverBinding(request.bound, request.driver);
       const spec = driverSpecFor(request.bound);
       const invocation = await request.driver.prepare(spec, {
-        policy: request.bound.policy,
-        workspaceIdentity: request.bound.cwd.cwdIdentity,
-        routeDecisionId: request.bound.context.routeDecisionId
+        access: request.bound.access,
+        workspaceIdentity: request.bound.cwd.cwdIdentity
       });
       if (invocation.command.timeoutMs !== request.bound.limits.timeoutMs ||
           invocation.command.maxOutputBytes !== request.bound.limits.maxOutputBytes) {
@@ -104,11 +103,7 @@ function driverSpecFor(bound: BoundInvocationV1): OperationSpec {
     provider: bound.provider,
     driverId: bound.driver.driverId,
     driverRevision: bound.driver.driverRevision,
-    catalogRevision: bound.context.catalogRevision,
-    routerRevision: bound.context.routerRevision,
-    routeDecisionId: bound.context.routeDecisionId,
     contextManifestId: bound.context.contextManifestId,
-    policyRevision: bound.context.policyRevision,
     executionConfigRevision: bound.context.executionConfigRevision,
     executionCwd: bound.cwd.executionCwd,
     cwdIdentity: bound.cwd.cwdIdentity,

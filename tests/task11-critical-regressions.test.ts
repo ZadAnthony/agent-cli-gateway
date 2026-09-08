@@ -2,12 +2,10 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { EventRepository } from "../src/events/repository.js";
-import { JobRepository } from "../src/jobs/repository.js";
 import { SessionRepository } from "../src/sessions/repository.js";
 import { SessionService, type CreatePersistentSessionInput } from "../src/sessions/service.js";
 import { StateStore } from "../src/state/store.js";
-import { createFixtureDirectory, openFixtureStateStore } from "../src/state/testing.js";
+import { createFixtureDirectory } from "../src/state/testing.js";
 
 const FINGERPRINT = `sha256:${"f".repeat(64)}`;
 
@@ -22,21 +20,11 @@ function persistentSession(overrides: Partial<CreatePersistentSessionInput> = {}
     requestedModel: null,
     actualModel: null,
     effort: null,
-    executionAccessProfile: {},
-    policyRevision: "policy-v1",
+    access: "workspace_write",
     providerFingerprint: FINGERPRINT,
     origin: "known_native",
     ...overrides
   };
-}
-
-function publicJob(repository: JobRepository, suffix: string) {
-  return repository.create({
-    jobId: `job-${suffix}`,
-    operationSpec: { version: 2, payloadId: `payload-${suffix}` },
-    requestHash: `request-${suffix}`,
-    payload: { fixture: suffix }
-  });
 }
 
 describe("Task 11 critical review regressions", () => {
@@ -68,29 +56,6 @@ describe("Task 11 critical review regressions", () => {
     } finally {
       secondStore.close();
       firstStore.close();
-    }
-  });
-
-  it("never mutates an already published event sequence during text-delta compaction", () => {
-    const fixture = openFixtureStateStore();
-    try {
-      const jobs = new JobRepository(fixture.store);
-      const job = publicJob(jobs, "immutable-cursor");
-      const events = new EventRepository(fixture.store, { maxTextDeltaBytes: 64 });
-      const first = events.append({ jobId: job.jobId, kind: "message_delta", payload: { text: "first" } });
-      expect(events.list({ jobId: job.jobId, afterSequence: 0 })).toMatchObject({
-        events: [{ sequence: first.sequence, payload: { text: "first" } }],
-        nextCursor: null
-      });
-
-      const second = events.append({ jobId: job.jobId, kind: "message_delta", payload: { text: "second" } });
-      expect(second.sequence).toBeGreaterThan(first.sequence);
-      expect(events.list({ jobId: job.jobId, afterSequence: first.sequence })).toMatchObject({
-        events: [{ sequence: second.sequence, payload: { text: "second" } }],
-        nextCursor: null
-      });
-    } finally {
-      fixture.close();
     }
   });
 

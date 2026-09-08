@@ -25,8 +25,7 @@ function continuableSession(
     requestedModel: null,
     actualModel: null,
     effort: null,
-    executionAccessProfile: { sideEffect: "workspace_write" },
-    policyRevision: "policy-task17",
+    access: "workspace_write",
     origin: "gateway_created",
     state: "active",
     createdAt: "2026-09-05T00:00:00.000Z",
@@ -170,16 +169,12 @@ describe("Stable Agent tools", () => {
 
     expect(execute).toHaveBeenCalledWith(expect.objectContaining({
       responseMode: "async",
-      policy: expect.objectContaining({
-        sideEffect: "workspace_write",
-        sideEffectPolicy: "allow_workspace",
-        writableRoots: []
-      }),
+      access: "workspace_write",
       arguments: expect.objectContaining({ cwd: process.cwd(), workingDir: process.cwd() })
     }));
   });
 
-  it("maps explicit Agy full access to its native permission marker and clears prior roots", async () => {
+  it("maps explicit Agy full access straight through as the request's access", async () => {
     const execute = vi.fn(async input => ({
       contractVersion: "1.0" as const,
       requestId: input.requestId,
@@ -199,12 +194,7 @@ describe("Stable Agent tools", () => {
 
     expect(execute).toHaveBeenCalledWith(expect.objectContaining({
       route: { provider: "agy", operationId: "agy.request" },
-      policy: expect.objectContaining({
-        sideEffect: "external_write",
-        sideEffectPolicy: "allow_external",
-        nativePermissions: "full_access",
-        writableRoots: []
-      })
+      access: "full_access"
     }));
   });
 
@@ -241,7 +231,7 @@ describe("Stable Agent tools", () => {
     expect(execute).not.toHaveBeenCalled();
   });
 
-  it("applies the requested access to the normalized side-effect policy", async () => {
+  it("applies the requested access directly to the execution request", async () => {
     const execute = vi.fn(async input => ({
       contractVersion: "1.0" as const,
       requestId: input.requestId,
@@ -265,12 +255,8 @@ describe("Stable Agent tools", () => {
       access: "workspace_write"
     }, { executionService: { execute } as never });
 
-    expect(execute.mock.calls[0]?.[0]).toMatchObject({
-      policy: { sideEffect: "read_only", sideEffectPolicy: "read_only" }
-    });
-    expect(execute.mock.calls[1]?.[0]).toMatchObject({
-      policy: { sideEffect: "workspace_write", sideEffectPolicy: "allow_workspace" }
-    });
+    expect(execute.mock.calls[0]?.[0]).toMatchObject({ access: "read_only" });
+    expect(execute.mock.calls[1]?.[0]).toMatchObject({ access: "workspace_write" });
   });
 
   it("returns canonical validation errors for invalid input", async () => {
@@ -349,13 +335,7 @@ describe("Stable Agent tools", () => {
       modelPolicy: "provider_default",
       requestedModel: "stored-preferred-model",
       effort: "high",
-      executionAccessProfile: {
-        workspaceScope: "workspace_plus",
-        memory: "disabled",
-        sandboxStrength: "provider_policy",
-        sideEffect: "read_only",
-        writableRoots: [process.cwd(), "/tmp/stored-session-root"]
-      }
+      access: "read_only"
     });
 
     await callAgentTool("agent_continue", {
@@ -371,16 +351,7 @@ describe("Stable Agent tools", () => {
       modelPolicy: "provider_default",
       requestedModel: "stored-preferred-model",
       effort: "high",
-      policy: expect.objectContaining({
-        workspaceScope: "workspace_plus",
-        requiredSandboxStrength: "provider_policy",
-        writableRoots: [process.cwd(), "/tmp/stored-session-root"],
-        sideEffect: "read_only",
-        sideEffectPolicy: "read_only",
-        // Stored memory describes the completed invocation. A continuation
-        // selects the provider continuation default for this invocation.
-        memory: "session_only"
-      }),
+      access: "read_only",
       sessionBinding: expect.objectContaining({ gatewaySessionId: session.gatewaySessionId }),
       arguments: expect.objectContaining({ cwd: process.cwd(), workingDir: process.cwd(), sessionId: "stored-thread" })
     }));
@@ -398,13 +369,7 @@ describe("Stable Agent tools", () => {
       job: { jobId: "job-agy-continue", state: "queued" }
     }));
     const session = continuableSession("agy", "agy-conversation", {
-      executionAccessProfile: {
-        workspaceScope: "workspace_plus",
-        sandboxStrength: "provider_policy",
-        sideEffect: "external_write",
-        nativePermissions: "full_access",
-        writableRoots: [process.cwd(), "/tmp/stored-session-root"]
-      }
+      access: "full_access"
     });
     const options = {
       executionService: { execute } as never,
@@ -423,27 +388,11 @@ describe("Stable Agent tools", () => {
       access: "workspace_write"
     }, options);
 
-    const inheritedPolicy = execute.mock.calls[0]?.[0]?.policy;
-    expect(inheritedPolicy).toMatchObject({
-      workspaceScope: "workspace_plus",
-      requiredSandboxStrength: "provider_policy",
-      sideEffect: "external_write",
-      sideEffectPolicy: "allow_external",
-      nativePermissions: "full_access",
-      writableRoots: []
-    });
-    const downgradedPolicy = execute.mock.calls[1]?.[0]?.policy;
-    expect(downgradedPolicy).toMatchObject({
-      workspaceScope: "workspace_plus",
-      requiredSandboxStrength: "provider_policy",
-      sideEffect: "workspace_write",
-      sideEffectPolicy: "allow_workspace",
-      writableRoots: [process.cwd(), "/tmp/stored-session-root"]
-    });
-    expect(downgradedPolicy).not.toHaveProperty("nativePermissions");
+    expect(execute.mock.calls[0]?.[0]?.access).toBe("full_access");
+    expect(execute.mock.calls[1]?.[0]?.access).toBe("workspace_write");
   });
 
-  it("lets explicit Agy full access replace an unrecoverable legacy explicit-path root boundary", async () => {
+  it("lets explicit Agy full access replace a stored non-full access on continuation", async () => {
     const execute = vi.fn(async input => ({
       contractVersion: "1.0" as const,
       requestId: input.requestId,
@@ -454,10 +403,7 @@ describe("Stable Agent tools", () => {
       job: { jobId: "job-agy-legacy-full", state: "queued" }
     }));
     const session = continuableSession("agy", "agy-legacy-conversation", {
-      executionAccessProfile: {
-        workspaceScope: "explicit_paths",
-        sideEffect: "workspace_write"
-      }
+      access: "workspace_write"
     });
 
     await callAgentTool("agent_continue", {
@@ -471,12 +417,7 @@ describe("Stable Agent tools", () => {
     });
 
     expect(execute).toHaveBeenCalledWith(expect.objectContaining({
-      policy: expect.objectContaining({
-        sideEffect: "external_write",
-        sideEffectPolicy: "allow_external",
-        nativePermissions: "full_access",
-        writableRoots: []
-      })
+      access: "full_access"
     }));
   });
 
@@ -494,7 +435,7 @@ describe("Stable Agent tools", () => {
       modelPolicy: "exact",
       requestedModel: "stored-exact-model",
       effort: "high",
-      executionAccessProfile: { sideEffect: "read_only" }
+      access: "read_only"
     });
 
     await callAgentTool("agent_continue", {
@@ -510,7 +451,7 @@ describe("Stable Agent tools", () => {
       modelPolicy: "exact",
       requestedModel: "stored-exact-model",
       effort: "high",
-      policy: expect.objectContaining({ sideEffect: "read_only", sideEffectPolicy: "read_only" })
+      access: "read_only"
     }));
   });
 
@@ -528,13 +469,7 @@ describe("Stable Agent tools", () => {
       modelPolicy: "exact",
       requestedModel: "stored-exact-model",
       effort: "high",
-      executionAccessProfile: {
-        workspaceScope: "workspace_plus",
-        memory: "disabled",
-        sandboxStrength: "provider_policy",
-        sideEffect: "read_only",
-        writableRoots: [process.cwd(), "/tmp/stored-session-root"]
-      }
+      access: "read_only"
     });
     const options = {
       executionService: { execute } as never,
@@ -560,14 +495,7 @@ describe("Stable Agent tools", () => {
     expect(execute.mock.calls[0]?.[0]).toMatchObject({
       modelPolicy: "provider_default",
       effort: "low",
-      policy: {
-        workspaceScope: "workspace_plus",
-        requiredSandboxStrength: "provider_policy",
-        writableRoots: [process.cwd(), "/tmp/stored-session-root"],
-        memory: "session_only",
-        sideEffect: "workspace_write",
-        sideEffectPolicy: "allow_workspace"
-      },
+      access: "workspace_write",
       arguments: { model: "new-preferred-model" }
     });
     expect(execute.mock.calls[0]?.[0]).not.toHaveProperty("requestedModel");
@@ -577,63 +505,7 @@ describe("Stable Agent tools", () => {
       modelPolicy: "exact",
       requestedModel: "stored-exact-model",
       effort: "max",
-      policy: {
-        workspaceScope: "workspace_plus",
-        requiredSandboxStrength: "provider_policy",
-        writableRoots: [process.cwd(), "/tmp/stored-session-root"],
-        sideEffect: "read_only",
-        sideEffectPolicy: "read_only"
-      }
-    });
-  });
-
-  it("falls back from a legacy explicit-path scope that stored no writable roots", async () => {
-    const execute = vi.fn(async input => ({
-      contractVersion: "1.0" as const,
-      requestId: input.requestId,
-      operation: input.publicOperation,
-      provider: "codex" as const,
-      ok: true as const,
-      warnings: [],
-      job: { jobId: "job-legacy-roots", state: "queued" }
-    }));
-    const session = continuableSession("codex", "stored-thread", {
-      executionAccessProfile: {
-        workspaceScope: "explicit_paths",
-        sandboxStrength: "provider_policy",
-        sideEffect: "workspace_write"
-      }
-    });
-    const options = {
-      executionService: { execute } as never,
-      sessionService: { requireContinuable: vi.fn(() => session) } as never
-    };
-
-    // The scope is unusable without its roots, so the turn keeps the requested
-    // access instead of rejecting a continuation the caller cannot repair.
-    await callAgentTool("agent_continue", {
-      prompt: "continue",
-      sessionId: session.gatewaySessionId,
-      cwd: process.cwd()
-    }, options);
-    await callAgentTool("agent_continue", {
-      prompt: "inspect without a write boundary",
-      sessionId: session.gatewaySessionId,
-      cwd: process.cwd(),
       access: "read_only"
-    }, options);
-
-    expect(execute).toHaveBeenCalledTimes(2);
-    expect(execute.mock.calls[0]?.[0]).toMatchObject({
-      policy: {
-        requiredSandboxStrength: "provider_policy",
-        sideEffect: "workspace_write",
-        sideEffectPolicy: "allow_workspace"
-      }
-    });
-    expect(execute.mock.calls[0]?.[0].policy.workspaceScope).not.toBe("explicit_paths");
-    expect(execute.mock.calls[1]?.[0]).toMatchObject({
-      policy: { sideEffect: "read_only", sideEffectPolicy: "read_only" }
     });
   });
 
@@ -646,7 +518,7 @@ describe("Stable Agent tools", () => {
       requestedModel: null,
       actualModel: null,
       effort: null,
-      executionAccessProfile: { sideEffect: "workspace_write" },
+      access: "workspace_write",
       origin: "gateway_created",
       createdAt: "2026-09-05T00:00:00.000Z",
       lastUsedAt: "2026-09-05T00:01:00.000Z"
@@ -715,10 +587,7 @@ describe("Stable Agent tools", () => {
 
   it("publishes a persisted Agy full-access profile as full_access", async () => {
     const session = continuableSession("agy", "agy-conversation", {
-      executionAccessProfile: {
-        sideEffect: "external_write",
-        nativePermissions: "full_access"
-      }
+      access: "full_access"
     });
     const result = await callAgentTool("agent_sessions", { provider: "agy" }, {
       sessionService: { list: vi.fn(() => [session]) } as never,

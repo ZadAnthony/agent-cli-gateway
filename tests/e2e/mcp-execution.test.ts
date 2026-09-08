@@ -13,7 +13,6 @@ import { normalizeGatewayConfig } from "../../src/config/schema.js";
 import { createGatewayServer, type ExecutionBoundProviderSpec } from "../../src/server.js";
 import { registerTools } from "../../src/tools/registerTools.js";
 import type { CompletedProcess, PreparedCommand } from "../../src/types.js";
-import { driverEnforcementMatrix } from "../../src/policy/enforcementMatrix.js";
 import { PROVIDER_ADAPTER_REVISION } from "../../src/jobs/runtimeRevisions.js";
 import type { ProviderDriver } from "../../src/providers/drivers/types.js";
 import { runOwnedProcess } from "../../src/process/runner.js";
@@ -120,10 +119,8 @@ describe("MCP unified execution surface", () => {
           adapterRevision: PROVIDER_ADAPTER_REVISION
         }],
         model: { nativeFallbackControl: "suppressed", actualModelVerification: false },
-        persistenceSuppression: "unknown",
-        access: structuredClone(driverEnforcementMatrix["claude.headless"].descriptor),
+        access: { fullAccess: false },
         sessions: { callerSuppliedId: true, gatewayCreated: true, nativeIdCapture: true, fork: true },
-        ephemeralCrashContainment: "unverified",
         evidence: { descriptorHash: "fixture-descriptor", observedAt: new Date().toISOString() }
       },
       discover: async context => {
@@ -394,10 +391,8 @@ describe("MCP unified execution surface", () => {
           adapterRevision: PROVIDER_ADAPTER_REVISION
         }],
         model: { nativeFallbackControl: "unknown", actualModelVerification: false },
-        persistenceSuppression: "unavailable",
-        access: structuredClone(driverEnforcementMatrix["agy.headless"].descriptor),
+        access: { fullAccess: true },
         sessions: { callerSuppliedId: true, gatewayCreated: false, nativeIdCapture: false, fork: false },
-        ephemeralCrashContainment: "unverified",
         evidence: { descriptorHash: "fixture-agy-descriptor", observedAt: new Date().toISOString() }
       },
       discover: async context => ({
@@ -491,7 +486,9 @@ describe("MCP unified execution surface", () => {
         timeouts: { requestMs: 1_000 },
         output: { maxBytes: 1_024 },
         providers: {
-          claude: { binary }, codex: { binary }, grok: { binary }, agy: { binary }
+          claude: { binary }, codex: { binary }, grok: { binary },
+          // agy defaults to disabled; this test exercises an agy continuation.
+          agy: { binary, enabled: true }
         }
       }),
       discovery: {
@@ -517,13 +514,7 @@ describe("MCP unified execution surface", () => {
         requestedModel: null,
         actualModel: null,
         effort: null,
-        executionAccessProfile: {
-          workspaceScope: "workspace",
-          memory: "native",
-          sandboxStrength: "none",
-          sideEffect: "external_write"
-        },
-        policyRevision: "fixture-policy",
+        access: "full_access",
         providerFingerprint: "fixture-agy-descriptor",
         contextManifestId: "fixture-context",
         origin: "known_native"

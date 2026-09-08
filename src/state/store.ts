@@ -1,24 +1,11 @@
 import { randomUUID } from "node:crypto";
-import {
-  chmodSync, mkdirSync, unlinkSync
-} from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import type { DatabaseSync as DatabaseSyncType, StatementSync } from "node:sqlite";
 
-import {
-  CONTRACT_VERSION,
-  RouteDecisionSchema,
-  type RouteDecision
-} from "../contracts/index.js";
-import {
-  createSanitizedBackupFromDatabase,
-  pruneBackups,
-  validateStateDatabase,
-  type BackupOptions
-} from "./backup.js";
 import { LeaseRepository, type Lease, type LeaseTransaction } from "./leases.js";
-import { migrate, MigrationError, schemaVersion } from "./migrate.js";
+import { CURRENT_SCHEMA_VERSION, SCHEMA_SQL } from "./schema.js";
 
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
 const DEFAULT_BUSY_TIMEOUT_MS = 5_000;
@@ -34,10 +21,9 @@ export type StateStoreErrorCode =
   | "async_transaction"
   | "database_busy"
   | "idempotency_conflict"
-  | "route_binding_incomplete"
-  | "route_binding_mismatch"
   | "invalid_json"
   | "state_corrupt"
+  | "schema_version_mismatch"
   | "invalid_lease_ttl"
   | "stale_lease"
   | "post_commit_failure"
@@ -54,8 +40,6 @@ export class StateStoreError extends Error {
 export interface StateStoreOpenOptions {
   path: string;
   busyTimeoutMs?: number;
-  backupDirectory?: string;
-  backupCanaries?: readonly string[];
   clock?: () => Date;
 }
 
@@ -65,15 +49,14 @@ export interface CreateJobInput {
   operationSpec: unknown;
   requestHash: string;
   idempotencyKey?: string;
+  payloadId?: string;
   payload?: unknown;
-  createdAt?: string;
 }
 
 export interface JobRecord {
   jobId: string;
   state: string;
   requestHash: string;
-  routeDecisionId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -88,36 +71,7 @@ export interface CreateJobResult extends JobRecord {
   created: boolean;
 }
 
-interface CreateRouteDecisionInput {
-  routeDecisionId: string;
-  requestHash: string;
-  payload: unknown;
-}
-
-export interface RouteDecisionRecord {
-  routeDecisionId: string;
-  requestHash: string;
-  payload: unknown;
-  createdAt: string;
-}
-
-export interface CreateBoundJobInput {
-  requestHash: string;
-  /** The complete durable record of what the Gateway bound for this request. */
-  decision: Omit<RouteDecision, "contractVersion" | "gatewayFallback">;
-  job: Omit<CreateJobInput, "requestHash" | "createdAt"> & {
-    idempotencyKey: string;
-  };
-}
-
-export interface CreateBoundJobResult {
-  decision: RouteDecisionRecord;
-  job: CreateJobResult;
-  replayed: boolean;
-}
-
 export interface StateTransaction extends LeaseTransaction {
-  createBoundJob(input: CreateBoundJobInput): CreateBoundJobResult;
   createIdempotentJob(input: CreateJobInput): CreateJobResult;
   assertLease(lease: Lease): void;
   onCommit(hook: () => void): void;
@@ -126,10 +80,8 @@ export interface StateTransaction extends LeaseTransaction {
 
 /** Internal capability used only by the durable jobs subsystem. */
 export const JOB_STATE_ACCESS = Symbol("agent-cli-gateway.job-state-access");
-/** Internal capability used only by the persistent sessions/events subsystem. */
-export const SESSION_EVENT_STATE_ACCESS = Symbol("agent-cli-gateway.session-event-state-access");
-/** Internal capability used only by bounded policy-denial observability. */
-export const POLICY_DENIAL_STATE_ACCESS = Symbol("agent-cli-gateway.policy-denial-state-access");
+/** Internal capability used only by the persistent sessions subsystem. */
+export const SESSION_STATE_ACCESS = Symbol("agent-cli-gateway.session-state-access");
 /** Read-only WAL access that never reserves the SQLite writer lock. */
 export const STATE_READ_ACCESS = Symbol("agent-cli-gateway.state-read-access");
 
@@ -145,10 +97,6 @@ export interface StateReadAccess {
   nowIso: string;
   nowMs: number;
 }
-
-type InternalCreateJobInput = CreateJobInput & {
-  routeDecisionId?: string;
-};
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 type SqliteValue = string | number | bigint | null | Uint8Array;
@@ -233,21 +181,14 @@ function encodeJsonObject(value: unknown, field: string): string {
   return JSON.stringify(normalized);
 }
 
-function decodeJson(text: unknown, field: string): JsonValue {
+function decodeJsonObject(text: unknown, field: string): Record<string, JsonValue> {
   if (typeof text !== "string") throw new StateStoreError("state_corrupt", `invalid ${field}`);
+  let value: JsonValue;
   try {
-    return toJsonValue(JSON.parse(text));
+    value = toJsonValue(JSON.parse(text));
   } catch (error) {
-    if (error instanceof StateStoreError && error.code === "invalid_json") {
-      throw new StateStoreError("state_corrupt", `invalid ${field}`, { cause: error });
-    }
-    if (error instanceof StateStoreError) throw error;
     throw new StateStoreError("state_corrupt", `invalid ${field}`, { cause: error });
   }
-}
-
-function decodeJsonObject(text: unknown, field: string): Record<string, JsonValue> {
-  const value = decodeJson(text, field);
   if (!value || Array.isArray(value) || typeof value !== "object") {
     throw new StateStoreError("state_corrupt", `${field} must be an object`);
   }
@@ -273,34 +214,9 @@ function canonicalEpoch(value: string, field: string): number {
   return epoch;
 }
 
-const DECISION_INPUT_FIELDS = new Set([
-  "routeDecisionId", "provider", "operationId", "driverId", "modelPolicy", "requestedModel",
-  "actualModel", "effort", "contextTransferMode", "executionAccessProfile", "gatewayPersistence",
-  "sideEffect", "revisions", "nativeFallbackControl", "maturity"
-]);
-
-/**
- * The caller owns the binding; the store owns the contract envelope. Rejecting
- * unknown fields keeps a caller from smuggling a derived field into the record.
- */
-function canonicalRouteDecision(input: CreateBoundJobInput["decision"]): RouteDecision {
-  if (!input || typeof input !== "object" || Object.keys(input).some(key => !DECISION_INPUT_FIELDS.has(key))) {
-    throw new StateStoreError("route_binding_mismatch", "caller supplied an unknown route decision field");
-  }
-  const parsed = RouteDecisionSchema.safeParse({
-    ...input,
-    contractVersion: CONTRACT_VERSION,
-    gatewayFallback: "disabled"
-  });
-  if (!parsed.success) throw new StateStoreError("invalid_json", "invalid canonical route decision");
-  return freezeCopy(parsed.data);
-}
-
 class StateTransactionImpl implements StateTransaction {
-  readonly routeTransactionId = randomUUID();
   readonly routeTransactionNow: string;
   readonly nowMs: number;
-  private readonly createdDecisionIds = new Set<string>();
   private readonly commitHooks: Array<() => void> = [];
   private readonly rollbackHooks: Array<() => void> = [];
   private active = true;
@@ -311,58 +227,18 @@ class StateTransactionImpl implements StateTransaction {
     this.routeTransactionNow = new Date(nowMs).toISOString();
   }
 
-  createBoundJob(input: CreateBoundJobInput): CreateBoundJobResult {
-    this.assertActive();
-    const requestHash = requireInputToken(input.requestHash, "requestHash");
-    const canonicalDecision = canonicalRouteDecision(input.decision);
-    const replay = this.findBoundReplay(input.job.idempotencyKey, requestHash);
-    if (replay) return replay;
-
-    this.#acceptBoundDecision({
-      routeDecisionId: canonicalDecision.routeDecisionId,
-      requestHash,
-      payload: canonicalDecision
-    });
-    const job = this.#insertJob({
-      ...input.job,
-      requestHash,
-      routeDecisionId: canonicalDecision.routeDecisionId
-    });
-    const decision = this.getRouteDecisionRecord(canonicalDecision.routeDecisionId);
-    if (!decision) throw new StateStoreError("state_corrupt", "new decision missing");
-    return { decision, job, replayed: false };
-  }
-
-  #acceptBoundDecision(input: CreateRouteDecisionInput): void {
-    this.assertActive();
-    requireInputToken(input.routeDecisionId, "routeDecisionId");
-    requireInputToken(input.requestHash, "requestHash");
-    this.database.prepare(`
-      INSERT INTO route_decisions(route_decision_id, payload_json, created_at, request_hash)
-      VALUES (?, ?, ?, ?)
-    `).run(
-      input.routeDecisionId, encodeJsonObject(input.payload, "route decision payload"),
-      this.routeTransactionNow, input.requestHash
-    );
-    this.createdDecisionIds.add(input.routeDecisionId);
-  }
-
+  /**
+   * One job, its payload, and its idempotency key commit together. A replayed
+   * key returns the original job only when the request hash still matches.
+   */
   createIdempotentJob(input: CreateJobInput): CreateJobResult {
     this.assertActive();
-    if (Object.hasOwn(input as object, "routeDecisionId")) throw new StateStoreError("route_binding_incomplete");
-    return this.#insertJob(input);
-  }
-
-  #insertJob(input: InternalCreateJobInput): CreateJobResult {
     requireInputToken(input.requestHash, "requestHash");
-    if (input.routeDecisionId && !input.idempotencyKey) throw new StateStoreError("route_binding_incomplete");
     if (input.idempotencyKey) {
+      requireInputToken(input.idempotencyKey, "idempotencyKey");
       const existing = this.findIdempotencyRow(input.idempotencyKey);
       if (existing) {
-        if (existing.request_hash !== input.requestHash ||
-            existing.route_decision_id !== (input.routeDecisionId ?? null)) {
-          throw new StateStoreError("idempotency_conflict");
-        }
+        if (existing.request_hash !== input.requestHash) throw new StateStoreError("idempotency_conflict");
         const job = this.getJobRecord(existing.job_id);
         if (!job) throw new StateStoreError("state_corrupt", "idempotency job missing");
         return { ...job, created: false };
@@ -374,37 +250,32 @@ class StateTransactionImpl implements StateTransaction {
     const state = input.state ?? "queued";
     if (!JOB_STATES.has(state)) throw new StateStoreError("invalid_json", "invalid job state");
     this.database.prepare(`
-      INSERT INTO jobs(
-        job_id, state, operation_spec_json, request_hash, route_decision_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO jobs(job_id, state, operation_spec_json, request_hash, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
     `).run(
       jobId, state, encodeJsonObject(input.operationSpec, "operation spec"), input.requestHash,
-      input.routeDecisionId ?? null, this.routeTransactionNow, this.routeTransactionNow
+      this.routeTransactionNow, this.routeTransactionNow
     );
     if (input.payload !== undefined) {
+      const payloadId = input.payloadId ?? randomUUID();
+      requireInputToken(payloadId, "payloadId");
       this.database.prepare(`
         INSERT INTO job_payloads(payload_id, job_id, payload_json, created_at)
         VALUES (?, ?, ?, ?)
-      `).run(randomUUID(), jobId, encodeJson(input.payload), this.routeTransactionNow);
+      `).run(payloadId, jobId, encodeJson(input.payload), this.routeTransactionNow);
     }
     if (input.idempotencyKey) {
-      requireInputToken(input.idempotencyKey, "idempotencyKey");
       const retainUntilMs = this.nowMs + IDEMPOTENCY_RETENTION_MS;
       if (!Number.isSafeInteger(retainUntilMs)) {
         throw new StateStoreError("state_corrupt", "invalid idempotency retention");
       }
       this.database.prepare(`
-        INSERT INTO idempotency_keys(
-          key, request_hash, job_id, route_decision_id, created_at_ms, retain_until_ms
-        ) VALUES (?, ?, ?, ?, ?, ?)
-      `).run(
-        input.idempotencyKey, input.requestHash, jobId, input.routeDecisionId ?? null,
-        this.nowMs, retainUntilMs
-      );
+        INSERT INTO idempotency_keys(key, request_hash, job_id, created_at_ms, retain_until_ms)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(input.idempotencyKey, input.requestHash, jobId, this.nowMs, retainUntilMs);
     }
     return {
       jobId, state, requestHash: input.requestHash,
-      ...(input.routeDecisionId ? { routeDecisionId: input.routeDecisionId } : {}),
       createdAt: this.routeTransactionNow, updatedAt: this.routeTransactionNow, created: true
     };
   }
@@ -419,9 +290,8 @@ class StateTransactionImpl implements StateTransaction {
       | undefined;
     if (!row) {
       this.database.prepare(`
-        INSERT INTO leases(name, owner, fence, expires_at, updated_at, expires_at_ms, updated_at_ms)
-        VALUES (?, ?, 1, ?, ?, ?, ?)
-      `).run(name, owner, new Date(expiresAtMs).toISOString(), this.routeTransactionNow, expiresAtMs, this.nowMs);
+        INSERT INTO leases(name, owner, fence, expires_at_ms, updated_at_ms) VALUES (?, ?, 1, ?, ?)
+      `).run(name, owner, expiresAtMs, this.nowMs);
       return { name, owner, fence: 1, expiresAtMs };
     }
     if (!Number.isInteger(row.expires_at_ms)) throw new StateStoreError("state_corrupt", "invalid lease expiry");
@@ -432,11 +302,9 @@ class StateTransactionImpl implements StateTransaction {
     const fence = Number(row.fence) + 1;
     if (!Number.isSafeInteger(fence)) throw new StateStoreError("state_corrupt", "lease fence overflow");
     const updated = changes(this.database.prepare(`
-      UPDATE leases
-      SET owner = ?, fence = ?, expires_at = ?, updated_at = ?, expires_at_ms = ?, updated_at_ms = ?
+      UPDATE leases SET owner = ?, fence = ?, expires_at_ms = ?, updated_at_ms = ?
       WHERE name = ? AND owner = ? AND fence = ? AND expires_at_ms = ? AND expires_at_ms <= ?
-    `), owner, fence, new Date(expiresAtMs).toISOString(), this.routeTransactionNow, expiresAtMs, this.nowMs,
-      name, row.owner, row.fence, previousExpiryMs, this.nowMs);
+    `), owner, fence, expiresAtMs, this.nowMs, name, row.owner, row.fence, previousExpiryMs, this.nowMs);
     return updated === 1 ? { name, owner, fence, expiresAtMs } : undefined;
   }
 
@@ -444,10 +312,9 @@ class StateTransactionImpl implements StateTransaction {
     this.assertActive();
     const expiresAtMs = this.leaseExpiry(ttlMs);
     const updated = changes(this.database.prepare(`
-      UPDATE leases SET expires_at = ?, updated_at = ?, expires_at_ms = ?, updated_at_ms = ?
+      UPDATE leases SET expires_at_ms = ?, updated_at_ms = ?
       WHERE name = ? AND owner = ? AND fence = ? AND expires_at_ms = ? AND expires_at_ms > ?
-    `), new Date(expiresAtMs).toISOString(), this.routeTransactionNow, expiresAtMs, this.nowMs,
-      lease.name, lease.owner, lease.fence, lease.expiresAtMs, this.nowMs);
+    `), expiresAtMs, this.nowMs, lease.name, lease.owner, lease.fence, lease.expiresAtMs, this.nowMs);
     return updated === 1 ? { ...lease, expiresAtMs } : undefined;
   }
 
@@ -476,11 +343,6 @@ class StateTransactionImpl implements StateTransaction {
     this.rollbackHooks.push(hook);
   }
 
-  validateCommit(): void {
-    this.assertActive();
-    for (const decisionId of this.createdDecisionIds) this.validatePersistedBinding(decisionId);
-  }
-
   finish(): void { this.active = false; }
 
   runCommitHooks(): void {
@@ -491,98 +353,32 @@ class StateTransactionImpl implements StateTransaction {
     for (const hook of this.rollbackHooks) hook();
   }
 
-  private findBoundReplay(key: string, requestHash: string): CreateBoundJobResult | undefined {
-    requireInputToken(key, "idempotencyKey");
-    const row = this.findIdempotencyRow(key);
-    if (!row) return undefined;
-    if (row.request_hash !== requestHash || !row.route_decision_id) throw new StateStoreError("idempotency_conflict");
-    const decision = this.getRouteDecisionRecord(row.route_decision_id);
-    const job = this.getJobRecord(row.job_id);
-    if (!decision || !job || job.routeDecisionId !== decision.routeDecisionId ||
-        decision.requestHash !== requestHash || job.requestHash !== requestHash) {
-      throw new StateStoreError("state_corrupt", "idempotency pair mismatch");
-    }
-    return { decision, job: { ...job, created: false }, replayed: true };
-  }
-
-  private findIdempotencyRow(key: string): {
-    request_hash: string; job_id: string; route_decision_id: string | null;
-  } | undefined {
-    const row = this.database.prepare(`
-      SELECT request_hash, job_id, route_decision_id FROM idempotency_keys WHERE key = ?
-    `).get(key) as { request_hash: string; job_id: string; route_decision_id: string | null } | undefined;
+  private findIdempotencyRow(key: string): { request_hash: string; job_id: string } | undefined {
+    const row = this.database.prepare(
+      "SELECT request_hash, job_id FROM idempotency_keys WHERE key = ?"
+    ).get(key) as { request_hash: string; job_id: string } | undefined;
     if (!row) return undefined;
     requireToken(row.request_hash, "idempotency requestHash");
     requireToken(row.job_id, "idempotency jobId");
-    if (row.route_decision_id !== null) requireToken(row.route_decision_id, "idempotency routeDecisionId");
     return row;
   }
 
-  private getRouteDecisionRecord(routeDecisionId: string): RouteDecisionRecord | undefined {
+  getJobRecord(jobId: string): JobRecord | undefined {
     const row = this.database.prepare(`
-      SELECT route_decision_id, request_hash, payload_json, created_at
-      FROM route_decisions WHERE route_decision_id = ?
-    `).get(routeDecisionId) as Record<string, unknown> | undefined;
-    if (!row) return undefined;
-    const payload = decodeJsonObject(row.payload_json, "route decision payload");
-    const decision = RouteDecisionSchema.safeParse(payload);
-    if (!decision.success || decision.data.routeDecisionId !== row.route_decision_id) {
-      throw new StateStoreError("state_corrupt", "invalid persisted route decision");
-    }
-    return freezeCopy({
-      routeDecisionId: requireToken(row.route_decision_id, "routeDecisionId"),
-      requestHash: requireToken(row.request_hash, "requestHash"),
-      payload: decision.data,
-      createdAt: new Date(canonicalEpoch(requireToken(row.created_at, "decision createdAt"), "decision createdAt")).toISOString()
-    });
-  }
-
-  private getJobRecord(jobId: string): JobRecord | undefined {
-    const row = this.database.prepare(`
-      SELECT job_id, state, request_hash, route_decision_id, created_at, updated_at, operation_spec_json
+      SELECT job_id, state, request_hash, created_at, updated_at, operation_spec_json
       FROM jobs WHERE job_id = ?
     `).get(jobId) as Record<string, unknown> | undefined;
     if (!row) return undefined;
     decodeJsonObject(row.operation_spec_json, "operation spec");
-    const routeDecisionId = row.route_decision_id === null ? undefined : requireToken(row.route_decision_id, "routeDecisionId");
     const state = requireToken(row.state, "job state");
     if (!JOB_STATES.has(state)) throw new StateStoreError("state_corrupt", "unknown job state");
     return freezeCopy({
       jobId: requireToken(row.job_id, "jobId"),
       state,
       requestHash: requireToken(row.request_hash, "requestHash"),
-      ...(routeDecisionId ? { routeDecisionId } : {}),
       createdAt: new Date(canonicalEpoch(requireToken(row.created_at, "job createdAt"), "job createdAt")).toISOString(),
       updatedAt: new Date(canonicalEpoch(requireToken(row.updated_at, "job updatedAt"), "job updatedAt")).toISOString()
     });
-  }
-
-  /**
-   * A bound job is one durable triple: decision, job and idempotency key must
-   * all name each other and share the request hash, or the commit is rejected.
-   */
-  private validatePersistedBinding(routeDecisionId: string): void {
-    const row = this.database.prepare(`
-      SELECT d.request_hash AS decision_request, j.request_hash AS job_request, i.request_hash AS idem_request,
-             j.job_id, i.job_id AS idem_job, i.route_decision_id AS idem_decision, i.retain_until_ms, i.created_at_ms
-      FROM route_decisions d
-      JOIN jobs j ON j.route_decision_id = d.route_decision_id
-      JOIN idempotency_keys i ON i.job_id = j.job_id
-      WHERE d.route_decision_id = ?
-    `).get(routeDecisionId) as Record<string, unknown> | undefined;
-    if (!row) throw new StateStoreError("route_binding_incomplete");
-    if (typeof row.created_at_ms !== "number" || !Number.isInteger(row.created_at_ms) ||
-        typeof row.retain_until_ms !== "number" || !Number.isInteger(row.retain_until_ms) ||
-        row.retain_until_ms < row.created_at_ms + IDEMPOTENCY_RETENTION_MS) {
-      throw new StateStoreError("state_corrupt", "malformed idempotency retention");
-    }
-    const hashes = [row.decision_request, row.job_request, row.idem_request];
-    if (hashes.some(value => typeof value !== "string")) {
-      throw new StateStoreError("state_corrupt", "malformed binding identity");
-    }
-    if (new Set(hashes).size !== 1 || row.job_id !== row.idem_job || row.idem_decision !== routeDecisionId) {
-      throw new StateStoreError("route_binding_mismatch");
-    }
   }
 
   private leaseExpiry(ttlMs: number): number {
@@ -601,7 +397,6 @@ class StateTransactionImpl implements StateTransaction {
 
 function publicTransactionFacade(transaction: StateTransactionImpl): StateTransaction {
   return Object.freeze(Object.assign(Object.create(null) as StateTransaction, {
-    createBoundJob: (input: CreateBoundJobInput) => transaction.createBoundJob(input),
     createIdempotentJob: (input: CreateJobInput) => transaction.createIdempotentJob(input),
     acquireLease: (name: string, owner: string, ttlMs: number) => transaction.acquireLease(name, owner, ttlMs),
     renewLease: (lease: Lease, ttlMs: number) => transaction.renewLease(lease, ttlMs),
@@ -610,6 +405,11 @@ function publicTransactionFacade(transaction: StateTransactionImpl): StateTransa
     onCommit: (hook: () => void) => transaction.onCommit(hook),
     onRollback: (hook: () => void) => transaction.onRollback(hook)
   }));
+}
+
+function userVersion(database: DatabaseSyncType): number {
+  const row = database.prepare("PRAGMA user_version").get() as { user_version: number };
+  return Number(row.user_version);
 }
 
 export class StateStore {
@@ -625,6 +425,11 @@ export class StateStore {
     this.leases = new LeaseRepository(this);
   }
 
+  /**
+   * Opens the versioned state file, creating its schema on first use. A file
+   * carrying another schema version belongs to a different Gateway release and
+   * is refused rather than migrated.
+   */
   static open(options: StateStoreOpenOptions): StateStore {
     const busyTimeoutMs = options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS;
     if (!Number.isInteger(busyTimeoutMs) || busyTimeoutMs <= 0 || busyTimeoutMs > 60_000) {
@@ -639,7 +444,6 @@ export class StateStore {
       const clock = options.clock ?? (() => new Date());
       const now = clock();
       if (!(now instanceof Date) || !Number.isFinite(now.getTime())) throw new StateStoreError("state_corrupt", "invalid store clock");
-      const backupDirectory = resolve(options.backupDirectory ?? join(parent, "backups"));
       chmodSync(databasePath, 0o600);
       database.exec(`
         PRAGMA foreign_keys = ON;
@@ -647,14 +451,25 @@ export class StateStore {
         PRAGMA secure_delete = ON;
         PRAGMA journal_mode = WAL;
       `);
-      migrate(database, now.toISOString(), {
-        beforeApply: currentVersion => createSanitizedBackupFromDatabase(
-          database, currentVersion, backupDirectory, { now, canaries: options.backupCanaries }
-        ),
-        afterApply: backupPath => unlinkSync(backupPath),
-        validateState: version => validateStateDatabase(database, version)
-      });
-      pruneBackups(backupDirectory, now);
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const version = userVersion(database);
+        if (version === 0) {
+          const tables = database.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'table'").get() as { n: number };
+          if (Number(tables.n) !== 0) throw new StateStoreError("schema_version_mismatch", `${databasePath} is not a Gateway state file`);
+          database.exec(SCHEMA_SQL);
+          database.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION}`);
+        } else if (version !== CURRENT_SCHEMA_VERSION) {
+          throw new StateStoreError(
+            "schema_version_mismatch",
+            `${databasePath} has schema version ${version}; this Gateway expects ${CURRENT_SCHEMA_VERSION}`
+          );
+        }
+        database.exec("COMMIT");
+      } catch (error) {
+        try { database.exec("ROLLBACK"); } catch { /* keep the initialization error */ }
+        throw error;
+      }
       return new StateStore(database, clock, databasePath);
     } catch (error) {
       try { database.close(); } catch { /* retain the original initialization error */ }
@@ -671,7 +486,7 @@ export class StateStore {
 
   schemaVersion(): number {
     this.assertOpen();
-    return schemaVersion(this.database);
+    return userVersion(this.database);
   }
 
   transaction<T>(callback: (transaction: StateTransaction) => T): T {
@@ -687,16 +502,7 @@ export class StateStore {
     }));
   }
 
-  [SESSION_EVENT_STATE_ACCESS]<T>(callback: (access: JobStateAccess) => T): T {
-    return this.runTransaction(transaction => callback({
-      database: this.database,
-      transaction: publicTransactionFacade(transaction),
-      nowIso: transaction.routeTransactionNow,
-      nowMs: transaction.nowMs
-    }));
-  }
-
-  [POLICY_DENIAL_STATE_ACCESS]<T>(callback: (access: JobStateAccess) => T): T {
+  [SESSION_STATE_ACCESS]<T>(callback: (access: JobStateAccess) => T): T {
     return this.runTransaction(transaction => callback({
       database: this.database,
       transaction: publicTransactionFacade(transaction),
@@ -727,7 +533,6 @@ export class StateStore {
       transaction = new StateTransactionImpl(this.database, this.trustedNowMs());
       result = callback(transaction);
       if (isPromiseLike(result)) throw new StateStoreError("async_transaction");
-      transaction.validateCommit();
       this.database.exec("COMMIT");
       committed = true;
       transaction.finish();
@@ -754,12 +559,7 @@ export class StateStore {
 
   getJob(jobId: string): JobRecord | undefined {
     this.assertOpen();
-    return this.runTransaction(transaction => transaction["getJobRecord"](jobId));
-  }
-
-  getRouteDecision(routeDecisionId: string): RouteDecisionRecord | undefined {
-    this.assertOpen();
-    return this.runTransaction(transaction => transaction["getRouteDecisionRecord"](routeDecisionId));
+    return this.runTransaction(transaction => transaction.getJobRecord(jobId));
   }
 
   checkpointTruncate(): WalCheckpointResult {
@@ -777,17 +577,6 @@ export class StateStore {
       if (!Number.isInteger(value) || value < 0) throw new StateStoreError("state_corrupt", "invalid checkpoint result");
     }
     return { busy: row.busy, logFrames: row.log, checkpointedFrames: row.checkpointed };
-  }
-
-  createSanitizedBackup(directory: string, options: BackupOptions = {}): string {
-    this.assertOpen();
-    return this.transaction(transaction => {
-      const path = createSanitizedBackupFromDatabase(this.database, schemaVersion(this.database), directory, options);
-      transaction.onRollback(() => {
-        try { unlinkSync(path); } catch { /* rejected backup cleanup is best effort */ }
-      });
-      return path;
-    });
   }
 
   close(): void {
@@ -815,5 +604,3 @@ export class StateStore {
     if (this.closed) throw new StateStoreError("store_closed");
   }
 }
-
-export { MigrationError };

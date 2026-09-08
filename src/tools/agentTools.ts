@@ -13,8 +13,7 @@ import {
 } from "../execution/service.js";
 import { sanitizeOutputReferences } from "../execution/resultProjection.js";
 import type { DurableJobRecord } from "../jobs/types.js";
-import { hostPrivilegePolicyPatch, type HostPrivilegedRouting } from "../policy/evaluate.js";
-import { normalizeExecutionPolicy } from "../policy/normalize.js";
+import { DEFAULT_ACCESS, type Access } from "../policy/access.js";
 import { knownSecrets } from "../security/redact.js";
 import type { PersistentSession, SessionService } from "../sessions/service.js";
 import { nativeResumeForSession, nativeResumeSchema } from "../sessions/nativeResume.js";
@@ -205,7 +204,7 @@ const publicSessionSchema = {
     requestedModel: { anyOf: [{ type: "string" }, { type: "null" }] },
     actualModel: { anyOf: [{ type: "string" }, { type: "null" }] },
     effort: { anyOf: [{ type: "string" }, { type: "null" }] },
-    access: { type: "string", enum: ["read_only", "workspace_write", "external_write", "full_access"] },
+    access: { type: "string", enum: ["read_only", "workspace_write", "full_access"] },
     origin: { type: "string" }, createdAt: { type: "string" }, lastUsedAt: { type: "string" }, closedAt: { type: "string" }
   },
   required: ["gatewaySessionId", "provider", "state", "nativeIdentityVerified", "createdAt", "lastUsedAt"],
@@ -330,7 +329,6 @@ export interface AgentToolOptions {
   jobRepository?: AgentJobHistoryRepository;
   resolveJobRepository?: () => AgentJobHistoryRepository | undefined;
   requestId?: () => string;
-  hostPrivilegedRouting?: HostPrivilegedRouting;
 }
 
 /** Minimal read seam: runtime owns durable job storage and its session index. */
@@ -450,9 +448,6 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 function publicSession(session: PersistentSession, jobs?: AgentJobHistoryRepository): Record<string, unknown> {
   const nativeResume = jobs ? nativeResumeForSession(session, jobs) : undefined;
-  const access = session.executionAccessProfile.nativePermissions === "full_access"
-    ? "full_access"
-    : session.executionAccessProfile.sideEffect;
   return {
     gatewaySessionId: session.gatewaySessionId,
     provider: session.provider,
@@ -463,7 +458,7 @@ function publicSession(session: PersistentSession, jobs?: AgentJobHistoryReposit
     requestedModel: session.requestedModel,
     actualModel: session.actualModel,
     effort: session.effort,
-    ...(access ? { access } : {}),
+    access: session.access,
     origin: session.origin,
     createdAt: session.createdAt,
     lastUsedAt: session.lastUsedAt,
@@ -608,43 +603,9 @@ function continuationCwd(
   throw new Error("This session has no recoverable working directory. Pass its original cwd to continue it.");
 }
 
-type RequestedAccess = "read_only" | "workspace_write" | "external_write" | "full_access";
-type ExplicitAccess = Exclude<RequestedAccess, "external_write">;
-
-function accessPolicyPatch(access: RequestedAccess): Record<string, unknown> {
-  if (access === "read_only") return { sideEffect: "read_only", sideEffectPolicy: "read_only" };
-  if (access === "external_write") return { sideEffect: "external_write", sideEffectPolicy: "allow_external" };
-  if (access === "full_access") {
-    // Full access makes no per-root containment promise, even when a prior
-    // session recorded writable roots for a more constrained turn.
-    return {
-      sideEffect: "external_write",
-      sideEffectPolicy: "allow_external",
-      nativePermissions: "full_access",
-      writableRoots: []
-    };
-  }
-  return {
-    sideEffect: "workspace_write",
-    sideEffectPolicy: "allow_workspace"
-  };
-}
-
-/** Explicit ordinary access removes a stored/native bypass marker for this turn. */
-function applyAccessPolicyPatch(
-  callerPolicy: Record<string, unknown>,
-  access: RequestedAccess
-): Record<string, unknown> {
-  const { nativePermissions: _discardNativePermissions, ...withoutNativePermissions } = callerPolicy;
-  return { ...withoutNativePermissions, ...accessPolicyPatch(access) };
-}
-
 /** This turn's access: what the caller asked for, else what the session ran under. */
-function requestedAccess(
-  access: ExplicitAccess | undefined,
-  inheritedAccess?: RequestedAccess
-): RequestedAccess {
-  return access ?? inheritedAccess ?? "workspace_write";
+function requestedAccess(access: Access | undefined, session: PersistentSession | undefined): Access {
+  return access ?? session?.access ?? DEFAULT_ACCESS;
 }
 
 interface ResolvedModel {
@@ -672,14 +633,6 @@ function resolvedModel(
     modelPolicy: "provider_default",
     ...(requestedModel ? { requestedModel } : {})
   };
-}
-
-function inheritedAccess(session: PersistentSession | undefined): RequestedAccess | undefined {
-  if (session?.executionAccessProfile.nativePermissions === "full_access") return "full_access";
-  const sideEffect = session?.executionAccessProfile.sideEffect;
-  return sideEffect === "read_only" || sideEffect === "workspace_write" || sideEffect === "external_write"
-    ? sideEffect
-    : undefined;
 }
 
 export async function callAgentTool(
@@ -784,29 +737,7 @@ export async function callAgentTool(
   const model = resolvedModel(parsed.data, continuationSession);
   const effort = parsed.data.effort ?? continuationSession?.effort ?? undefined;
   try {
-    const policyProvider = provider ?? (name === "agent_continue" ? "claude" : "codex");
-    const storedAccess = continuationSession?.executionAccessProfile;
-    // An explicit-paths scope is only usable when its roots were stored with
-    // it; otherwise this turn falls back to the requested access scope.
-    const storedRoots = storedAccess?.writableRoots;
-    const storedScope = storedAccess?.workspaceScope === "explicit_paths" && !storedRoots
-      ? undefined
-      : storedAccess?.workspaceScope;
-    const callerPolicy: Record<string, unknown> = {
-      ...(storedScope ? { workspaceScope: storedScope } : {}),
-      ...(storedAccess?.sandboxStrength ? { requiredSandboxStrength: storedAccess.sandboxStrength } : {}),
-      ...(storedRoots ? { writableRoots: [...storedRoots] } : {})
-    };
-    const access = requestedAccess(parsed.data.access, inheritedAccess(continuationSession));
-    const policy = normalizeExecutionPolicy({
-      ...applyAccessPolicyPatch(callerPolicy, access),
-      continuationIntent: name !== "agent_run",
-      gatewayPersistenceMode: parsed.data.responseMode === "async"
-        ? (callerPolicy.gatewayPersistenceMode ?? "durable") as "auto" | "ephemeral" | "durable"
-        : (callerPolicy.gatewayPersistenceMode ?? "auto") as "auto" | "ephemeral" | "durable",
-      requiresDurablePersistence: parsed.data.responseMode === "async",
-      ...hostPrivilegePolicyPatch(policyProvider, options.hostPrivilegedRouting ?? "disabled", undefined)
-    }, { provider: policyProvider, continuation: name !== "agent_run" });
+    const access = requestedAccess(parsed.data.access, continuationSession);
 
     // Every dispatch names its provider: one-shot from the caller, continuation
     // from the session's own binding.
@@ -834,9 +765,8 @@ export async function callAgentTool(
         ...(provider === "codex" && effectiveCwd ? { workingDir: effectiveCwd } : {}),
         ...sessionArguments
       },
-      policy,
+      access,
       modelPolicy: model.modelPolicy,
-      contextTransferMode: policy.context.mode === "auto" ? "task_only" : policy.context.mode,
       ...(sessionBinding ? { sessionBinding } : {}),
       ...(model.requestedModel ? { requestedModel: model.requestedModel } : {}),
       ...(effort ? { effort } : {}),
@@ -844,6 +774,6 @@ export async function callAgentTool(
     };
     return result(await service.execute(execution), options);
   } catch {
-    return validationError(name, requestId, "Agent policy or execution input is invalid.");
+    return validationError(name, requestId, "Agent execution input is invalid.");
   }
 }

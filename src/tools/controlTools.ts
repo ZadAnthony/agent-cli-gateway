@@ -18,8 +18,6 @@ export interface GatewayStatus {
   revisions: {
     discovery: string;
     capability: string;
-    router: string;
-    policy: string;
   };
   diagnostics?: Record<string, unknown>;
 }
@@ -58,10 +56,8 @@ const valueSchemas: Record<ControlToolName, Record<string, unknown>> = {
     stateStore: { type: "string", minLength: 1 },
     revisions: strictObject({
       discovery: { type: "string", minLength: 1 },
-      capability: { type: "string", minLength: 1 },
-      router: { type: "string", minLength: 1 },
-      policy: { type: "string", minLength: 1 }
-    }, ["discovery", "capability", "router", "policy"]),
+      capability: { type: "string", minLength: 1 }
+    }, ["discovery", "capability"]),
     diagnostics: strictObject({
       ready: { type: "boolean" },
       eligibleProviders: { type: "array", items: providerIdJsonSchema },
@@ -78,11 +74,10 @@ const valueSchemas: Record<ControlToolName, Record<string, unknown>> = {
           type: "string",
           enum: ["refresh_deadline_exceeded", "catalog_publication_failed", "discovery_probe_failed"]
         }
-      }, ["code", "reason"]),
-      matrixRevision: { type: "string", minLength: 1 }
+      }, ["code", "reason"])
     }, [
       "ready", "eligibleProviders", "verifiedExecutionDriverCount", "verifiedExecutionProviders",
-      "availability", "matrixRevision"
+      "availability"
     ])
   }, ["version", "transport", "stateStore", "revisions"])
 };

@@ -2,10 +2,7 @@ import { spawn } from "node:child_process";
 import { dirname, extname } from "node:path";
 
 import { defaultGatewayConfig, type NormalizedGatewayConfig } from "../config/schema.js";
-import {
-  computeJobPolicyRevision,
-  createInternalWorkerBootstrapEnv
-} from "./bootstrap.js";
+import { createInternalWorkerBootstrapEnv } from "./bootstrap.js";
 import { JobRepository } from "./repository.js";
 import type { DurableJobRecord, JobCrashInjector, JobLeaseClaim, WorkerSpawner, WorkerSpawnRequest } from "./types.js";
 import { buildChildEnv } from "../process/env.js";
@@ -30,7 +27,6 @@ export class JobDispatcher {
   private readonly intervalMs: number;
   private readonly maxPerScan: number;
   private readonly config: NormalizedGatewayConfig;
-  private readonly policyRevision: string;
   private inFlightScan: Promise<void> | undefined;
   private tail: Promise<void> = Promise.resolve();
   private stopVersion = 0;
@@ -44,7 +40,6 @@ export class JobDispatcher {
     this.intervalMs = options.intervalMs ?? 1_000;
     this.maxPerScan = options.maxPerScan ?? 32;
     this.config = options.config ?? defaultGatewayConfig();
-    this.policyRevision = computeJobPolicyRevision(this.config);
     if (!Number.isInteger(this.intervalMs) || this.intervalMs <= 0 ||
         !Number.isInteger(this.maxPerScan) || this.maxPerScan <= 0 || this.maxPerScan > 1_000) {
       throw new RangeError("invalid dispatcher bounds");
@@ -144,11 +139,7 @@ export class JobDispatcher {
       fence: claim.fence,
       detached: true,
       argv: ["internal-job-worker", "--job-id", claim.jobId, "--fence", String(claim.fence)],
-      env: createInternalWorkerBootstrapEnv(
-        this.config,
-        this.policyRevision,
-        this.repository.store.databasePath
-      )
+      env: createInternalWorkerBootstrapEnv(this.config, this.repository.store.databasePath)
     };
     try {
       await this.spawnWorker(request);
