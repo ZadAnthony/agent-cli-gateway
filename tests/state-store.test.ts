@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
 import { createRequire } from "node:module";
+import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
@@ -41,6 +42,29 @@ describe("StateStore", () => {
         .toThrowError(expect.objectContaining({ code: "schema_version_mismatch" }));
     } finally {
       try { fixture.close(); } catch { /* already closed above */ }
+    }
+  });
+
+  it("refuses a pre-versioned state file that has tables but no user_version", () => {
+    // 0.4.x 的 state.sqlite 用 schema_migrations 表记录版本，user_version 为 0；
+    // 0.5.0 只能把它当作别的安装的文件拒绝，绝不能当作空文件建 schema。
+    const fixture = openFixtureStateStore();
+    try {
+      const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+      const legacyPath = join(fixture.directory, "legacy-state.sqlite");
+      const database = new DatabaseSync(legacyPath);
+      database.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)");
+      database.exec("INSERT INTO schema_migrations (version) VALUES (11)");
+      database.close();
+
+      expect(() => StateStore.open({ path: legacyPath }))
+        .toThrowError(expect.objectContaining({ code: "schema_version_mismatch" }));
+      const inspect = new DatabaseSync(legacyPath, { readOnly: true });
+      const tables = inspect.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as { name: string }[];
+      inspect.close();
+      expect(tables.map(row => row.name)).toEqual(["schema_migrations"]);
+    } finally {
+      fixture.close();
     }
   });
 

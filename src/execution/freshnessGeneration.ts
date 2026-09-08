@@ -147,12 +147,48 @@ export class DiscoveryGenerationOwner {
     // A refresh is shared provider work, not an extension of whichever caller
     // first observed drift. Each caller races its own deadline while waiting,
     // so an already-expiring caller cannot shorten or cancel the shared work.
-    const promise = this.enqueue(async () => await this.publishCandidate([provider], this.refreshDeadlineAtMs()));
+    //
+    // 探测并发进行：一个 provider 的慢 CLI 不能让另一个 provider 的首个请求排队。
+    // 只有"把新鲜条目合并进当前已发布快照并发布"这一步串行，避免并发发布互相覆盖。
+    const deadlineAtMs = this.refreshDeadlineAtMs();
+    const promise = (async () => {
+      this.assertWithinDeadline(deadlineAtMs);
+      const candidate = await this.options.discovery.previewRefresh({
+        providers: [provider],
+        deadlineMs: this.remainingDeadlineMs(deadlineAtMs)
+      });
+      return await this.enqueue(async () => await this.publishScoped(provider, candidate, deadlineAtMs));
+    })();
     this.providerRefreshes.set(provider, promise);
     void promise.finally(() => {
       if (this.providerRefreshes.get(provider) === promise) this.providerRefreshes.delete(provider);
     }).catch(() => undefined);
     return await promise;
+  }
+
+  /**
+   * Merge one provider's fresh discovery into the generation published right
+   * now, then verify and publish. The published generation, not the cache
+   * snapshot the probe started from, is the authority for every other
+   * provider, so two providers refreshed concurrently keep each other's facts.
+   */
+  private async publishScoped(
+    provider: ProviderId,
+    candidate: DiscoverySnapshot,
+    deadlineAtMs: number
+  ): Promise<DiscoveryDriverGeneration> {
+    this.assertWithinDeadline(deadlineAtMs);
+    const base = this.generation?.snapshot;
+    const assembler = this.options.discovery as unknown as Partial<Pick<DiscoveryManager, "assemble">>;
+    const merged = base && typeof assembler.assemble === "function"
+      ? assembler.assemble({ ...base.providers, [provider]: candidate.providers[provider] })
+      : candidate;
+    const verified = await this.buildGeneration(merged);
+    this.assertWithinDeadline(deadlineAtMs);
+    const snapshot = await this.options.discovery.publish(merged);
+    const generation = Object.freeze({ snapshot, catalog: verified.catalog });
+    this.generation = generation;
+    return generation;
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {

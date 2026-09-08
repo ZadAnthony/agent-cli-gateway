@@ -2,7 +2,7 @@
 
 All notable user-visible changes are recorded here.
 
-## 0.5.0 - 2026-09-07
+## 0.5.0 - 2026-09-08
 
 Breaking for the config file and the state file, not for the published MCP
 tools or the CLI `run` command.
@@ -22,7 +22,9 @@ tools or the CLI `run` command.
   `{"version":2,"providers":{"agy":{"enabled":true}}}`.
 - Made provider discovery lazy and per-provider. The Gateway no longer probes
   every provider at startup; a provider is probed the first time a request
-  names it, or when `doctor` runs. `doctor` now reports each provider's own
+  names it, or when `doctor` runs; concurrent first requests for different
+  providers probe in parallel and merge into one published generation. `doctor`
+  now reports each provider's own
   `live`/`cache`/`unknown` freshness, so one slow or unreachable provider no
   longer forces the whole report onto a stale cached snapshot. Removed the
   `policyDenials` summary from `doctor --json`.

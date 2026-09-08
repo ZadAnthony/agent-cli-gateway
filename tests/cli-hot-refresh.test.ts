@@ -786,6 +786,79 @@ describe("resident provider CLI hot refresh", () => {
     }
   });
 
+  it("probes concurrently requested providers in parallel on a cold start and keeps both fresh", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-hot-refresh-cold-parallel-"));
+    const claudeExecutable = join(directory, "fixture-claude");
+    const codexExecutable = join(directory, "fixture-codex");
+    await writeFixtureCli(claudeExecutable, "A");
+    await writeFixtureCli(codexExecutable, "B");
+    const baseline = await new DiscoveryManager({
+      runner: async command => discoveryResult(command),
+      executables: { claude: claudeExecutable, codex: codexExecutable },
+      enabled: { claude: true, codex: true, grok: false, agy: false },
+      timeoutMs: 1_000
+    }).startup();
+    const fresh = (provider: "claude" | "codex", sha: string): DiscoverySnapshot => {
+      const snapshot = structuredClone(baseline);
+      snapshot.revision = `${provider}-fresh`;
+      const identity = snapshot.providers[provider].binaryIdentity;
+      if (!identity) throw new Error("fixture discovery did not produce a binary identity");
+      snapshot.providers[provider].binaryIdentity = { ...identity, sha256: sha };
+      return snapshot;
+    };
+    let releaseClaude!: () => void;
+    const claudeGate = new Promise<void>(resolve => { releaseClaude = resolve; });
+    let assembled = 0;
+    const discovery = {
+      startup: async () => baseline,
+      observeBinaryIdentity: async () => undefined,
+      previewRefresh: async (options: DiscoveryPreviewOptions = {}) => {
+        if (options.providers?.[0] === "claude") {
+          await claudeGate;
+          return fresh("claude", "c".repeat(64));
+        }
+        return fresh("codex", "d".repeat(64));
+      },
+      assemble: (providers: DiscoverySnapshot["providers"]) => ({
+        revision: `merged-${assembled += 1}`,
+        observedAt: new Date().toISOString(),
+        providers
+      }),
+      publish: async (snapshot: DiscoverySnapshot) => snapshot
+    } as unknown as DiscoveryManager;
+    const config = normalizeGatewayConfig({
+      version: 2,
+      stateBaseDir: join(directory, "state"),
+      timeouts: { healthMs: 1_000, requestMs: 5_000 },
+      providers: {
+        claude: { binary: claudeExecutable },
+        codex: { binary: codexExecutable },
+        grok: { enabled: false },
+        agy: { enabled: false }
+      }
+    });
+    const owner = new DiscoveryGenerationOwner({ discovery, config, resolveDrivers: () => [] });
+    try {
+      const claudeAcquire = owner.acquire(["claude"]);
+      const codexAcquire = owner.acquire(["codex"]);
+      // Codex must not wait behind the still-gated claude probe.
+      const codexGeneration = await Promise.race([
+        codexAcquire,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("codex waited behind claude")), 500))
+      ]);
+      expect(codexGeneration.snapshot.providers.codex.binaryIdentity?.sha256).toBe("d".repeat(64));
+
+      releaseClaude();
+      const claudeGeneration = await claudeAcquire;
+      // The later publication merges into the generation published meanwhile:
+      // neither provider's fresh facts are overwritten by the other's stale copy.
+      expect(claudeGeneration.snapshot.providers.claude.binaryIdentity?.sha256).toBe("c".repeat(64));
+      expect(claudeGeneration.snapshot.providers.codex.binaryIdentity?.sha256).toBe("d".repeat(64));
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("passes the request deadline to force refresh and pre-bind singleflight refreshes", async () => {
     const directory = await mkdtemp(join(tmpdir(), "agent-cli-gateway-hot-refresh-deadline-"));
     const executable = join(directory, "fixture-claude");
