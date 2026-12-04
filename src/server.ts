@@ -254,7 +254,7 @@ function createGatewayServerInternal(
       version: GATEWAY_PACKAGE_VERSION
     },
     {
-      instructions: "Delegate to an installed CLI with agent_run and an explicit provider and cwd. Runs are asynchronous by default: retain jobId, use job_wait (up to 60000 ms per wait), then job_result. Continue with the returned Gateway session id via agent_continue. nativeResume provides direct CLI handoff information. Use timeoutMs for a task's execution budget; a job_wait timeout does not cancel the task.",
+      instructions: "Delegate to an installed CLI with agent_run and an explicit provider and cwd. Runs are asynchronous by default: retain jobId, use job_wait (defaults to 60000 ms, up to 300000 ms per wait), then job_result. Continue with the returned Gateway session id via agent_continue. nativeResume provides direct CLI handoff information. Use timeoutMs for a task's execution budget; a job_wait timeout does not cancel the task.",
       capabilities: {
         tools: {}
       }
@@ -536,6 +536,11 @@ function createGatewayServerInternal(
         });
         sessionService ??= new SessionService(new SessionRepository(stateStore));
         if (!workersCancelled) await jobDispatcher.startupScan();
+        try {
+          jobRepository.pruneTerminalJobs?.();
+        } catch {
+          // Bounded pruning is best-effort startup maintenance; never block startup.
+        }
         if (!workersCancelled) jobDispatcher.start();
         sessionStore.useService(sessionService);
         lifecycleState = "started";

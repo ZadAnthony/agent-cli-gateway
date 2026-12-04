@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
+import Ajv from "ajv";
 import { describe, expect, it, vi } from "vitest";
 
+import { normalizeGatewayConfig } from "../src/config/schema.js";
+import { ExecutionService } from "../src/execution/service.js";
+import { JobRepository } from "../src/jobs/repository.js";
+import { createBuiltInExecutionDriversForTest, extractCompatFailure } from "../src/providers/drivers/builtins.js";
+import { openFixtureStateStore } from "../src/state/testing.js";
 import type { PersistentSession } from "../src/sessions/service.js";
 import { agentTools, callAgentTool, operationFor } from "../src/tools/agentTools.js";
 
@@ -725,5 +731,127 @@ describe("Stable Agent tools", () => {
         prompt: "continue", cwd: process.cwd(), conversation: "verified-native-conversation"
       }
     }));
+  });
+
+  it("extracts bounded secret-redacted failure diagnostics and keeps agent output schema valid", async () => {
+    const secretToken = "super-secret-token-value-12345";
+    const noisyError = [
+      '{"type":"init","session_id":"s1"}',
+      `  Not signed in (token ${secretToken}, Bearer abcdef1234567890, sk-live1234567890). Run grok login. ${"x".repeat(300)}  `
+    ].join("\n");
+
+    const extracted = extractCompatFailure("grok", 1, noisyError, "", "", [secretToken]);
+    expect(extracted.exitCode).toBe(1);
+    expect(extracted.diagnosticSummary.length).toBeLessThanOrEqual(240);
+    expect(extracted.diagnosticSummary).toContain("grok exited with code 1: Not signed in");
+    expect(extracted.diagnosticSummary).toContain("[REDACTED]");
+    expect(extracted.diagnosticSummary).not.toContain(secretToken);
+    expect(extracted.diagnosticSummary).not.toContain("abcdef1234567890");
+    expect(extracted.diagnosticSummary).not.toContain("sk-live1234567890");
+    expect(extracted.diagnosticSummary).not.toContain('"type":"init"');
+
+    const processExecutor = vi.fn(async () => ({
+      exitCode: 2,
+      signal: null,
+      stderr: `Authentication failed using key ${secretToken}`,
+      stdout: "",
+      timedOut: false,
+      cancelled: false,
+      outputOverflow: false,
+      terminationConfirmed: true
+    }));
+    const drivers = createBuiltInExecutionDriversForTest({
+      config: normalizeGatewayConfig({ version: 2 }),
+      currentDiscovery: () => undefined
+    }, { processExecutor });
+    const claude = drivers.find(driver => driver.descriptor.provider === "claude")!;
+    const invocation = await claude.prepare({
+      contractVersion: "1.0",
+      stateSchemaVersion: 12,
+      version: 2,
+      gatewayPackageVersion: "fixture",
+      workerPackageVersion: "fixture",
+      adapterId: "fixture",
+      adapterRevision: "fixture",
+      operationId: "claude.request",
+      provider: "claude",
+      driverId: claude.descriptor.driverId,
+      driverRevision: claude.descriptor.revision,
+      contextManifestId: "ctx",
+      executionConfigRevision: "cfg",
+      executionCwd: process.cwd(),
+      cwdIdentity: "cwd",
+      payloadId: "payload",
+      argumentDigest: "args",
+      executionBinding: {
+        version: 1,
+        arguments: { prompt: "hi", cwd: process.cwd() },
+        modelPolicy: "provider_default",
+        requestedModel: null,
+        effort: null,
+        session: null
+      }
+    } as never, { access: "read_only" });
+
+    vi.stubEnv("ANTHROPIC_API_KEY", secretToken);
+    try {
+      const failure = await claude.execute(invocation, { emit() {} }, new AbortController().signal)
+        .then(() => undefined, error => error as { code: string; message: string; details: Record<string, unknown> });
+      expect(failure).toMatchObject({
+        code: "provider_failure",
+        details: {
+          stage: "provider_process",
+          exitCode: 2,
+          diagnosticSummary: "claude exited with code 2: Authentication failed using key [REDACTED]"
+        }
+      });
+      expect(failure?.message).not.toContain(secretToken);
+
+      const fixture = openFixtureStateStore();
+      try {
+        const repository = new JobRepository(fixture.store);
+        const service = new ExecutionService({
+          repository,
+          bindingFacts: () => ({
+            candidates: [{
+              provider: "claude",
+              operationId: "claude.request",
+              driverId: claude.descriptor.driverId,
+              availability: "available",
+              authentication: "ready",
+              requestedModelEligibility: "eligible",
+              access: { fullAccess: false },
+              nativeFallbackControl: "suppressed",
+              actualModelVerification: false
+            }],
+            enabledProviders: ["claude"]
+          }),
+          driverBinding: () => ({
+            descriptorHash: claude.descriptor.evidence.descriptorHash,
+            discoveryRevision: "rev-1",
+            evidenceHashes: ["ev-1"]
+          }),
+          waitForTerminal: async job => {
+            const claim = repository.claimQueued(job.jobId, "dispatcher-diag")!;
+            repository.exchangeForWorkerLease(job.jobId, claim.fence, "worker-diag");
+            return repository.fail(job.jobId, claim.fence, "worker-diag", "provider_failure", {
+              stage: "provider_process"
+            });
+          }
+        });
+        const response = await callAgentTool("agent_run", {
+          provider: "claude",
+          prompt: "test",
+          cwd: process.cwd(),
+          responseMode: "sync"
+        }, { executionService: service });
+        const runTool = agentTools.find(tool => tool.name === "agent_run")!;
+        expect(new Ajv({ strict: false }).validate(runTool.outputSchema!, response.structuredContent)).toBe(true);
+      } finally {
+        fixture.close();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

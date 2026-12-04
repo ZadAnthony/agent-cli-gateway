@@ -5,7 +5,7 @@
 Run the check from the same environment that starts your MCP client:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz' doctor
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.1/agent-cli-gateway-0.5.1.tgz' doctor
 ```
 
 For a development checkout, build it first and run its local entry point:
@@ -17,7 +17,7 @@ node /absolute/path/to/agent-cli-gateway/dist/cli.js doctor
 For machine-readable output:
 
 ```bash
-npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz' doctor --json
+npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.1/agent-cli-gateway-0.5.1.tgz' doctor --json
 ```
 
 Each provider is reported independently. One missing or logged-out CLI should
@@ -30,7 +30,7 @@ separate checks.
 - Install Node.js 22.13.0 or newer.
 - Prefer the pinned GitHub Release asset `npx` MCP configuration from README.
 - For a global installation, run
-  `npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz'`.
+  `npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.1/agent-cli-gateway-0.5.1.tgz'`.
 - If installed globally, confirm the npm global bin directory is on the MCP
   client's `PATH`.
 
@@ -124,7 +124,7 @@ The configuration schema is strict:
 For the compatibility provider-process path, `output_overflow` with stored
 `details.stage: "provider_process"` means stdout or stderr exceeded the
 configured capture budget. These are separate byte budgets, each defaulting
-to 1 MiB. The final Gateway response and stored failure are produced later;
+to 4 MiB. The final Gateway response and stored failure are produced later;
 their small size does not contradict an earlier raw-stream overflow.
 
 In Grok `streaming-json`, tool/status frames count alongside answer text.
@@ -147,7 +147,7 @@ default. The effective budget is stored with the job, so a later configuration
 change or Gateway restart does not alter it.
 
 `agent_run` starts asynchronously by default. Use `job_wait` to observe one
-job for up to 60 seconds, then use it again or call `job_result` later. The
+job (defaults to 60 seconds, up to 300 seconds), then use it again or call `job_result` later. The
 observation wait does not cancel the running job or change its execution
 budget. Use `job_cancel` when cancellation is intended.
 

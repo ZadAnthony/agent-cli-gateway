@@ -80,6 +80,60 @@ function cloneAndRedact(value: unknown, secrets: KnownSecretSet, seen: Set<objec
   }
 }
 
+export const DIAGNOSTIC_SUMMARY_MAX_CHARS = 240;
+
+const ENV_SECRET_KEY_PATTERN = /(?:^|_)(?:API_KEY|AUTH_TOKEN|OAUTH_TOKEN|ACCESS_TOKEN|SECRET|PASSWORD|TOKEN|PRIVATE_KEY)(?:_|$)/u;
+const ANSI_ESCAPE_PATTERN = /\x1b\[[0-9;?]*[A-Za-z]/gu;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]+/gu;
+const INLINE_TOKEN_PATTERNS: readonly RegExp[] = [
+  /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/giu,
+  /\b(?:sk|xai|gsk|ghp|gho|glpat)-[A-Za-z0-9._-]{8,}/gu,
+  /\bAIza[A-Za-z0-9_-]{16,}/gu,
+  /\bxox[baprs]-[A-Za-z0-9-]{8,}/gu
+];
+
+export function collectEnvSecrets(env: NodeJS.ProcessEnv = process.env): string[] {
+  const values: string[] = [];
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value === "string" && value.length >= 6 && ENV_SECRET_KEY_PATTERN.test(key)) {
+      values.push(value);
+    }
+  }
+  return values;
+}
+
+export function scrubInlineTokens(text: string): string {
+  let output = text.replace(INLINE_TOKEN_PATTERNS[0]!, "$1[REDACTED]");
+  for (let index = 1; index < INLINE_TOKEN_PATTERNS.length; index += 1) {
+    output = output.replace(INLINE_TOKEN_PATTERNS[index]!, "[REDACTED]");
+  }
+  return output;
+}
+
+export function normalizeDiagnosticLine(text: string): string {
+  return text
+    .replace(ANSI_ESCAPE_PATTERN, "")
+    .replace(CONTROL_CHAR_PATTERN, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+export function boundDiagnosticText(text: string, maxChars = DIAGNOSTIC_SUMMARY_MAX_CHARS): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars - 3)}...`;
+}
+
+export function sanitizeDiagnosticText(
+  text: string,
+  extraSecrets: readonly string[] = [],
+  maxChars = DIAGNOSTIC_SUMMARY_MAX_CHARS
+): string {
+  const secrets = knownSecrets([...extraSecrets, ...collectEnvSecrets()]);
+  const normalized = normalizeDiagnosticLine(text);
+  const redacted = scrubInlineTokens(redactKnownSecrets(normalized, secrets));
+  return boundDiagnosticText(redacted, maxChars);
+}
+
 export function redactKnownSecrets<T>(value: T, secrets: KnownSecretSet): T {
   return cloneAndRedact(value, secrets, new Set(), "$") as T;
 }

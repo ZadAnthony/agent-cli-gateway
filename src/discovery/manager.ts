@@ -438,11 +438,10 @@ export class DiscoveryManager {
   }
 
   private async executePlan(plan: ProviderProbePlan, budget: RefreshBudget): Promise<ProviderRun> {
-    const commands = new Map<string, CommandProbeResult>();
     if (!this.enabled[plan.provider]) {
       return {
         plan,
-        commands,
+        commands: new Map<string, CommandProbeResult>(),
         controls: plan.nativeControls.map(definition => ({
           provider: definition.provider,
           probeId: definition.probeId,
@@ -453,16 +452,21 @@ export class DiscoveryManager {
         }))
       };
     }
-    for (const [index, definition] of plan.commands.entries()) {
-      this.assertWithinBudget(budget);
-      const command = await runCommandProbe(plan.executable, definition, {
-        runner: this.runner,
-        cwd: this.cwd,
-        timeoutMs: this.stepTimeoutMs(budget),
-        now: this.now
-      });
-      commands.set(definition.probeId, command);
-    }
+
+    this.assertWithinBudget(budget);
+    const commandTimeoutMs = this.stepTimeoutMs(budget);
+    const commandEntries = await Promise.all(
+      plan.commands.map(async definition => [
+        definition.probeId,
+        await runCommandProbe(plan.executable, definition, {
+          runner: this.runner,
+          cwd: this.cwd,
+          timeoutMs: commandTimeoutMs,
+          now: this.now
+        })
+      ] as const)
+    );
+    const commands = new Map<string, CommandProbeResult>(commandEntries);
 
     const controls: ProbeEvidence[] = [];
     for (const [index, definition] of plan.nativeControls.entries()) {

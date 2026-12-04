@@ -802,6 +802,35 @@ describe("runProcess", () => {
     }
   });
 
+  it("uses a 4 MiB default output cap for stdout", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "agent-cli-gateway-default-cap-"));
+    const fourMiB = 4 * 1024 * 1024;
+    const overOldOneMiBCap = 2 * 1024 * 1024;
+    try {
+      const underDefault = await runProcess(
+        nodeCommand(
+          ["-e", `process.stdout.write(Buffer.alloc(${overOldOneMiBCap}, 97))`],
+          cwd,
+          { timeoutMs: 5_000 }
+        )
+      );
+      expect(underDefault.stdoutTruncated).toBe(false);
+      expect(Buffer.byteLength(underDefault.stdout, "utf8")).toBe(overOldOneMiBCap);
+
+      const overDefault = await runProcess(
+        nodeCommand(
+          ["-e", `process.stdout.write(Buffer.alloc(${fourMiB + 64}, 98))`],
+          cwd,
+          { timeoutMs: 5_000 }
+        )
+      );
+      expect(overDefault.stdoutTruncated).toBe(true);
+      expect(Buffer.byteLength(overDefault.stdout, "utf8")).toBe(fourMiB);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform === "win32").each([
     ["owned", runProcess],
     ["compatibility", runSimpleProcess]
@@ -864,6 +893,30 @@ describe("spawn authorization after executable identity proof", () => {
 
       await expect(execute(nodeCommand(["-e", "process.exit(0)"], process.cwd()), {
         expectedExecutableIdentity: { ...expected, sha256: "0".repeat(64) },
+        authorizeSpawn,
+        onSpawn
+      })).rejects.toMatchObject({ name: "ProcessCapabilityDriftError" });
+
+      expect(authorizeSpawn).not.toHaveBeenCalled();
+      expect(onSpawn).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(spawnBoundaryRunners)(
+    "fails fast with ProcessCapabilityDriftError when %s executable size or mtimeMs drifts",
+    async (_kind, execute) => {
+      const authorizeSpawn = vi.fn(async () => true);
+      const onSpawn = vi.fn();
+      const expected = await currentNodeIdentity();
+
+      await expect(execute(nodeCommand(["-e", "process.exit(0)"], process.cwd()), {
+        expectedExecutableIdentity: { ...expected, size: expected.size + 1 },
+        authorizeSpawn,
+        onSpawn
+      })).rejects.toMatchObject({ name: "ProcessCapabilityDriftError" });
+
+      await expect(execute(nodeCommand(["-e", "process.exit(0)"], process.cwd()), {
+        expectedExecutableIdentity: { ...expected, mtimeMs: expected.mtimeMs + 1 },
         authorizeSpawn,
         onSpawn
       })).rejects.toMatchObject({ name: "ProcessCapabilityDriftError" });

@@ -1,6 +1,6 @@
 # Client Integration
 
-Local stdio MCP. Prefer **zero install** through the pinned v0.5.0 GitHub
+Local stdio MCP. Prefer **zero install** through the pinned v0.5.1 GitHub
 Release tarball with `npx` (Agent-friendly). Global bin is optional. The
 release artifact channel is GitHub Releases, not the npm registry.
 
@@ -48,7 +48,7 @@ for the configuration and timing contract. On caller cancellation, send
   "mcpServers": {
     "agent-cli-gateway": {
       "command": "npx",
-      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz"]
+      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.1/agent-cli-gateway-0.5.1.tgz"]
     }
   }
 }
@@ -89,20 +89,20 @@ Point a development MCP client at the local build:
 }
 ```
 
-## Codex CLI (v0.5.0 release target)
+## Codex CLI (v0.5.1 release target)
 
 Codex uses `~/.codex/config.toml`. Minimal entry with npx:
 
 ```toml
 [mcp_servers.agent_cli_gateway]
 command = "npx"
-args = ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz"]
+args = ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.1/agent-cli-gateway-0.5.1.tgz"]
 startup_timeout_sec = 30
 tool_timeout_sec = 75
 ```
 
 This timeout is for the default asynchronous workflow: `agent_run` returns a
-durable job, and each `job_wait` call waits at most 60 seconds. For an explicit
+durable job, and each `job_wait` call waits 60 seconds by default (up to 300 seconds). For an explicit
 synchronous call, set the client timeout above queue wait + execution budget +
 `idleMs` + startup/routing margin. The default fixed budgets alone total 1230
 seconds; a per-request execution override can require more.
@@ -117,7 +117,7 @@ Or install the pinned GitHub release tarball globally and use the binary
 (`command = "agent-cli-gateway"`, no args):
 
 ```bash
-npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz'
+npm install -g 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.1/agent-cli-gateway-0.5.1.tgz'
 ```
 
 Optional: narrow `enabled_tools` if the client should not see every tool. The
@@ -131,7 +131,7 @@ Codex, Grok, Agy).
 Register once for the current project (npx, no global install):
 
 ```bash
-claude mcp add --transport stdio agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz'
+claude mcp add --transport stdio agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.1/agent-cli-gateway-0.5.1.tgz'
 ```
 
 Or with a global bin:
@@ -143,7 +143,7 @@ claude mcp add --transport stdio agent-cli-gateway -- agent-cli-gateway
 Register for all projects:
 
 ```bash
-claude mcp add --transport stdio --scope user agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz'
+claude mcp add --transport stdio --scope user agent-cli-gateway -- npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.1/agent-cli-gateway-0.5.1.tgz'
 ```
 
 Check connection:
@@ -166,7 +166,7 @@ For immediate use, use this **manual development configuration** if your Claude 
   "mcpServers": {
     "agent-cli-gateway": {
       "command": "npx",
-      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz"]
+      "args": ["-y", "https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.1/agent-cli-gateway-0.5.1.tgz"]
     }
   }
 }
@@ -227,7 +227,7 @@ compatibility Agy adapter translates this to native approval of all tools; the
 default remains `workspace_write`, and no other provider receives that
 approval.
 
-Save `job.jobId`, then call `job_wait` to wait for up to 60 seconds:
+Save `job.jobId`, then call `job_wait` to wait for up to 60 seconds (or up to 300 seconds with an explicit `timeoutMs`):
 
 ```text
 job_wait({ "jobId": "<jobId>", "timeoutMs": 60000 })
@@ -279,7 +279,7 @@ per-provider argument forms.
 budget up to `2147483647` milliseconds for that job. When omitted, the
 configured ten-minute default applies. The job retains its selected budget
 across restart. A synchronous response can wait through execution and cleanup;
-`job_wait` remains a separate observation tool capped at 60 seconds and does
+`job_wait` remains a separate observation tool capped at 300 seconds (60 seconds default) and does
 not cancel work. Use `job_cancel` when cancellation is intended.
 
 `agent_continue` is the only continuation entry point. It inherits the

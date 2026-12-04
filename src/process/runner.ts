@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { createReadStream, readFileSync } from "node:fs";
+import { realpath, stat } from "node:fs/promises";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { hrtime } from "node:process";
 
@@ -10,7 +10,7 @@ import type { CompletedProcess, PreparedCommand } from "../types.js";
 import type { ProcessControlStage, ProcessIdentity } from "../jobs/types.js";
 import { buildChildEnv } from "./env.js";
 
-const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
+const DEFAULT_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const FORCE_KILL_AFTER_MS = 1_000;
 
 export type CommandRunner = (command: PreparedCommand) => Promise<CompletedProcess>;
@@ -176,6 +176,16 @@ export async function resolveExecutableIdentity(
  * switches and in-place replacement without re-discovery, re-binding, retry,
  * or provider fallback.
  */
+async function hashFileSha256(filePath: string): Promise<string> {
+  return await new Promise<string>((resolve, reject) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(filePath);
+    stream.on("data", chunk => { hash.update(chunk); });
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
+}
+
 export async function assertExpectedExecutableIdentity(
   executable: string,
   cwd: string,
@@ -184,16 +194,16 @@ export async function assertExpectedExecutableIdentity(
 ): Promise<string> {
   const executableRealpath = await resolveExecutableIdentity(executable, cwd, env);
   if (!expected) return executableRealpath;
+  if (executableRealpath !== expected.realpath) {
+    throw new ProcessCapabilityDriftError();
+  }
   try {
-    const [metadata, contents] = await Promise.all([stat(executableRealpath), readFile(executableRealpath)]);
-    const actual = {
-      realpath: executableRealpath,
-      size: metadata.size,
-      mtimeMs: metadata.mtimeMs,
-      sha256: createHash("sha256").update(contents).digest("hex")
-    };
-    if (actual.realpath !== expected.realpath || actual.size !== expected.size ||
-        actual.mtimeMs !== expected.mtimeMs || actual.sha256 !== expected.sha256) {
+    const metadata = await stat(executableRealpath);
+    if (metadata.size !== expected.size || metadata.mtimeMs !== expected.mtimeMs) {
+      throw new ProcessCapabilityDriftError();
+    }
+    const sha256 = await hashFileSha256(executableRealpath);
+    if (sha256 !== expected.sha256) {
       throw new ProcessCapabilityDriftError();
     }
     return executableRealpath;

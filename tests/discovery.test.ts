@@ -543,6 +543,7 @@ describe("deterministic discovery", () => {
       await cache.replace(structuredClone(baseline));
       cache.replacements = 0;
       const seen: PreparedCommand[] = [];
+      const nativeControlProbe = new FixtureNativeControlProbe();
       const runner: CommandRunner = command => new Promise(resolve => {
         seen.push(command);
         setTimeout(() => resolve(completed(command, fixtureOutput(command))), 20);
@@ -550,7 +551,7 @@ describe("deterministic discovery", () => {
       const manager = new DiscoveryManager({
         runner,
         cache,
-        nativeControlProbe: new FixtureNativeControlProbe(),
+        nativeControlProbe,
         timeoutMs: 5_000,
         platform: "linux",
         architecture: "x64"
@@ -558,13 +559,14 @@ describe("deterministic discovery", () => {
 
       const refresh = manager.refresh({ deadlineMs: 10 });
       const rejected = expect(refresh).rejects.toThrow("discovery refresh deadline exceeded");
-      expect(seen).toHaveLength(4);
-      expect(seen.every(command => command.argv[0] === "--version")).toBe(true);
+      expect(seen).toHaveLength(13);
       expect(seen.every(command => command.timeoutMs <= 10)).toBe(true);
+      expect(nativeControlProbe.seen).toHaveLength(0);
 
       await vi.advanceTimersByTimeAsync(20);
       await rejected;
-      expect(seen).toHaveLength(4);
+      expect(seen).toHaveLength(13);
+      expect(nativeControlProbe.seen).toHaveLength(0);
       expect(cache.replacements).toBe(0);
       expect(manager.current()?.revision).toBe(baseline.revision);
     } finally {
@@ -589,6 +591,7 @@ describe("deterministic discovery", () => {
       await cache.replace(structuredClone(baseline));
       cache.replacements = 0;
       const seen: PreparedCommand[] = [];
+      const nativeControlProbe = new FixtureNativeControlProbe();
       const runner: CommandRunner = command => new Promise(resolve => {
         seen.push(command);
         setTimeout(() => resolve(completed(command, fixtureOutput(command))), 20);
@@ -596,7 +599,7 @@ describe("deterministic discovery", () => {
       const manager = new DiscoveryManager({
         runner,
         cache,
-        nativeControlProbe: new FixtureNativeControlProbe(),
+        nativeControlProbe,
         timeoutMs: 5_000,
         platform: "linux",
         architecture: "x64"
@@ -606,13 +609,92 @@ describe("deterministic discovery", () => {
       const bounded = manager.refresh({ deadlineMs: 10 });
       const rejected = expect(bounded).rejects.toThrow("discovery refresh deadline exceeded");
       expect(bounded).toBe(unbounded);
-      expect(seen).toHaveLength(4);
+      expect(seen).toHaveLength(13);
+      expect(nativeControlProbe.seen).toHaveLength(0);
 
       await vi.advanceTimersByTimeAsync(20);
       await rejected;
-      expect(seen).toHaveLength(4);
+      expect(seen).toHaveLength(13);
+      expect(nativeControlProbe.seen).toHaveLength(0);
       expect(cache.replacements).toBe(0);
       expect(manager.current()?.revision).toBe(baseline.revision);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("executes command probes within a provider plan concurrently and preserves evidence order", async () => {
+    const started: string[] = [];
+    let releaseModels!: () => void;
+    const modelsGate = new Promise<void>(resolve => {
+      releaseModels = resolve;
+    });
+    let signalHelpStarted!: () => void;
+    const helpStarted = new Promise<void>(resolve => {
+      signalHelpStarted = resolve;
+    });
+
+    const runner: CommandRunner = async command => {
+      started.push(command.argv.join(" "));
+      if (command.argv[0] === "--help") {
+        signalHelpStarted();
+      }
+      if (command.argv[0] === "models") {
+        await modelsGate;
+      }
+      return completed(command, fixtureOutput(command));
+    };
+
+    const manager = fixtureDiscoveryManager(runner, {
+      enabled: { claude: false, codex: false, grok: true, agy: false }
+    });
+    const refreshPromise = manager.startup();
+
+    await Promise.race([
+      helpStarted,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("--help waited behind models")), 500))
+    ]);
+    expect(started).toEqual(["--version", "inspect --json", "models", "--help"]);
+
+    releaseModels();
+    const snapshot = await refreshPromise;
+    expect(snapshot.providers.grok.evidence.map(item => item.probeId)).toEqual([
+      "version",
+      "inspect",
+      "models",
+      "help"
+    ]);
+  });
+
+  it("completes multiple slow command probes in one provider within a tight deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const seen: PreparedCommand[] = [];
+      const runner: CommandRunner = command => new Promise(resolve => {
+        seen.push(command);
+        setTimeout(() => resolve(completed(command, fixtureOutput(command))), 40);
+      });
+      const manager = new DiscoveryManager({
+        runner,
+        cache: new MemoryDiscoveryCache(),
+        nativeControlProbe: new FixtureNativeControlProbe(),
+        enabled: { claude: false, codex: false, grok: true, agy: false },
+        timeoutMs: 5_000,
+        platform: "linux",
+        architecture: "x64"
+      });
+
+      const refresh = manager.refresh({ deadlineMs: 100 });
+      expect(seen).toHaveLength(4);
+      await vi.advanceTimersByTimeAsync(40);
+      const snapshot = await refresh;
+
+      expect(snapshot.providers.grok).toMatchObject({
+        binary: "present",
+        authentication: "ready",
+        catalog: "ready",
+        requestEligibility: "eligible"
+      });
     } finally {
       vi.useRealTimers();
     }

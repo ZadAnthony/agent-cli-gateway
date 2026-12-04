@@ -23,6 +23,15 @@ import {
 } from "../jobs/runtimeRevisions.js";
 import { JobError, type DurableJobRecord, type OperationSpec } from "../jobs/types.js";
 import type { Access } from "../policy/access.js";
+import {
+  collectEnvSecrets,
+  DIAGNOSTIC_SUMMARY_MAX_CHARS,
+  knownSecrets,
+  normalizeDiagnosticLine,
+  redactKnownSecrets,
+  scrubInlineTokens,
+  sanitizeDiagnosticText
+} from "../security/redact.js";
 import { checkEligibility, type EligibilityInput, type ExecutionCandidate } from "./eligibility.js";
 import { CURRENT_SCHEMA_VERSION } from "../state/schema.js";
 import type { DiscoveryDriverGeneration } from "./freshnessGeneration.js";
@@ -318,13 +327,22 @@ function executableTool(operationId: string): typeof OPERATION_TO_TOOL[Executabl
   return name;
 }
 
+function sanitizeServiceMessage(message: string): string {
+  return scrubInlineTokens(redactKnownSecrets(message, knownSecrets(collectEnvSecrets())));
+}
+
+function sanitizeDiagnosticHint(text: string): string | undefined {
+  const clean = sanitizeDiagnosticText(text, [], DIAGNOSTIC_SUMMARY_MAX_CHARS);
+  return clean || undefined;
+}
+
 function serviceError(error: unknown, provider?: ProviderId): ExecutionServiceError {
   if (error instanceof ExecutionServiceError) return error;
   if (error instanceof JobError) {
     const code = error.code === "idempotency_conflict" ? "idempotency_conflict" : "provider_failure";
-    return new ExecutionServiceError(code, "job", error.message, provider);
+    return new ExecutionServiceError(code, "job", sanitizeServiceMessage(error.message), provider);
   }
-  const message = error instanceof Error ? error.message : String(error);
+  const message = sanitizeServiceMessage(error instanceof Error ? error.message : String(error));
   const known = new Set<GatewayErrorCode>([
     "capability_gated",
     "capability_unavailable", "catalog_unavailable", "policy_denied",
@@ -713,6 +731,9 @@ export class ExecutionService {
       ? storedFailureDetails.identity as Record<string, unknown>
       : undefined;
     const publicFailureReason = failureReason ?? failureStage;
+    const diagnosticSummary = typeof storedFailureDetails?.diagnosticSummary === "string"
+      ? sanitizeDiagnosticHint(storedFailureDetails.diagnosticSummary)
+      : undefined;
     const identityMessage = failureStage === "runtime_binding" &&
       failureReason?.startsWith("runtime_identity_") &&
       typeof runtimeIdentity?.expectedVersion === "string" &&
@@ -731,7 +752,9 @@ export class ExecutionService {
       code,
       phase: "execution",
       message: identityMessage ??
-        `The bound ${binding.provider} execution ended in state ${terminal.state}.`,
+        (diagnosticSummary
+          ? `The bound ${binding.provider} execution ended in state ${terminal.state}: ${diagnosticSummary}`
+          : `The bound ${binding.provider} execution ended in state ${terminal.state}.`),
       retryable: false,
       warnings: [],
       details: {

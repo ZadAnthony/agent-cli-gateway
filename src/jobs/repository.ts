@@ -33,6 +33,11 @@ export interface JobRepositoryOptions {
   crashInjector?: JobCrashInjector;
 }
 
+export interface PruneTerminalJobsOptions {
+  maxKeep?: number;
+  maxAgeMs?: number;
+}
+
 interface JobRow {
   job_id: string;
   state: string;
@@ -277,6 +282,90 @@ export class JobRepository {
         ORDER BY created_at DESC, rowid DESC
         LIMIT ?
       `).all(limit) as unknown as JobRow[]).map(record));
+  }
+
+  /**
+   * Prune old terminal jobs that exceed both `maxKeep` and `maxAgeMs`, while
+   * preserving unconfirmed orphans, locked jobs, unexpired idempotency keys,
+   * and jobs referenced by non-closed sessions.
+   */
+  pruneTerminalJobs(options: PruneTerminalJobsOptions = {}): number {
+    const maxKeep = options.maxKeep ?? 500;
+    const maxAgeMs = options.maxAgeMs ?? 30 * 24 * 3600 * 1000;
+    if (!Number.isSafeInteger(maxKeep) || maxKeep < 0) {
+      throw new RangeError("invalid prune maxKeep");
+    }
+    if (!Number.isFinite(maxAgeMs) || maxAgeMs < 0) {
+      throw new RangeError("invalid prune maxAgeMs");
+    }
+    return this.store[JOB_STATE_ACCESS](({ database, nowMs }) => {
+      const activeSessionIds = new Set(
+        (database.prepare("SELECT gateway_session_id FROM sessions WHERE state != 'closed'").all() as Array<{
+          gateway_session_id: string;
+        }>).map(row => row.gateway_session_id)
+      );
+      const candidates = database.prepare(`
+        WITH beyond_keep AS (
+          SELECT
+            j.job_id,
+            j.state,
+            j.termination_confirmed,
+            j.terminal_result_json,
+            j.created_at,
+            j.updated_at
+          FROM jobs j
+          WHERE j.state IN ('succeeded', 'failed', 'cancelled', 'incompatible', 'orphan_process_unknown')
+          ORDER BY j.created_at DESC, j.rowid DESC
+          LIMIT -1 OFFSET ?
+        )
+        SELECT
+          b.job_id,
+          b.state,
+          b.termination_confirmed,
+          b.terminal_result_json,
+          b.created_at,
+          b.updated_at,
+          p.payload_json
+        FROM beyond_keep b
+        LEFT JOIN job_payloads p ON p.job_id = b.job_id
+        WHERE (b.state != 'orphan_process_unknown' OR b.termination_confirmed = 1)
+          AND NOT EXISTS (
+            SELECT 1 FROM resource_locks r WHERE r.job_id = b.job_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM idempotency_keys ik WHERE ik.job_id = b.job_id AND ik.retain_until_ms > ?
+          )
+      `).all(maxKeep, nowMs) as Array<{
+        job_id: string;
+        state: string;
+        termination_confirmed: number;
+        terminal_result_json: string | null;
+        created_at: string;
+        updated_at: string;
+        payload_json: string | null;
+      }>;
+      if (candidates.length === 0) return 0;
+
+      const deleteExpiredIdempotency = database.prepare(
+        "DELETE FROM idempotency_keys WHERE job_id = ? AND retain_until_ms <= ?"
+      );
+      const deleteJob = database.prepare("DELETE FROM jobs WHERE job_id = ?");
+      let deleted = 0;
+
+      for (const row of candidates) {
+        const updatedAtMs = Date.parse(row.updated_at || row.created_at);
+        if (!Number.isFinite(updatedAtMs) || nowMs - updatedAtMs < maxAgeMs) continue;
+        if (activeSessionIds.has(row.job_id)) continue;
+        const payloadSessionId = gatewaySessionIdFromPayload(row.payload_json);
+        if (payloadSessionId && activeSessionIds.has(payloadSessionId)) continue;
+        const resultSessionId = gatewaySessionIdFromResult(row.terminal_result_json);
+        if (resultSessionId && activeSessionIds.has(resultSessionId)) continue;
+
+        deleteExpiredIdempotency.run(row.job_id, nowMs);
+        deleted += Number(deleteJob.run(row.job_id).changes);
+      }
+      return deleted;
+    });
   }
 
   /**

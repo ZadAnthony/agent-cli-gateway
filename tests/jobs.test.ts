@@ -354,4 +354,44 @@ describe("durable job tools", () => {
       fixture.close();
     }
   });
+
+  it("allows job_wait timeoutMs up to 300_000 while keeping default at 60_000", async () => {
+    const waitTool = jobTools.find(tool => tool.name === "job_wait")!;
+    expect(waitTool.inputSchema.properties?.timeoutMs).toMatchObject({
+      minimum: 0,
+      maximum: 300_000
+    });
+
+    const fixture = openFixtureStateStore();
+    try {
+      const repository = new JobRepository(fixture.store);
+      const job = createPublicJob(repository);
+      const dispatch = repository.claimQueued(job.jobId, "dispatcher-wait-bound")!;
+      const worker = repository.exchangeForWorkerLease(job.jobId, dispatch.fence, "worker-wait-bound");
+      repository.complete(job.jobId, worker.fence, "worker-wait-bound", {
+        structuredContent: { ok: true, text: "done" }
+      });
+
+      const acceptedMax = await callJobTool("job_wait", { jobId: job.jobId, timeoutMs: 300_000 }, {
+        jobRepository: repository,
+        executionService: { execute: vi.fn() } as never
+      });
+      expect(acceptedMax.structuredContent).toMatchObject({
+        ok: true,
+        value: { job: { jobId: job.jobId, state: "succeeded" } }
+      });
+
+      const rejectedAboveMax = await callJobTool("job_wait", { jobId: job.jobId, timeoutMs: 300_001 }, {
+        jobRepository: repository,
+        executionService: { execute: vi.fn() } as never
+      });
+      expect(rejectedAboveMax.isError).toBe(true);
+      expect(rejectedAboveMax.structuredContent).toMatchObject({
+        ok: false,
+        code: "unsupported_field"
+      });
+    } finally {
+      fixture.close();
+    }
+  });
 });

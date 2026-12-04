@@ -58,8 +58,8 @@ still run, with degraded warnings.
 - `timeouts.requestMs` defaults to 600000 milliseconds. `agent_run` and
   `agent_continue` can select a positive per-job `timeoutMs`, and one-shot
   `run --timeout-ms N` does the same for one invocation. The
-  selected budget is retained across restart; `job_wait` is only a 60-second
-  observer, while `job_cancel` is the explicit cancellation path.
+  selected budget is retained across restart; `job_wait` is a bounded
+  observer (default 60s, max 300s), while `job_cancel` is the explicit cancellation path.
 - A resident Gateway observes the configured provider entrypoint before each
   new request. An upgrade that has completed before that observation refreshes
   the provider's discovery and driver generation without a Gateway restart. It

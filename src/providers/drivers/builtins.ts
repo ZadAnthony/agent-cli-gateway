@@ -12,6 +12,10 @@ import { runOwnedProcess } from "../../process/runner.js";
 import type { InvocationProcessHost } from "../../process/invocationProcessHost.js";
 import type { PreparedCommand, ProviderId } from "../../types.js";
 import {
+  normalizeDiagnosticLine,
+  sanitizeDiagnosticText
+} from "../../security/redact.js";
+import {
   DriverRuntimeError,
   type DriverRuntimeErrorCode,
   throwDriverFailureWithConfirmedProcessClose
@@ -141,6 +145,8 @@ export interface BuiltInExecutionDriverTestRuntime {
   codexAppServerTurnExecutor?: CodexAppServerTurnExecutor;
   /** Test-only exact-search cwd. Product execution uses a Gateway-owned isolated context. */
   grokXSearchExecutionCwd?: string;
+  /** Optional known secret values to redact from failure diagnostic summaries. */
+  knownSecrets?: readonly string[];
 }
 
 /** Product-owned assembly: callers configure providers, not driver plumbing. */
@@ -187,6 +193,8 @@ export interface CompatibilityDriverOptions {
     terminationConfirmed?: boolean;
   }>;
   grokXSearchExecutionCwd?: string;
+  /** Optional known secret values to redact from failure diagnostic summaries. */
+  knownSecrets?: readonly string[];
 }
 
 interface BoundExecution {
@@ -324,6 +332,57 @@ export function extractCompatText(stdout: string, stderr: string): string {
   // Plain text: last non-empty non-json line, else full raw
   const plain = lines.filter(line => !(line.startsWith("{") && line.endsWith("}"))).join("\n").trim();
   return plain || raw;
+}
+
+export interface CompatFailureDiagnostic {
+  readonly exitCode?: number;
+  readonly diagnosticSummary: string;
+}
+
+function isJsonDiagnosticLine(line: string): boolean {
+  if (!((line.startsWith("{") && line.endsWith("}")) || (line.startsWith("[") && line.endsWith("]")))) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(line) as unknown;
+    return typeof parsed === "object" && parsed !== null;
+  } catch {
+    return false;
+  }
+}
+
+function firstMeaningfulNonJsonLine(sources: readonly string[]): string | undefined {
+  for (const source of sources) {
+    if (!source) continue;
+    for (const rawLine of source.split(/\r?\n/u)) {
+      const clean = normalizeDiagnosticLine(rawLine);
+      if (!clean || isJsonDiagnosticLine(clean)) continue;
+      return clean;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extract a concise, bounded (<= 240 chars), secret-redacted failure hint from
+ * compatibility CLI stderr/stdout.
+ */
+export function extractCompatFailure(
+  provider: ProviderId,
+  exitCode: number | null,
+  stderr: string,
+  stdout: string,
+  extraLog = "",
+  secretsInput: readonly string[] = []
+): CompatFailureDiagnostic {
+  const prefix = `${provider} exited with code ${exitCode ?? "unknown"}`;
+  const rawLine = firstMeaningfulNonJsonLine([stderr, stdout, extraLog]);
+  const combined = rawLine ? `${prefix}: ${rawLine}` : prefix;
+  const diagnosticSummary = sanitizeDiagnosticText(combined, secretsInput);
+  return Object.freeze({
+    ...(exitCode !== null ? { exitCode } : {}),
+    diagnosticSummary
+  });
 }
 
 function extractCompatLinks(text: string): string[] {
@@ -987,18 +1046,34 @@ function createSimpleDriver(
       // cannot be reclassified as an output-format failure.
       if ((provider === "grok" || provider === "agy") &&
           completed.exitCode !== 0 && completed.exitCode !== null) {
-        const detail = (completed.stderr || completed.stdout || agyLogText || "").trim().slice(0, 2_000);
+        const diagnostic = extractCompatFailure(
+          provider,
+          completed.exitCode,
+          completed.stderr,
+          completed.stdout,
+          agyLogText,
+          options.knownSecrets
+        );
         failClosed(
-          `provider_failure: ${provider} exited with code ${completed.exitCode}` +
-          (detail ? `: ${detail}` : ""),
+          new DriverRuntimeError("provider_failure", diagnostic.diagnosticSummary, {
+            ...(diagnostic.exitCode !== undefined ? { exitCode: diagnostic.exitCode } : {}),
+            diagnosticSummary: diagnostic.diagnosticSummary
+          }),
           "provider_process"
         );
       }
       const combinedRaw = `${completed.stdout}\n${completed.stderr}\n${agyLogText}`;
       // Agy sometimes prints an OAuth URL to stdout and still exits 0 when auth is gone.
       if (provider === "agy" && /Authentication required|authorization timed out|authentication failed/i.test(combinedRaw)) {
+        const diagnosticSummary = sanitizeDiagnosticText(
+          "agy authentication required (login via `agy` interactively, then retry)",
+          options.knownSecrets
+        );
         failClosed(
-          "provider_failure: agy authentication required (login via `agy` interactively, then retry)",
+          new DriverRuntimeError("provider_failure", diagnosticSummary, {
+            ...(completed.exitCode !== null ? { exitCode: completed.exitCode } : {}),
+            diagnosticSummary
+          }),
           "provider_process"
         );
       }
@@ -1009,8 +1084,19 @@ function createSimpleDriver(
       let grokTerminal: GrokCompatTerminal | undefined;
       if (provider === "claude") {
         if (completed.exitCode !== 0) {
+          const diagnostic = extractCompatFailure(
+            provider,
+            completed.exitCode,
+            completed.stderr,
+            completed.stdout,
+            "",
+            options.knownSecrets
+          );
           failClosed(
-            `provider_failure: claude exited with code ${completed.exitCode ?? "unknown"}`,
+            new DriverRuntimeError("provider_failure", diagnostic.diagnosticSummary, {
+              ...(diagnostic.exitCode !== undefined ? { exitCode: diagnostic.exitCode } : {}),
+              diagnosticSummary: diagnostic.diagnosticSummary
+            }),
             "provider_process"
           );
         }

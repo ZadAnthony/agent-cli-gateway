@@ -2,6 +2,16 @@
 
 All notable user-visible changes are recorded here.
 
+## 0.5.1 - 2026-12-04
+
+- Concurrent provider command probes: `DiscoveryManager.executePlan` now runs independent CLI probes (`--version`, `inspect`, `models`, `--help`) concurrently via `Promise.all` instead of serially, cutting live `doctor` and cold-start discovery latency down to ~7.8s while keeping Codex `app-server` handshake order intact.
+- Raised default `output.maxBytes` / `DEFAULT_MAX_OUTPUT_BYTES` from `1 MiB` (`1048576`) to `4 MiB` (`4194304`) to prevent false `output_overflow` failures on verbose `streaming-json` turns (e.g., multi-step Grok X searches).
+- Relaxed `job_wait` maximum wait budget from `60_000` ms to `300_000` ms (retaining the `60_000` ms default for client compatibility).
+- Added concise, secret-redacted failure diagnostic summaries (`<= 240` chars, plus `exitCode`) on compatibility CLI process failures (`claude`, `grok`, `agy`) instead of opaque generic errors.
+- Added bounded startup pruning (`JobRepository.pruneTerminalJobs`) for terminal jobs beyond the newest 500 and older than 30 days, preserving unconfirmed orphans, resource locks, unexpired idempotency keys, and non-closed sessions.
+- Streamed executable SHA-256 verification in `assertExpectedExecutableIdentity` with fast-fail on `realpath`/`size`/`mtimeMs` drift, avoiding full-binary heap allocation on every spawn.
+- Fixed `tests/release.test.ts` to support npm 12 `npm pack --json` output format.
+
 ## 0.5.0 - 2026-09-08
 
 Breaking for the config file and the state file, not for the published MCP

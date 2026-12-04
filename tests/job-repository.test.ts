@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { JobRepository } from "../src/jobs/repository.js";
+import { SessionRepository } from "../src/sessions/repository.js";
 import { JOB_STATE_ACCESS } from "../src/state/store.js";
 import {
   inspectStateRows,
@@ -747,6 +748,141 @@ describe("JobRepository durable state machine", () => {
 
       expect(repository.get(job.jobId)).toMatchObject({ state: "succeeded" });
       expect(repository.locksFor(job.jobId)).toEqual([]);
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("prunes only old terminal jobs beyond maxKeep and maxAgeMs while protecting sessions, idempotency, and orphans", () => {
+    const fixture = openFixtureStateStore();
+    try {
+      const repository = new JobRepository(fixture.store);
+      const sessions = new SessionRepository(fixture.store);
+
+      expect(repository.pruneTerminalJobs()).toBe(0);
+      expect(() => repository.pruneTerminalJobs({ maxKeep: -1 })).toThrow(RangeError);
+      expect(() => repository.pruneTerminalJobs({ maxAgeMs: -1 })).toThrow(RangeError);
+
+      fixture.setNow("2026-01-01T00:00:00.000Z");
+
+      // 1) Active session jobs (via metadata and via payload) must never be pruned.
+      const activeSession = sessions.create({
+        gatewaySessionId: "session-active-keep",
+        provider: "codex",
+        driverId: "codex.exec_review",
+        nativeConversationId: "native-active",
+        nativeIdentityVerified: true,
+        workspaceIdentity: "sha256:workspace",
+        modelPolicy: "provider_default",
+        requestedModel: null,
+        actualModel: null,
+        effort: null,
+        access: "workspace_write",
+        providerFingerprint: "fp-1",
+        origin: "gateway_created"
+      });
+      const activeOriginJob = repository.create(operation("active-origin", { locks: [] }));
+      const activeOriginClaim = repository.claimQueued(activeOriginJob.jobId, "dispatcher-ao")!;
+      repository.exchangeForWorkerLease(activeOriginJob.jobId, activeOriginClaim.fence, "worker-ao");
+      repository.complete(activeOriginJob.jobId, activeOriginClaim.fence, "worker-ao", {
+        structuredContent: { metadata: { session: { gatewaySessionId: activeSession.gatewaySessionId } } }
+      });
+
+      const activeTurnJob = repository.create(operation("active-turn", {
+        payload: sessionPayload(activeSession.gatewaySessionId, "native-active"),
+        locks: []
+      }));
+      const activeTurnClaim = repository.claimQueued(activeTurnJob.jobId, "dispatcher-at")!;
+      repository.exchangeForWorkerLease(activeTurnJob.jobId, activeTurnClaim.fence, "worker-at");
+      repository.complete(activeTurnJob.jobId, activeTurnClaim.fence, "worker-at", { ok: true });
+
+      // 2) Closed session job CAN be pruned once old and beyond maxKeep.
+      const closedSession = sessions.create({
+        gatewaySessionId: "session-closed-prune",
+        provider: "codex",
+        driverId: "codex.exec_review",
+        nativeConversationId: "native-closed",
+        nativeIdentityVerified: true,
+        workspaceIdentity: "sha256:workspace",
+        modelPolicy: "provider_default",
+        requestedModel: null,
+        actualModel: null,
+        effort: null,
+        access: "workspace_write",
+        providerFingerprint: "fp-1",
+        origin: "gateway_created"
+      });
+      sessions.close(closedSession.gatewaySessionId);
+      const closedTurnJob = repository.create(operation("closed-turn", {
+        payload: sessionPayload(closedSession.gatewaySessionId, "native-closed"),
+        locks: []
+      }));
+      const closedTurnClaim = repository.claimQueued(closedTurnJob.jobId, "dispatcher-ct")!;
+      repository.exchangeForWorkerLease(closedTurnJob.jobId, closedTurnClaim.fence, "worker-ct");
+      repository.complete(closedTurnJob.jobId, closedTurnClaim.fence, "worker-ct", { ok: true });
+
+      // 3) Old job with expired idempotency key (created at 2026-01-01; key expires after 30 days).
+      const oldExpiredIdemJob = repository.createIdempotent(
+        operation("old-expired-idem", { locks: [] }),
+        "idem-expired",
+        "sha256:request-old-expired-idem"
+      );
+      const oldExpiredClaim = repository.claimQueued(oldExpiredIdemJob.jobId, "dispatcher-oe")!;
+      repository.exchangeForWorkerLease(oldExpiredIdemJob.jobId, oldExpiredClaim.fence, "worker-oe");
+      repository.complete(oldExpiredIdemJob.jobId, oldExpiredClaim.fence, "worker-oe", { ok: true });
+
+      // 4) Unconfirmed orphan must never be pruned.
+      const { orphan: unconfirmedOrphan } = orphanedJob(repository, "unconfirmed-prune");
+
+      // 5) Queued (non-terminal) job must never be pruned.
+      const queuedJob = repository.create(operation("queued-keep", { locks: [] }));
+
+      // Advance 20 days: create an old job with unexpired idempotency key (expires at day 50).
+      fixture.setNow("2026-01-21T00:00:00.000Z");
+      const unexpiredIdemJob = repository.createIdempotent(
+        operation("unexpired-idem", { locks: [] }),
+        "idem-unexpired",
+        "sha256:request-unexpired-idem"
+      );
+      const unexpiredClaim = repository.claimQueued(unexpiredIdemJob.jobId, "dispatcher-ui")!;
+      repository.exchangeForWorkerLease(unexpiredIdemJob.jobId, unexpiredClaim.fence, "worker-ui");
+      repository.complete(unexpiredIdemJob.jobId, unexpiredClaim.fence, "worker-ui", { ok: true });
+
+      // Advance to day 45 (2026-02-15):
+      // - activeOriginJob, activeTurnJob, closedTurnJob, oldExpiredIdemJob are 45 days old (> 30 days)
+      // - unexpiredIdemJob is 25 days old (idempotency retain_until_ms = day 50 > day 45)
+      // - Add 2 fresh terminal jobs (younger than 30 days) so newest maxKeep=2 preserves them.
+      fixture.setNow("2026-02-15T00:00:00.000Z");
+      const fresh1 = repository.create(operation("fresh-1", { locks: [] }));
+      const fresh1Claim = repository.claimQueued(fresh1.jobId, "dispatcher-f1")!;
+      repository.exchangeForWorkerLease(fresh1.jobId, fresh1Claim.fence, "worker-f1");
+      repository.complete(fresh1.jobId, fresh1Claim.fence, "worker-f1", { ok: true });
+
+      const fresh2 = repository.create(operation("fresh-2", { locks: [] }));
+      const fresh2Claim = repository.claimQueued(fresh2.jobId, "dispatcher-f2")!;
+      repository.exchangeForWorkerLease(fresh2.jobId, fresh2Claim.fence, "worker-f2");
+      repository.complete(fresh2.jobId, fresh2Claim.fence, "worker-f2", { ok: true });
+
+      const deleted = repository.pruneTerminalJobs({ maxKeep: 2, maxAgeMs: 30 * 24 * 3600 * 1000 });
+      expect(deleted).toBe(2); // closedTurnJob + oldExpiredIdemJob
+
+      expect(repository.get(closedTurnJob.jobId)).toBeUndefined();
+      expect(repository.get(oldExpiredIdemJob.jobId)).toBeUndefined();
+      expect(inspectStateRows(fixture.databasePath, "idempotency_keys")).toEqual([
+        expect.objectContaining({ key: "idem-unexpired", job_id: unexpiredIdemJob.jobId })
+      ]);
+
+      for (const retained of [
+        activeOriginJob.jobId,
+        activeTurnJob.jobId,
+        unconfirmedOrphan.jobId,
+        queuedJob.jobId,
+        unexpiredIdemJob.jobId,
+        fresh1.jobId,
+        fresh2.jobId
+      ]) {
+        expect(repository.get(retained)).toBeDefined();
+      }
     } finally {
       fixture.close();
     }

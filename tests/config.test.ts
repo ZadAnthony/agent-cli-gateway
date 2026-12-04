@@ -29,6 +29,7 @@ describe("gateway config", () => {
     expect(config.providers.codex).toEqual({ enabled: true, binary: "codex" });
     expect(config.tools).toEqual({ allowlist: [], disabled: [] });
     expect(config.timeouts).toEqual({ healthMs: 30_000, requestMs: 600_000, idleMs: 30_000 });
+    expect(config.output).toEqual({ maxBytes: 4_194_304 });
   });
 
   it("reuses the v0.1 XDG state database path on upgrade", () => {

@@ -215,7 +215,7 @@ function normalizeCommon(
       requestMs: parsed.timeouts?.requestMs ?? 600_000,
       idleMs: parsed.timeouts?.idleMs ?? 30_000
     },
-    output: { maxBytes: parsed.output?.maxBytes ?? 1_048_576 }
+    output: { maxBytes: parsed.output?.maxBytes ?? 4_194_304 }
   };
 }
 

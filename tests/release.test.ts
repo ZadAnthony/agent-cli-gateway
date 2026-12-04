@@ -23,6 +23,34 @@ interface PackResult {
   files: Array<{ path: string; size: number }>;
 }
 
+function isPackResult(value: unknown): value is PackResult {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    typeof (value as Partial<PackResult>).filename === "string" &&
+    typeof (value as Partial<PackResult>).size === "number" &&
+    typeof (value as Partial<PackResult>).unpackedSize === "number" &&
+    typeof (value as Partial<PackResult>).entryCount === "number" &&
+    Array.isArray((value as Partial<PackResult>).files)
+  );
+}
+
+/** Parses npm 11 array and npm 12 package-keyed object output from `npm pack --json`. */
+function parsePackResult(stdout: string): PackResult {
+  const parsed: unknown = JSON.parse(stdout);
+  const candidate = Array.isArray(parsed)
+    ? parsed[0]
+    : typeof parsed === "object" && parsed !== null
+      ? Object.values(parsed)[0]
+      : undefined;
+
+  if (!isPackResult(candidate)) {
+    throw new Error(`Unexpected npm pack --json output: ${stdout}`);
+  }
+  return candidate;
+}
+
 function runCommand(
   command: string,
   args: string[],
@@ -249,7 +277,7 @@ describe("release package metadata", () => {
         env: environment.env
       });
       expect(pack.code).toBe(0);
-      const packResult = (JSON.parse(pack.stdout) as PackResult[])[0]!;
+      const packResult = parsePackResult(pack.stdout);
       const tarballName = basename(packResult.filename);
       expect(tarballName).toMatch(/^agent-cli-gateway-.*\.tgz$/);
       expect(packResult.size).toBeGreaterThan(0);

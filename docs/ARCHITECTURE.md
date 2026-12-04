@@ -53,7 +53,7 @@ Those tools are built around starting, observing, and continuing a task:
   task fields as `agent_run` except `provider`, and uses a prior Gateway session
   rather than asking the caller to select a provider again. It inherits the
   session's original working directory and refuses a different one.
-- `job_wait` observes one job for no more than 60 seconds without cancelling
+- `job_wait` observes one job for up to 300 seconds (default 60 seconds) without cancelling
   it. `job_result` retrieves a stored result, and `job_list` returns the latest
   100 jobs in descending order by default or a positive caller-supplied `limit`.
 - `agent_sessions` lists sessions and `agent_read` returns one session with a
@@ -187,7 +187,7 @@ from becoming a second turn.
 
 The job retains its selected execution budget across restart. A synchronous
 request can wait through that execution budget and terminal settlement;
-`job_wait` is a separate observer capped at 60 seconds and cannot cancel work.
+`job_wait` is a separate observer (default 60 seconds, max 300 seconds) and cannot cancel work.
 `job_cancel` is the explicit cancellation path.
 
 Workers are detached per turn. Different sessions may have concurrent workers;

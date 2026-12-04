@@ -121,13 +121,12 @@ fails before provider spawn (`binding_manifest_mismatch` or a typed
 unavailability); it is not silently rebound, retried, or moved to another
 provider or model.
 
-The Gateway does not currently perform automatic age-based cleanup for primary
-job or session state. There is no public `retentionDays` setting
-because accepting one without enforcing it would create a false deletion
+At startup, the Gateway performs bounded pruning of old terminal jobs beyond the newest 500 and older than 30 days (preserving unconfirmed orphans, locks, unexpired idempotency keys, and non-closed sessions). There is no public `retentionDays` setting
+because accepting an arbitrary schedule without guaranteeing exact wall-clock deletion would create a false deletion
 guarantee. Stop the Gateway before manually removing old data under
 `stateBaseDir`. Provider CLIs and provider services have their own independent
 retention behavior.
-- `output.maxBytes` defaults to `1048576`; see [Provider Output Budget](#provider-output-budget).
+- `output.maxBytes` defaults to `4194304` (4 MiB); see [Provider Output Budget](#provider-output-budget).
 - `stateBaseDir` preserves the v0.1 zero-config location: when
   `XDG_DATA_HOME` is set it uses
   `$XDG_DATA_HOME/agent-cli-gateway/state`; otherwise it uses
@@ -139,7 +138,7 @@ retention behavior.
 `output.maxBytes` is a positive integer byte limit on each captured provider
 stream: stdout and stderr have separate budgets. It is not their combined
 size, the final answer length, or the size of the canonical Gateway JSON.
-At the default `1048576`, each stream can retain up to 1 MiB. A stream that
+At the default `4194304`, each stream can retain up to 4 MiB. A stream that
 exceeds its budget is truncated; the Gateway continues draining the pipes
 until process completion or the existing timeout/cancellation path ends it.
 A truncation flag then fails the invocation with `output_overflow` at
@@ -157,18 +156,18 @@ For an integration that needs a larger bounded capture, configure
 `output.maxBytes` in its caller-owned JSON file and select it with
 `run --config PATH` (or `AGENT_CLI_GATEWAY_CONFIG` for a resident MCP server).
 The value is bound with the job's execution configuration and does not
-retroactively extend a running job. For example, a 4 MiB budget per stream is:
+retroactively extend a running job. For example, an 8 MiB budget per stream is:
 
 ```json
 {
   "version": 2,
-  "output": { "maxBytes": 4194304 }
+  "output": { "maxBytes": 8388608 }
 }
 ```
 
 Merge this field into the integration's existing configuration so its state
 directory and deadlines remain selected. The example retains a finite limit
-of 4 MiB per captured provider-output stream, up to 8 MiB across both streams; it does
+of 8 MiB per captured provider-output stream, up to 16 MiB across both streams; it does
 not change the global default. Compare it with representative raw-stream
 measurements when available. A successful run below the old limit does not
 prove that a larger limit fixed an earlier overflow, whose discarded bytes
@@ -195,12 +194,12 @@ The effective execution budget is bound to each durable job when it is created.
 It stays with that job after a Gateway restart; later configuration changes do
 not extend, shorten, or rebind queued or recovered work.
 
-`job_wait` has a separate, client-facing maximum of 60 seconds. It only
+`job_wait` has a separate, client-facing default of 60 seconds and maximum of 300 seconds. It only
 observes a durable job and returns its current status or terminal result; it
 does not change these execution budgets or cancel the job when the wait ends.
 Use `job_cancel` to request cancellation. A synchronous `agent_run` or
 `agent_continue` wait uses its job's execution and terminal-settlement timing;
-it is not the 60-second observer limit.
+it is not the bounded observer limit.
 Stored failures provide a concise Gateway-authored message and bounded
 `details.stage` and `details.reason` when available; raw provider stderr is
 never returned.

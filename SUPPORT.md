@@ -6,7 +6,7 @@ Agent CLI Gateway is an experimental open-source project.
 
 1. Confirm macOS and Node.js 22.13 or newer.
 2. Run
-   `npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.0/agent-cli-gateway-0.5.0.tgz' doctor`.
+   `npx -y 'https://github.com/ZadAnthony/agent-cli-gateway/releases/download/v0.5.1/agent-cli-gateway-0.5.1.tgz' doctor`.
 3. Confirm at least one supported provider CLI is installed and logged in for
    the same macOS user that starts the MCP client.
 4. Check [Troubleshooting](docs/TROUBLESHOOTING.md).

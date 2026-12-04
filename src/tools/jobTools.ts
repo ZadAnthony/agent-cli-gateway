@@ -18,7 +18,7 @@ const JobIdArgsSchema = z.object({ jobId: z.string().min(1) }).strict();
 const JobListArgsSchema = z.object({ limit: z.number().int().positive().default(100) }).strict();
 const JobWaitArgsSchema = z.object({
   jobId: z.string().min(1),
-  timeoutMs: z.number().int().min(0).max(60_000).optional()
+  timeoutMs: z.number().int().min(0).max(300_000).optional()
 }).strict();
 
 export interface JobToolOptions {
@@ -203,12 +203,12 @@ export const jobTools: Tool[] = [
   },
   {
     name: "job_wait", title: "Job Wait",
-    description: "Wait up to 60 seconds for a durable job. Returns its terminal result when ready, otherwise its current status without cancelling it.",
+    description: "Wait up to 300 seconds for a durable job (defaults to 60 seconds). Returns its terminal result when ready, otherwise its current status without cancelling it.",
     inputSchema: {
       type: "object",
       properties: {
         jobId: { type: "string" },
-        timeoutMs: { type: "number", minimum: 0, maximum: 60_000, description: "Maximum wait in milliseconds; defaults to 60000." }
+        timeoutMs: { type: "number", minimum: 0, maximum: 300_000, description: "Maximum wait in milliseconds (up to 300000); defaults to 60000." }
       },
       required: ["jobId"],
       additionalProperties: false
